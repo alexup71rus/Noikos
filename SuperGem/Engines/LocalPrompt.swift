@@ -3,6 +3,7 @@ import Foundation
 enum LocalEngineError: LocalizedError {
     case load, unsupported, context, promptTooLong, generation, invalidToolCall, emptyReply, missingProjector, invalidProjector, invalidImage
     case insufficientMemory, invalidToolArguments(String)
+    case captionRequiresImage
 
     static func unavailableTool(_ name: String, tools: [ToolSpec]) -> Self {
         // Only echo an identifier, never arbitrary generated text in a system message.
@@ -29,6 +30,7 @@ enum LocalEngineError: LocalizedError {
         case .missingProjector: "Для изображения нужен совместимый файл mmproj."
         case .invalidProjector: "Не удалось открыть vision-проектор. Проверьте, что файл mmproj подходит выбранной модели."
         case .invalidImage: "Не удалось подготовить изображение для модели."
+        case .captionRequiresImage: "Для описания прикрепите одно изображение."
         }
     }
 }
@@ -54,6 +56,7 @@ struct LocalPrompt {
     static let gigaMessageSeparator = gigaMessageSeparatorToken + "\n\n"
     private static let gigaRoleSeparator = "<|role_sep|>\n"
     private static let gigaCallMarker = "<|function_call|>"
+    static let captionRequest = "Write a detailed description for this image."
 
     var forcedToolPrefix: String? {
         guard let forcedTool, !forcedTool.isEmpty,
@@ -94,6 +97,7 @@ struct LocalPrompt {
     }
 
     func render(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
+        if family == .joycaption { return try renderJoyCaption(conversation: conversation) }
         let conversation = Turn.withTimeContext(conversation, preciseForLatest: tools.contains(where: \.needsMessageTimes), keepRequestTimes: true)
         if family == .gigachat {
             return try renderGiga(system: system, conversation: conversation, tools: tools)
@@ -196,9 +200,32 @@ struct LocalPrompt {
             return "<bos>" + messages.map {
                 "<start_of_turn>\($0.role == "assistant" ? "model" : $0.role)\n\($0.text)<end_of_turn>\n"
             }.joined() + "<start_of_turn>model\n" + (forcedToolPrefix ?? "")
-        case .lfm3, .gemma4, .qwen35, .gigachat, .auto:
+        case .lfm3, .gemma4, .qwen35, .gigachat, .joycaption, .auto:
             throw LocalEngineError.unsupported
         }
+    }
+
+    private func renderJoyCaption(conversation: [Turn]) throws -> String {
+        guard let user = conversation.last(where: { $0.role == "user" }), user.images.count == 1 else {
+            throw LocalEngineError.captionRequiresImage
+        }
+        guard let mediaMarker else { throw LocalEngineError.missingProjector }
+        let controls = [
+            "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
+            "<|eot_id|>", "<|eom_id|>", "<|reserved_special_token_69|>", "<|reserved_special_token_70|>",
+            "<|reserved_special_token_71|>", mediaMarker
+        ]
+        let instruction = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = controls.reduce(instruction.isEmpty ? Self.captionRequest : instruction) { text, marker in
+            text.replacingOccurrences(of: marker, with: "＜" + marker.dropFirst())
+        }
+        let header = "<|start_header_id|>"
+        let endHeader = "<|end_header_id|>\n\n"
+        return "<|begin_of_text|>\(header)system\(endHeader)"
+            + "Cutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n"
+            + "You are a helpful image captioner.<|eot_id|>"
+            + "\(header)user\(endHeader)<|reserved_special_token_70|>\(mediaMarker)<|reserved_special_token_71|>"
+            + text + "<|eot_id|>\(header)assistant\(endHeader)"
     }
 
     private func renderGiga(system: [Turn], conversation: [Turn], tools: [ToolSpec]) throws -> String {
@@ -544,7 +571,7 @@ struct LocalPrompt {
             if turn.calls.isEmpty { return text + "<turn|>" }
             // Gemma 4 serializes calls before text and opens the tool response in the same model turn.
             return try turn.calls.map(LocalGemma4.toolCall).joined() + text + "<|tool_response>"
-        case .gigachat, .auto: throw LocalEngineError.unsupported
+        case .gigachat, .joycaption, .auto: throw LocalEngineError.unsupported
         }
     }
     #endif

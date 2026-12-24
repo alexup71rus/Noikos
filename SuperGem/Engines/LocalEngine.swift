@@ -99,18 +99,22 @@ actor LocalEngine {
         let model = try load(file, cancellation: cancellation, onLoad: options.onLoad)
         guard family == .auto || family == model.family else { throw LocalEngineError.unsupported }
         try model.configureAdapter(options.adapter, cancellation: cancellation)
+        let caption = model.family == .joycaption
+        let messages = caption ? (messages.last { $0.role == "user" }.map { [$0] } ?? []) : messages
+        let tools = caption ? [] : tools
         let single = forceTool && messages.last?.role == "user" && tools.count == 1 ? tools.first : nil
         let first = (single?.schema["required"] as? [String])?.first
         let properties = single?.schema["properties"] as? [String: [String: Any]]
         let isQwen35 = model.family == .qwen35
         let requestedThinking = thinking && model.supportsThinking
         let imageData = messages.filter { $0.role == "user" }.flatMap(\.images)
+        if caption && imageData.count != 1 { throw LocalEngineError.captionRequiresImage }
         let projector: VisionProjector?
         if imageData.isEmpty {
             model.visionProjector = nil
             projector = nil
         } else {
-            guard model.family == .lfm3 || model.family == .gemma4 || isQwen35 else {
+            guard model.family == .lfm3 || model.family == .gemma4 || isQwen35 || caption else {
                 throw LocalEngineError.invalidProjector
             }
             guard let file = options.projector else { throw LocalEngineError.missingProjector }
@@ -744,6 +748,13 @@ private final class Model {
         case "gemma4": family = .gemma4
         case "qwen3", "qwen3moe": family = .qwen3
         case "qwen35", "qwen35moe": family = .qwen35
+        case "llama":
+            let name = Self.metadata(pointer, "general.basename")
+            let template = llama_model_chat_template(pointer, nil).map { String(cString: $0) } ?? ""
+            guard ModelFamily.isJoyCaption(name: name.isEmpty ? Self.metadata(pointer, "general.name") : name,
+                                           tokenizer: Self.metadata(pointer, "tokenizer.ggml.pre"), template: template)
+            else { throw LocalEngineError.unsupported }
+            family = .joycaption
         case "deepseek2":
             guard let raw = llama_model_chat_template(pointer, nil) else { throw LocalEngineError.unsupported }
             let template = String(cString: raw)

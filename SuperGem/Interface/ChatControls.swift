@@ -8,6 +8,7 @@ struct ModelTuning: View {
 
     private var imageSupport: String {
         if catalog.checkingModel { return "Проверяю…" }
+        if chat.isCaptioning { return chat.capabilities.vision ? "Описание одного изображения" : "Нужен совместимый модуль зрения" }
         if chat.capabilities.vision { return "Анализ моделью" }
         if catalog.current?.projector != nil { return "Нужен модуль зрения" }
         return "OCR на iPhone"
@@ -50,7 +51,7 @@ struct ModelTuning: View {
                     if !catalog.isRemote {
                         LabeledContent("В памяти после ответа", value: "до \(LocalOptions.idleMinutes(for: chat.contextLimit)) мин")
                     }
-                    Toggle("Автосжатие", isOn: $chat.settings.autoCompact)
+                    if !chat.isCaptioning { Toggle("Автосжатие", isOn: $chat.settings.autoCompact) }
                     if chat.usage > 0 {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
@@ -61,7 +62,7 @@ struct ModelTuning: View {
                             ProgressView(value: min(Double(chat.usage) / Double(max(1, chat.contextLimit)), 1))
                         }.padding(.vertical, 4)
                     }
-                    if !chat.memory.summary.isEmpty {
+                    if !chat.isCaptioning && !chat.memory.summary.isEmpty {
                         DisclosureGroup("Резюме диалога") {
                             Text(chat.memory.summary).font(.subheadline).textSelection(.enabled)
                             if !chat.memory.earlierRequests.isEmpty {
@@ -74,9 +75,13 @@ struct ModelTuning: View {
                     }
                 } header: { Text("Контекст") }
                 footer: {
-                    Text(chat.settings.autoCompact
-                         ? "При заполнении окна на 80% сначала сокращаются результаты поиска и других инструментов. Если места всё ещё мало, модель сожмёт старые реплики. Чат и источники останутся на экране."
-                         : "Когда окно заполнится, приложение предложит увеличить его или включить сжатие.")
+                    if chat.isCaptioning {
+                        Text("В окно входят текущее изображение, инструкция и описание.")
+                    } else {
+                        Text(chat.settings.autoCompact
+                             ? "При заполнении окна на 80% сначала сокращаются результаты поиска и других инструментов. Если места всё ещё мало, модель сожмёт старые реплики. Чат и источники останутся на экране."
+                             : "Когда окно заполнится, приложение предложит увеличить его или включить сжатие.")
+                    }
                     if catalog.isRemote {
                         Text("Для внешнего сервера объём запроса оценивается приблизительно.")
                     } else {

@@ -43,13 +43,14 @@ struct GenerationRequest {
     var remote: RemoteProfile?
     let settings: GenerationSettings
     let capabilities: ModelCapabilities
+    let weight: URL?
+    let projector: URL?
     var adapter: LocalAdapter? = nil
 
     var limit: Int { settings.effectiveLimit(capabilities) }
     var thinking: Bool {
         capabilities.thinking == .always || (capabilities.thinking == .toggle && settings.thinking)
     }
-    var projector: URL? { capabilities.vision ? model?.projectorURL : nil }
 }
 
 struct ContextMemory: Codable {

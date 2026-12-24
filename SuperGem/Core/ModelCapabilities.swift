@@ -39,10 +39,11 @@ enum ModelMetadata {
         default:
             thinking = .none
         }
-        let vision = projector.flatMap { try? GGUFHeader(url: $0) }
-            .map { supportsImages(model: model, projector: $0, architecture: architecture) } ?? false
         let family: ModelFamily
         switch architecture {
+        case "llama" where ModelFamily.isJoyCaption(name: name, tokenizer: model.text("tokenizer.ggml.pre") ?? "",
+                                                    template: template):
+            family = .joycaption
         case "deepseek2" where ModelFamily.isGigaChat(architecture: architecture,
                                                       tokenizer: model.text("tokenizer.ggml.pre") ?? "", template: template):
             family = .gigachat
@@ -54,6 +55,8 @@ enum ModelMetadata {
         case "qwen35", "qwen35moe": family = .qwen35
         default: family = .auto
         }
+        let vision = projector.flatMap { try? GGUFHeader(url: $0) }
+            .map { supportsImages(model: model, projector: $0, family: family) } ?? false
         let maxContext = model.integer(architecture + ".context_length")
             .flatMap { $0 > 0 ? Int(exactly: $0) : nil }
         let defaultTemperature: Float?
@@ -69,18 +72,28 @@ enum ModelMetadata {
         ))
     }
 
-    private static func supportsImages(model: GGUFHeader, projector: GGUFHeader, architecture: String) -> Bool {
+    private static func supportsImages(model: GGUFHeader, projector: GGUFHeader, family: ModelFamily) -> Bool {
         guard projector.text("general.architecture") == "clip",
               projector.integer("clip.has_vision_encoder") == 1,
-              let name = model.text("general.basename") ?? model.text("general.name"),
-              let projectorName = projector.text("general.basename") ?? projector.text("general.name"),
-              compact(name) == compact(projectorName),
               let projectorType = projector.text("clip.vision.projector_type") ?? projector.text("clip.projector_type")
         else { return false }
-        switch architecture {
-        case "lfm3": return projectorType == "lfm3vl"
-        case "gemma4": return projectorType == "gemma4v" || projectorType == "gemma4"
-        case "qwen35", "qwen35moe": return projectorType == "qwen3vl_merger"
+        if family == .joycaption {
+            // The legacy LLaVA converter calls this projector "vit". Check its
+            // encoder and projection layout instead of relying on basename.
+            return projectorType == "mlp" && projector.integer("clip.has_llava_projector") == 1
+                && projector.integer("clip.vision.image_size") == 384
+                && projector.integer("clip.vision.patch_size") == 14
+                && projector.integer("clip.vision.embedding_length") == 1152
+                && projector.integer("clip.vision.block_count") == 26
+                && model.integer("llama.embedding_length") == 4096
+        }
+        guard let name = model.text("general.basename") ?? model.text("general.name"),
+              let projectorName = projector.text("general.basename") ?? projector.text("general.name"),
+              compact(name) == compact(projectorName) else { return false }
+        switch family {
+        case .lfm3: return projectorType == "lfm3vl"
+        case .gemma4: return projectorType == "gemma4v" || projectorType == "gemma4"
+        case .qwen35: return projectorType == "qwen3vl_merger"
         default: return false
         }
     }
@@ -97,6 +110,11 @@ private struct GGUFHeader {
     private static let textKeys: Set<String> = [
         "general.architecture", "general.type", "general.name", "general.basename", "general.finetune",
         "tokenizer.chat_template", "tokenizer.ggml.pre", "clip.vision.projector_type", "clip.projector_type"
+    ]
+    private static let integerKeys: Set<String> = [
+        "llama.embedding_length", "clip.has_vision_encoder", "clip.has_llava_projector",
+        "clip.vision.image_size", "clip.vision.patch_size", "clip.vision.embedding_length",
+        "clip.vision.block_count"
     ]
 
     init(url: URL) throws {
@@ -115,7 +133,7 @@ private struct GGUFHeader {
                 if value.isFinite && (0...2).contains(value) { floats[key] = value }
             } else if type == 8 && Self.textKeys.contains(key) {
                 strings[key] = try reader.string(maxLength: 256_000)
-            } else if key.hasSuffix(".context_length") || key == "clip.has_vision_encoder" {
+            } else if key.hasSuffix(".context_length") || Self.integerKeys.contains(key) {
                 switch type {
                 case 0, 1, 7: integers[key] = try reader.integer(1)
                 case 2, 3: integers[key] = try reader.integer(2)

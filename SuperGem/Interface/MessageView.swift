@@ -5,6 +5,7 @@ struct AttachmentButton: View {
     let item: Attachment
     let vision: Bool
     var localQR = false
+    var needsProjector = false
     let preview: (Attachment) -> Void
     @Environment(\.displayScale) private var displayScale
 
@@ -39,6 +40,7 @@ struct AttachmentButton: View {
         guard item.jpeg != nil else { return item.summary }
         if localQR { return "Фото · QR на iPhone" }
         if vision { return "Фото · В модель" }
+        if needsProjector { return "Фото · Нужен модуль зрения" }
         return item.usedOCR ? item.summary : "Фото · OCR на iPhone"
     }
 

@@ -152,6 +152,11 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
                   sha256: "023713a5240bf58a84d2890a30deb2e0485abb5b9b9c33ba67596e9248b35f80", family: .qwen35,
                   projector: .init(file: "mmproj-F16.gguf", size: 918166080,
                                    sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f")),
+        ModelFile(title: "JoyCaption Beta One · Q4_K", repo: "concedo/llama-joycaption-beta-one-hf-llava-mmproj-gguf",
+                  file: "Llama-Joycaption-Beta-One-Hf-Llava-Q4_K.gguf", size: 4_920_735_936,
+                  sha256: "e8ae55dd07e61d541ab741d6ed63e7810192cea65d7ef8cda69b2a99fb06dc15", family: .joycaption,
+                  projector: .init(file: "llama-joycaption-beta-one-llava-mmproj-model-f16.gguf", size: 877_771_808,
+                                   sha256: "94002cb5c354c7c9e538e64f37d593db9eceeca2e94573bae6cd3b2bd8bb1952")),
         ModelFile(title: "Gemma 4 · E4B", repo: "unsloth/gemma-4-E4B-it-GGUF",
                   file: "gemma-4-E4B-it-Q8_0.gguf", size: 8192953472,
                   sha256: "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012", family: .gemma4),
@@ -182,6 +187,7 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         if compact.contains("qwen35") { return .qwen35 }
         if compact.contains("qwen3") { return .qwen3 }
         if compact.contains("gigachat3110ba18b") || compact.contains("gigachat31lightning") { return .gigachat }
+        if compact.contains("joycaptionbetaone") { return .joycaption }
         return .auto
     }
 }
@@ -499,7 +505,9 @@ enum HuggingFace {
             }
             let title = String((entry.rfilename as NSString).lastPathComponent.dropLast(5))
             let family = ModelFile.guess(repository + "/" + name)
-            let projector = knownRepository?.projector ?? searchProjector(projectorEntries, repository: repository, family: family)
+            let projector = family == .joycaption
+                ? searchProjector(projectorEntries, repository: repository, family: family)
+                : knownRepository?.projector ?? searchProjector(projectorEntries, repository: repository, family: family)
             return .init(title: title, repo: repository, file: entry.rfilename, size: lfs.size,
                          sha256: lfs.sha256.lowercased(), family: family, projector: projector)
         }.sorted {
@@ -510,7 +518,8 @@ enum HuggingFace {
 
     private static func searchProjector(_ entries: [Metadata.Entry], repository: String, family: ModelFamily) -> ModelProjector? {
         let repo = repository.lowercased()
-        guard (family == .lfm3 && repo.contains("lfm3-vl") || family == .gemma4 || family == .qwen35) else { return nil }
+        guard (family == .lfm3 && repo.contains("lfm3-vl") || family == .gemma4 || family == .qwen35
+               || family == .joycaption && ModelFile.guess(repo) == .joycaption) else { return nil }
         // Only choose recognized projector variants from a single-model repository.
         let preferred = family == .lfm3 ? ["-q8_0.gguf", "-f16.gguf", "-bf16.gguf"] : ["-f16.gguf", "-bf16.gguf"]
         for suffix in preferred {
@@ -950,6 +959,7 @@ final class ModelCatalog: ObservableObject {
 
     func installedCapabilities(_ model: ModelFile) -> ModelCapabilities? { profiles[model.id]?.capabilities }
     func installedWeightURL(_ model: ModelFile) -> URL { model.weight.localURL(in: directory) }
+    func installedProjectorURL(_ model: ModelFile) -> URL? { model.projectorURL(in: directory) }
 
     // GGUF and LiteRT editions share a catalogue title. Pick a single edition
     // for the shelf, but always use the exact weight ID for download state.

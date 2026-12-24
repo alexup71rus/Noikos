@@ -384,6 +384,7 @@ final class ChatSession: ObservableObject {
         return result
     }
     var contextLimit: Int { settings.effectiveLimit(capabilities) }
+    var isCaptioning: Bool { !catalog.isRemote && catalog.current?.family == .joycaption }
     var supportsTemperature: Bool {
         guard var profile = selectedRemote else { return true }
         profile.reasoning = settings.effort
@@ -392,7 +393,8 @@ final class ChatSession: ObservableObject {
     private var selectedRemote: RemoteProfile? { catalog.isRemote ? catalog.remoteProfile : nil }
     private var studioAdapterModel: ModelFile? {
         #if canImport(llama)
-        guard let model = catalog.current, !model.isLiteRT, model.weight.hasValidSHA256 else { return nil }
+        guard let model = catalog.current, !model.isLiteRT, model.family != .joycaption,
+              model.weight.hasValidSHA256 else { return nil }
         return model
         #else
         return nil
@@ -601,6 +603,9 @@ final class ChatSession: ObservableObject {
     func importAdapter(_ urls: [URL]) async throws -> String {
         #if canImport(llama)
         guard let model = studioAdapterModel else {
+            if isCaptioning {
+                throw SuperGemError("Для импорта LoRA выберите совместимую базовую модель GGUF.")
+            }
             if catalog.current?.isLiteRT == true {
                 throw SuperGemError("Для этой LoRA выберите Gemma в формате GGUF. Версия LiteRT-LM использует другой движок.")
             }
@@ -776,9 +781,11 @@ final class ChatSession: ObservableObject {
     }
 
     var skillImprover: ((String) async throws -> SkillDraft)? {
-        guard !studioAdapterControlsDisabled, !catalog.checkingModel, catalog.isRemote || catalog.current != nil else { return nil }
+        guard !isCaptioning, !studioAdapterControlsDisabled, !catalog.checkingModel,
+              catalog.isRemote || catalog.current != nil else { return nil }
         return { [weak self] request in
             guard let self, !self.studioAdapterControlsDisabled else { throw SuperGemError("Сначала завершите текущий ответ.") }
+            guard !self.isCaptioning else { throw SuperGemError("Выберите модель для работы с текстом.") }
             self.improvingSkill = true
             defer {
                 self.improvingSkill = false
@@ -837,21 +844,37 @@ final class ChatSession: ObservableObject {
         let model = catalog.current
         guard profile != nil || model != nil else { error = "Сначала выберите модель."; return }
         guard !catalog.checkingModel else { error = "Подождите, проверяю возможности модели."; return }
-        let localQR = toolsEnabled && selectedSkill == "qr" && attachments.contains(where: { $0.jpeg != nil })
-        if !localQR, let model, model.projector != nil, !features.vision, attachments.contains(where: { $0.jpeg != nil }) {
+        let caption = isCaptioning
+        if caption, attachments.count != 1 || attachments.first?.jpeg == nil {
+            error = LocalEngineError.captionRequiresImage.localizedDescription
+            return
+        }
+        let localQR = !caption && toolsEnabled && selectedSkill == "qr" && attachments.contains(where: { $0.jpeg != nil })
+        let projector = profile == nil && (features.vision || caption) ? model.flatMap(catalog.installedProjectorURL) : nil
+        if caption && (!features.vision || projector == nil) {
+            error = projector == nil
+                ? "Для этой модели нужен модуль зрения. Проверьте его в списке моделей."
+                : "Этот модуль зрения несовместим с выбранной моделью."
+            return
+        }
+        if !caption, !localQR, model?.projector != nil, !features.vision, attachments.contains(where: { $0.jpeg != nil }) {
             error = "Для этой модели нужен модуль зрения. Проверьте его в списке моделей."
             return
         }
         let originals = attachments
-        let question = text.isEmpty ? (localQR ? "Распознай QR-код на фото." : "Разбери вложения.") : text
+        var question = text
+        if question.isEmpty {
+            if caption { question = LocalPrompt.captionRequest }
+            else { question = localQR ? "Распознай QR-код на фото." : "Разбери вложения." }
+        }
         var item = ChatItem(user: true, text: question, attachments: originals)
         item.utcOffset = TimeZone.current.secondsFromGMT(for: item.createdAt)
         item.analyzesPhotos = features.vision && !localQR
         if localQR { item.localQR = true }
         item.context = question
-        let enabled = toolsEnabled && (profile?.tools ?? true)
-        let pinnedSkill = toolsEnabled ? selectedSkill : nil
-        let pinnedGroup = toolsEnabled ? selectedGroup : nil
+        let enabled = !caption && toolsEnabled && (profile?.tools ?? true)
+        let pinnedSkill = !caption && toolsEnabled ? selectedSkill : nil
+        let pinnedGroup = !caption && toolsEnabled ? selectedGroup : nil
         let textSkill = availableSkills.contains { $0.id == pinnedSkill && $0.isAuthored }
         if !enabled && (pinnedGroup != nil || (pinnedSkill != nil && !textSkill)) {
             error = "Включите поддержку инструментов в настройках сервера."
@@ -859,14 +882,15 @@ final class ChatSession: ObservableObject {
         }
         let adapter: LocalAdapter?
         do {
-            adapter = profile == nil ? try activeAdapter(for: model) : nil
+            adapter = profile == nil && !caption ? try activeAdapter(for: model) : nil
         } catch {
             self.error = error.localizedDescription
             return
         }
         prepareContext(for: profile)
         let request = GenerationRequest(model: model, remote: profile, settings: settings, capabilities: features,
-                                        adapter: adapter)
+                                        weight: model.map(catalog.installedWeightURL),
+                                        projector: features.vision ? projector : nil, adapter: adapter)
         var answer = ChatItem(user: false)
         if profile == nil { answer.modelSHA256 = model?.sha256 }
         items += [item, answer]
@@ -875,6 +899,17 @@ final class ChatSession: ObservableObject {
         selectedSkill = nil
         selectedGroup = nil
         run { [self] in
+            if caption {
+                let turn = items[items.count - 2].turn(vision: true)
+                var measurement: ContextUsage?
+                do {
+                    _ = try await generate(request, messages: [turn], tools: [], forceTool: false,
+                                           streamText: true, canCompact: false, measurement: &measurement)
+                } catch LocalEngineError.promptTooLong {
+                    throw SuperGemError("Запрос не помещается в контекст. Сократите инструкцию или увеличьте окно в параметрах модели.")
+                }
+                return
+            }
             if !localQR && !features.vision && originals.contains(where: { $0.jpeg != nil }) {
                 items[items.count - 1].status = "Распознаю фото на iPhone…"
                 let recognition = Task.detached(priority: .userInitiated) {
@@ -1523,9 +1558,9 @@ final class ChatSession: ObservableObject {
                 return try await RemoteEngine.generate(profile: remote, messages: messages, tools: [],
                                                        options: options, onText: { _ in }).text
             }
-            guard let model = request.model else { throw SuperGemError("Выберите модель.") }
+            guard let model = request.model, let weight = request.weight else { throw SuperGemError("Выберите модель.") }
             options.adapter = request.adapter
-            return try await self.engine.generate(file: model.localURL, family: model.family, messages: messages,
+            return try await self.engine.generate(file: weight, family: model.family, messages: messages,
                                                   tools: [], thinking: false, forceTool: false, options: options,
                                                   onText: { _ in }).text
         }
@@ -1593,8 +1628,8 @@ final class ChatSession: ObservableObject {
             let reply: Reply
             if let profile = request.remote {
                 reply = try await RemoteEngine.generate(profile: profile, messages: messages, tools: tools, options: options, onText: update)
-            } else if let model = request.model {
-                reply = try await engine.generate(file: model.localURL, family: model.family, messages: messages, tools: tools,
+            } else if let model = request.model, let weight = request.weight {
+                reply = try await engine.generate(file: weight, family: model.family, messages: messages, tools: tools,
                                                   thinking: request.thinking && !forceTool, forceTool: forceTool, options: options, onText: update)
             } else { throw SuperGemError("Выберите модель.") }
             sink.finish()

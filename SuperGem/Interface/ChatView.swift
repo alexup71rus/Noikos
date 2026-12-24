@@ -101,7 +101,8 @@ struct ChatView: View {
         .alert("LoRA добавлена", isPresented: .constant(adapterNotice != nil)) {
             Button("Готово") { adapterNotice = nil }
         } message: { Text(adapterNotice ?? "") }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { response in
+        .fileImporter(isPresented: $importing, allowedContentTypes: chat.isCaptioning ? [.image] : [.data],
+                      allowsMultipleSelection: !chat.isCaptioning) { response in
             switch response {
             case .success(let urls):
                 if urls.contains(where: isAdapterFile) { importAdapter(urls) }
@@ -229,6 +230,7 @@ struct ChatView: View {
         if catalog.isRemote, let provider = catalog.providers.first(where: { $0.id == catalog.activeProviderID }) {
             return "Чат через \(provider.name)"
         }
+        if chat.isCaptioning { return "Описание изображения · На iPhone" }
         return chat.capabilities.vision ? "Текст и фото · На iPhone" : "Модель работает на iPhone"
     }
 
@@ -251,7 +253,7 @@ struct ChatView: View {
                         .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(.top, 21)
                     }
                     Spacer(minLength: 28)
-                    if chat.toolsEnabled && (!catalog.isRemote || catalog.remoteProfile.tools) {
+                    if !chat.isCaptioning && chat.toolsEnabled && (!catalog.isRemote || catalog.remoteProfile.tools) {
                         examples
                     }
                     Spacer(minLength: 12)
@@ -438,6 +440,10 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if chat.isCaptioning && chat.attachments.isEmpty && !reading {
+                Text("Прикрепите одно изображение")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7)
+            }
             if nextRequestNote && chat.busy {
                 Text("Новые параметры применятся со следующего запроса")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7)
@@ -449,7 +455,9 @@ struct ChatView: View {
                         ForEach(chat.attachments) { item in
                             HStack(spacing: 0) {
                                 AttachmentButton(item: item, vision: chat.capabilities.vision,
-                                                 localQR: chat.toolsEnabled && chat.selectedSkill == "qr", preview: openAttachment)
+                                                 localQR: !chat.isCaptioning && chat.toolsEnabled && chat.selectedSkill == "qr",
+                                                 needsProjector: chat.isCaptioning && !chat.capabilities.vision,
+                                                 preview: openAttachment)
                                     .frame(maxWidth: 212)
                                 Button { chat.attachments.removeAll(where: { $0.id == item.id }) } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -464,7 +472,7 @@ struct ChatView: View {
                     }
                 }
             }
-            TextField("Сообщение", text: $chat.draft, axis: .vertical)
+            TextField(chat.isCaptioning ? "Как описать изображение" : "Сообщение", text: $chat.draft, axis: .vertical)
                 .lineLimit(1...6).focused($focused).font(.body).padding(.horizontal, 7).padding(.top, 6)
                 .accessibilityIdentifier("composer")
             HStack(spacing: 9) {
@@ -475,14 +483,14 @@ struct ChatView: View {
                     Image(systemName: "plus").font(.title3.weight(.medium)).frame(width: 36, height: 36)
                         .background(.quaternary, in: Circle()).frame(height: 42)
                 }.disabled(reading).accessibilityLabel("Прикрепить")
-                if !catalog.isRemote || catalog.remoteProfile.tools { skillMenu }
+                if !chat.isCaptioning && (!catalog.isRemote || catalog.remoteProfile.tools) { skillMenu }
                 if ready {
                     thinkingControl
                     Button { tuning = true } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "slider.horizontal.3")
                             Text("\(chat.contextLimit / 1024)K").font(.caption.weight(.semibold))
-                        }.foregroundStyle(chat.memory.summary.isEmpty ? Color.secondary : Color.indigo)
+                        }.foregroundStyle(chat.isCaptioning || chat.memory.summary.isEmpty ? Color.secondary : Color.indigo)
                             .frame(minWidth: 52, minHeight: 40)
                     }.accessibilityLabel("Параметры модели").accessibilityValue("\(chat.contextLimit) токенов")
                 }

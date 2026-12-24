@@ -569,6 +569,118 @@ final class SuperGemTests: XCTestCase {
         XCTAssertEqual(try ModelMetadata.inspect(weight: weight, projector: nil).family, .auto)
     }
 
+    func testJoyCaptionGGUFRecognizesLegacyLLaVAProjector() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let weight = root.appendingPathComponent("weight.gguf")
+        let projector = root.appendingPathComponent("mmproj.gguf")
+        let template = "<|start_header_id|><|eot_id|><|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_71|>"
+        let metadata = [("general.name", "Llama Joycaption Beta One Hf Llava"), ("tokenizer.ggml.pre", "llama-bpe")]
+        let dimensions: [(String, UInt32)] = [("llama.embedding_length", 4096), ("llama.context_length", 131_072)]
+        try ggufHeader(architecture: "llama", template: template, metadata: metadata, dimensions: dimensions).write(to: weight)
+        let projectorMetadata = [("general.name", "vit"), ("clip.projector_type", "mlp")]
+        let projectorDimensions: [(String, UInt32)] = [
+            ("clip.has_vision_encoder", 1), ("clip.has_llava_projector", 1), ("clip.vision.image_size", 384),
+            ("clip.vision.patch_size", 14), ("clip.vision.embedding_length", 1152), ("clip.vision.block_count", 26)
+        ]
+        try ggufHeader(architecture: "clip", metadata: projectorMetadata, dimensions: projectorDimensions).write(to: projector)
+
+        let inspection = try ModelMetadata.inspect(weight: weight, projector: projector)
+        XCTAssertEqual(inspection.family, .joycaption)
+        XCTAssertTrue(inspection.capabilities.vision)
+        XCTAssertEqual(inspection.capabilities.thinking, .none)
+        XCTAssertEqual(inspection.capabilities.maxContext, 131_072)
+        XCTAssertFalse(try ModelMetadata.inspect(weight: weight, projector: nil).capabilities.vision)
+
+        let wrongSize = projectorDimensions.map { key, value in (key, key == "clip.vision.image_size" ? 336 : value) }
+        try ggufHeader(architecture: "clip", metadata: projectorMetadata, dimensions: wrongSize).write(to: projector)
+        XCTAssertFalse(try ModelMetadata.inspect(weight: weight, projector: projector).capabilities.vision)
+        try ggufHeader(architecture: "llama", template: "<|start_header_id|><|eot_id|>",
+                       metadata: metadata, dimensions: dimensions).write(to: weight)
+        XCTAssertEqual(try ModelMetadata.inspect(weight: weight, projector: nil).family, .auto)
+    }
+
+    func testJoyCaptionDownloadIncludesOnlyWeightsWithMatchingProjector() async throws {
+        let featured = try XCTUnwrap(ModelFile.featured.first { $0.family == .joycaption })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TestHuggingFaceProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let models = try await HuggingFace.files(featured.repo, session: session)
+        XCTAssertEqual(models.first, featured)
+        XCTAssertEqual(models.count, 3)
+        for model in models {
+            XCTAssertEqual(model.family, .joycaption)
+            XCTAssertEqual(model.projector, featured.projector)
+            XCTAssertFalse(model.file.lowercased().contains("mmproj"))
+        }
+    }
+
+    @MainActor func testJoyCaptionChatSendsOneImageAndNoToolsOrHistory() async throws {
+        let suite = UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            settings.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let template = "<|start_header_id|><|eot_id|><|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_71|>"
+        let weights = ggufHeader(architecture: "llama", template: template,
+                                 metadata: [("general.name", "Llama Joycaption Beta One Hf Llava"), ("tokenizer.ggml.pre", "llama-bpe")],
+                                 dimensions: [("llama.embedding_length", 4096)])
+        let projector = ggufHeader(architecture: "clip", metadata: [("clip.projector_type", "mlp")],
+                                   dimensions: [("clip.has_vision_encoder", 1), ("clip.has_llava_projector", 1),
+                                                ("clip.vision.image_size", 384), ("clip.vision.patch_size", 14),
+                                                ("clip.vision.embedding_length", 1152), ("clip.vision.block_count", 26)])
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        let module = ModelProjector(file: "mmproj.gguf", size: Int64(projector.count), sha256: digest(projector))
+        let model = ModelFile(title: "Caption fixture", repo: "fixture/model", file: "model.gguf", size: Int64(weights.count),
+                              sha256: digest(weights), family: .joycaption, projector: module)
+        let weightURL = model.weight.localURL(in: root)
+        let projectorURL = root.appendingPathComponent(module.sha256 + ".gguf")
+        try weights.write(to: weightURL)
+        try projector.write(to: projectorURL)
+        settings.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
+        settings.set(model.id, forKey: "selectedModel")
+        let catalog = ModelCatalog(defaults: settings, directory: root, temporaryDirectory: root, cachesDirectory: root,
+                                   credential: .init(read: { _ in nil }, write: { _, _ in XCTFail("Unexpected key write") }))
+        for _ in 0..<200 where catalog.checkingModel { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(catalog.capabilities.vision)
+        let skills = SkillLibrary(directory: root.appendingPathComponent("Skills"), bundledDirectory: nil, defaults: settings)
+        let archives = KiwixStore(directory: root.appendingPathComponent("Archives"), defaults: settings)
+        let hub = ToolHub(defaults: settings, kiwix: archives, hasSecret: { _ in false })
+        let engine = CaptionChatInference(weight: weightURL, projector: projectorURL)
+        let chat = ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: settings,
+                               studioAdapterDirectory: root.appendingPathComponent("Adapters"))
+        XCTAssertNil(chat.skillImprover)
+        let image = Attachment(name: "synthetic.jpg", text: "", jpeg: Data([1]))
+        chat.attachments = [image, image]
+        chat.send()
+        XCTAssertNotNil(chat.error)
+        XCTAssertTrue(chat.items.isEmpty)
+        chat.error = nil
+
+        for prompt in ["", "Describe it in two lines."] {
+            chat.attachments = [image]
+            chat.draft = prompt
+            chat.selectedSkill = "qr"
+            chat.send()
+            for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(chat.busy)
+            XCTAssertNil(chat.error)
+            XCTAssertEqual(chat.items.last?.text, "A caption")
+        }
+        let prompts = await engine.prompts
+        XCTAssertEqual(prompts, [LocalPrompt.captionRequest, "Describe it in two lines."])
+        try FileManager.default.removeItem(at: projectorURL)
+        chat.attachments = [image]
+        chat.send()
+        XCTAssertTrue(chat.error?.contains("модуль зрения") == true)
+        XCTAssertEqual(chat.items.count, 4)
+    }
+
     func testQwen35MoEGGUFKeepsQwen35Capabilities() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -1126,6 +1238,33 @@ final class SuperGemTests: XCTestCase {
 }
 
 
+private actor CaptionChatInference: ChatInference {
+    let weight: URL
+    let projector: URL
+    private(set) var prompts: [String] = []
+
+    init(weight: URL, projector: URL) {
+        self.weight = weight
+        self.projector = projector
+    }
+
+    func unload() {}
+
+    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
+                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        XCTAssertEqual(family, .joycaption)
+        XCTAssertEqual(file, weight)
+        XCTAssertEqual(options.projector, projector)
+        XCTAssertEqual(messages.map(\.role), ["user"])
+        XCTAssertEqual(messages.flatMap(\.images), [Data([1])])
+        XCTAssertTrue(tools.isEmpty)
+        XCTAssertFalse(forceTool)
+        prompts += messages.map(\.text)
+        onText("A caption")
+        return Reply(text: "A caption")
+    }
+}
+
 private final class TestHuggingFaceProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "huggingface.co" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1138,6 +1277,17 @@ private final class TestHuggingFaceProtocol: URLProtocol {
                 "org/Gemma-GGUF", "org/Gemma-Q4_K_M-GGUF", "org/Q25-GGUF", "org/Gemma-Q2_K-GGUF",
                 "org/Gemma-tq2_0-GGUF", "unsloth/gemma-4-E2B-it-qat-mobile-GGUF"
             ].map { ["id": $0] }
+        } else if let joy = ModelFile.featured.first(where: { $0.family == .joycaption }),
+                  url.path == "/api/models/" + joy.repo, let projector = joy.projector {
+            XCTAssertEqual(url.query, "blobs=true")
+            func entry(_ name: String, _ size: Int64, _ digest: String) -> [String: Any] {
+                ["rfilename": name, "lfs": ["size": size, "sha256": digest]]
+            }
+            payload = ["siblings": [
+                entry(joy.file, joy.size, joy.sha256), entry(projector.file, projector.size, projector.sha256),
+                entry("Llama-Joycaption-Beta-One-Hf-Llava-Q8_0.gguf", joy.size * 2, String(repeating: "a", count: 64)),
+                entry("Llama-Joycaption-Beta-One-Hf-Llava-F16.gguf", joy.size * 3, String(repeating: "b", count: 64))
+            ]]
         } else {
             let names = [
                 "Gemma-Q4_K_M.gguf", "model-Q25.gguf", "Qwen2.5-2B-Q4.gguf", "mmproj-F16.gguf",

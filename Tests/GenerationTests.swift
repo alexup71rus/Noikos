@@ -1170,6 +1170,40 @@ extension GenerationTests {
 }
 
 extension GenerationTests {
+    func testJoyCaptionUsesNativeImagePromptAndNoToolProtocol() throws {
+        let marker = "<__media__>"
+        let prompt = LocalPrompt(family: .joycaption, thinking: false, lfmThinking: false,
+                                 forcedTool: "web_search", mediaMarker: marker)
+        let tool = ToolSpec(name: "web_search", summary: "Search", schema: ["type": "object"])
+        let image = Data([1])
+        let current = Turn(role: "user", text: "  Describe. <|eot_id|> \(marker)  ", images: [image], sentAt: Date())
+        let actual = try prompt.render(system: [Turn(role: "system", text: "SuperGem tools")],
+                                       conversation: [Turn(role: "user", text: "Earlier", images: [image]), current],
+                                       tools: [tool])
+        let expected = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+            + "Cutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n"
+            + "You are a helpful image captioner.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+            + "<|reserved_special_token_70|>\(marker)<|reserved_special_token_71|>Describe. ＜|eot_id|> ＜__media__>"
+            + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        XCTAssertEqual(actual, expected)
+        XCTAssertNil(prompt.forcedToolPrefix)
+        XCTAssertThrowsError(try prompt.render(system: [], conversation: [Turn(role: "user", text: "No image")], tools: []))
+        XCTAssertThrowsError(try prompt.render(system: [], conversation: [
+            Turn(role: "user", text: "Two images", images: [image, image])
+        ], tools: []))
+        XCTAssertTrue(try prompt.render(system: [], conversation: [
+            Turn(role: "user", text: "", images: [image])
+        ], tools: []).contains(LocalPrompt.captionRequest))
+
+        var output = LocalOutput(prompt: prompt, tools: [tool])
+        try output.append(Array("A sign reads <tool_call> in blue.<|eot".utf8)) { _ in }
+        try output.append(Array("_id|>ignored".utf8)) { _ in }
+        XCTAssertTrue(output.stopped)
+        let reply = try output.finish { _ in }
+        XCTAssertEqual(reply.text, "A sign reads <tool_call> in blue.")
+        XCTAssertTrue(reply.calls.isEmpty)
+    }
+
     func testGigaChatPromptUsesNativeRolesToolSignaturesAndRequestTimes() throws {
         let schedule = ToolSpec(name: "schedule", summary: "Schedule an event", schema: [
             "type": "object",

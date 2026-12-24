@@ -136,6 +136,10 @@ struct LocalOutput {
             let markers: [String]
             switch state {
             case .text:
+                if family == .joycaption {
+                    markers = ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|start_header_id|>"]
+                    break
+                }
                 let boundaries: [String]
                 switch family {
                 case .gigachat: boundaries = [callEnd, "<|role_sep|>", "<s>", "</s>"]
