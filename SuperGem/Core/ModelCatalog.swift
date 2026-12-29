@@ -24,7 +24,7 @@ extension FileHandle {
 }
 
 struct ModelProjector: Codable, Hashable, Sendable {
-    let file: String
+    fileprivate(set) var file: String
     let size: Int64
     let sha256: String
 }
@@ -44,6 +44,13 @@ struct ModelAsset: Sendable {
     var format: Format { file.lowercased().hasSuffix(".litertlm") ? .litertlm : .gguf }
 
     var hasValidSHA256: Bool { Self.validSHA256(sha256) }
+
+    func matches(file path: String, size: Int64, sha256: String) -> Bool {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        return hasValidSHA256 && self.sha256 == sha256.lowercased() && self.size == size
+            && path.lowercased().hasSuffix("." + format.rawValue) && !path.contains("\\")
+            && components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
 
     static func validSHA256(_ sha256: String) -> Bool {
         sha256.utf8.count == 64 && sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
@@ -76,7 +83,7 @@ struct ModelAsset: Sendable {
 struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     let title: String
     let repo: String
-    let file: String
+    fileprivate(set) var file: String
     let size: Int64
     let sha256: String
     var family: ModelFamily
@@ -98,6 +105,20 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         projector.map { .init(repo: repo, file: $0.file, size: $0.size, sha256: $0.sha256) }
     }
     fileprivate var assets: [ModelAsset] { [weight] + (projection.map { [$0] } ?? []) }
+
+    // Keep the installed configuration and staged bytes. A new search result
+    // may only change the paths of matching assets in the same repository.
+    func refreshingPaths(from choice: ModelFile) -> Self {
+        guard repo.caseInsensitiveCompare(choice.repo) == .orderedSame,
+              weight.matches(file: choice.file, size: choice.size, sha256: choice.sha256) else { return self }
+        var result = self
+        result.file = choice.file
+        if let source = choice.projector,
+           projection?.matches(file: source.file, size: source.size, sha256: source.sha256) == true {
+            result.projector?.file = source.file
+        }
+        return result
+    }
     static var directory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Models", isDirectory: true)
     }
@@ -113,9 +134,10 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
     }
 
     var isLiteRT: Bool { weight.format == .litertlm }
+    private var catalogFile: String { Self.knownModels.first { $0.id == id }?.file ?? file }
     var displayName: String {
         if isLiteRT { return title + " LiteRT" }
-        if file == "gemma-4-E4B-it-Q8_0.gguf" { return title + " Q8" }
+        if catalogFile == "gemma-4-E4B-it-Q8_0.gguf" { return title + " Q8" }
         return title
     }
     var builtInDisplayName: String? {
@@ -126,10 +148,10 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         return ModelCapabilities(thinking: .toggle, maxContext: 32_768, vision: true,
                                  details: "LiteRT-LM", defaultTemperature: 1)
     }
-    var isGemmaE2BQuality: Bool { family == .gemma4 && file == "gemma-4-E2B-it-Q4_K_M.gguf" }
+    var isGemmaE2BQuality: Bool { family == .gemma4 && catalogFile == "gemma-4-E2B-it-Q4_K_M.gguf" }
     var isPriority: Bool {
         isLiteRT || isGemmaE2BQuality || ((family == .lfm3 || family == .qwen35) && projector != nil)
-            || (family == .gemma4 && file == "gemma-4-E4B-it-Q4_K_M.gguf")
+            || (family == .gemma4 && catalogFile == "gemma-4-E4B-it-Q4_K_M.gguf")
     }
 
     static let featured = [
@@ -419,6 +441,29 @@ struct ModelDownloadStaging {
         return Int64(size)
     }
 
+    func fetch(_ asset: ModelAsset, for model: inout ModelFile, offset: Int64,
+               configuration: URLSessionConfiguration = .ephemeral,
+               update: @escaping @Sendable (Int64) -> Void) async throws {
+        let partial = partialURL(for: model, sha256: asset.sha256)
+        do {
+            try await AssetTransfer.fetch(from: asset.downloadURL, size: asset.size, to: partial, offset: offset,
+                                          configuration: configuration, update: update)
+        } catch let error as TransferError where error.isMissingFile {
+            let relocated = try? await HuggingFace.relocatedAsset(asset, configuration: configuration)
+            try Task.checkCancellation()
+            guard let relocated else { throw error }
+            var refreshed = model
+            if asset.sha256 == model.sha256 { refreshed.file = relocated.file }
+            else { refreshed.projector?.file = relocated.file }
+            try prepare(refreshed)
+            model = refreshed
+            // Read the current offset in case the old URL wrote bytes before the failure.
+            let saved = savedBytes(for: relocated, in: refreshed)
+            try await AssetTransfer.fetch(from: relocated.downloadURL, size: relocated.size, to: partial, offset: saved,
+                                          configuration: configuration, update: update)
+        }
+    }
+
     private func directory(for model: ModelFile) -> URL {
         root.appendingPathComponent(model.id, isDirectory: true)
     }
@@ -464,6 +509,23 @@ enum HuggingFace {
         let siblings: [Entry]
     }
 
+    fileprivate static func relocatedAsset(_ asset: ModelAsset, configuration: URLSessionConfiguration) async throws -> ModelAsset? {
+        let url = URL(string: "https://huggingface.co/api/models")!.appending(path: asset.repo)
+            .appending(path: "revision/main").appending(queryItems: [.init(name: "blobs", value: "true")])
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let metadata = try await fetch(Metadata.self, from: url, session: session)
+        guard let path = matchingPath(for: asset, in: metadata, excluding: asset.file) else { return nil }
+        return ModelAsset(repo: asset.repo, file: path, size: asset.size, sha256: asset.sha256)
+    }
+
+    private static func matchingPath(for asset: ModelAsset, in metadata: Metadata, excluding: String? = nil) -> String? {
+        metadata.siblings.first { entry in
+            guard entry.rfilename != excluding, let lfs = entry.lfs, lfs.isValid else { return false }
+            return asset.matches(file: entry.rfilename, size: lfs.size, sha256: lfs.sha256)
+        }?.rfilename
+    }
+
     static func search(_ query: String, session: URLSession = .shared) async throws -> [String] {
         let url = URL(string: "https://huggingface.co/api/models")!.appending(queryItems: [
             .init(name: "search", value: query), .init(name: "filter", value: "gguf"),
@@ -503,8 +565,16 @@ enum HuggingFace {
         return candidates.compactMap { entry -> ModelFile? in
             let name = entry.rfilename.lowercased()
             guard !name.contains("mmproj"), let lfs = entry.lfs, seen.insert(lfs.sha256.lowercased()).inserted else { return nil }
-            if let known = ModelFile.knownModels.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
-                return known.isLiteRT ? nil : known
+            if var known = ModelFile.knownModels.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
+                guard !known.isLiteRT else { return nil }
+                if known.repo.caseInsensitiveCompare(repository) == .orderedSame,
+                   known.weight.matches(file: entry.rfilename, size: lfs.size, sha256: lfs.sha256) {
+                    known.file = entry.rfilename
+                    if let asset = known.projection, let path = matchingPath(for: asset, in: metadata) {
+                        known.projector?.file = path
+                    }
+                }
+                return known
             }
             let title = String((entry.rfilename as NSString).lastPathComponent.dropLast(5))
             let family = ModelFile.guess(repository + "/" + name)
@@ -547,6 +617,11 @@ private enum TransferError: LocalizedError {
     case badRange
     case incomplete
     case rangeIgnored
+
+    var isMissingFile: Bool {
+        if case .http(let code) = self { return code == 404 || code == 410 }
+        return false
+    }
 
     var canRetry: Bool {
         switch self {
@@ -900,6 +975,7 @@ final class ModelCatalog: ObservableObject {
     private let directory: URL
     private let cachesDirectory: URL
     private let staging: ModelDownloadStaging
+    private let downloadConfiguration: URLSessionConfiguration
     static let remote = "external"
     var current: ModelFile? {
         guard var model = installed.first(where: { $0.id == selection }) else { return nil }
@@ -919,12 +995,13 @@ final class ModelCatalog: ObservableObject {
 
     init(defaults: UserDefaults = .standard, directory: URL = ModelFile.directory,
          temporaryDirectory: URL = FileManager.default.temporaryDirectory, cachesDirectory: URL = .cachesDirectory,
-         credential: ProviderCredential = .keychain) {
+         credential: ProviderCredential = .keychain, downloadConfiguration: URLSessionConfiguration = .ephemeral) {
         self.defaults = defaults
         self.credential = credential
         providerState = SavedProviderState.open(defaults: defaults, credential: credential)
         self.directory = directory
         self.cachesDirectory = cachesDirectory
+        self.downloadConfiguration = downloadConfiguration
         staging = ModelDownloadStaging(root: directory.appendingPathComponent(".staging", isDirectory: true),
                                        modelDirectory: directory)
         selection = defaults.string(forKey: "selectedModel") ?? ""
@@ -983,7 +1060,7 @@ final class ModelCatalog: ObservableObject {
     func missingProjector(for model: ModelFile) -> ModelFile? {
         guard let installed = installed.first(where: { $0.id == model.id }),
               downloading?.id != model.id, !paused.contains(where: { $0.id == model.id }) else { return nil }
-        let bundle = installed.projector == nil ? model : installed
+        let bundle = installed.projector == nil ? model : installed.refreshingPaths(from: model)
         guard bundle.projector != nil, bundle.projectorURL(in: directory) == nil else { return nil }
         return bundle
     }
@@ -1227,21 +1304,23 @@ final class ModelCatalog: ObservableObject {
             return
         }
         let incumbent = installed.first { $0.id == choice.id }
-        let model = paused.first(where: { $0.id == choice.id })?.model
+        let base = paused.first(where: { $0.id == choice.id })?.model
             ?? ModelFile.knownModels.first { $0.id == choice.id }
             ?? (incumbent?.projector == nil && choice.projector != nil ? choice : incumbent ?? choice)
-        let missing = model.assets.filter { !$0.isInstalled(in: directory) }
+        let original = base.refreshingPaths(from: choice)
+        let missing = original.assets.filter { !$0.isInstalled(in: directory) }
         guard !missing.isEmpty else {
-            if incumbent != model { finishInstallation(model) }
-            updatePaused(model)
+            if incumbent != original { finishInstallation(original) }
+            updatePaused(original)
             return
         }
         let id = UUID()
         transferID = id
-        downloading = model
+        downloading = original
         progress = 0
         error = nil
         transfer = Task { [self] in
+            var model = original
             var verified: [(ModelAsset, URL)] = []
             var committing = false
             defer {
@@ -1276,8 +1355,8 @@ final class ModelCatalog: ObservableObject {
                     let part = transferPart
                     let partial = staging.partialURL(for: model, sha256: asset.sha256)
                     progress = Double(alreadySaved + offsets[index]) / Double(size)
-                    try await AssetTransfer.fetch(from: asset.downloadURL, size: asset.size, to: partial,
-                                                  offset: offsets[index]) { [weak self] bytes in
+                    try await staging.fetch(asset, for: &model, offset: offsets[index],
+                                            configuration: downloadConfiguration) { [weak self] bytes in
                         let fraction = Double(alreadySaved + bytes) / Double(size)
                         Task { @MainActor in
                             guard let self, self.transferID == id, self.transferPart == part, !self.isVerifying else { return }

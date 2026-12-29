@@ -127,7 +127,7 @@ enum TextImport {
         var hasArguments = false
         var named = StudioJSON.Object()
         var awaitingResults: ArraySlice<StudioCall> = []
-        var userTime: Date?
+        var userTime: (date: Date, utcOffset: Int)?
         var toolNames = Set(row.tools.map(\.name))
 
         for (field, value) in fields {
@@ -175,20 +175,19 @@ enum TextImport {
             case .system:
                 row.messages.append(StudioMessage(role: .system, text: value))
             case .user:
-                row.messages.append(StudioMessage(role: .user, text: value, sentAt: userTime))
+                row.messages.append(StudioMessage(role: .user, text: value, sentAt: userTime?.date,
+                                                  utcOffset: userTime?.utcOffset))
                 userTime = nil
             case .time:
-                let clock = ISO8601DateFormatter()
-                let date = clock.date(from: value)
-                clock.formatOptions.insert(.withFractionalSeconds)
-                guard let timestamp = date ?? clock.date(from: value) else {
+                guard let timestamp = WireFormat.parseTimestamp(value) else {
                     throw SuperGemError("Укажите «Время» в формате ISO 8601.")
                 }
                 if let index = row.messages.indices.last, row.messages[index].role == .user {
                     guard row.messages[index].sentAt == nil else {
                         throw SuperGemError("Для запроса можно указать одно время.")
                     }
-                    row.messages[index].sentAt = timestamp
+                    row.messages[index].sentAt = timestamp.date
+                    row.messages[index].utcOffset = timestamp.utcOffset
                 } else {
                     userTime = timestamp
                 }

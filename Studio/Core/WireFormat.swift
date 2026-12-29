@@ -4,6 +4,26 @@ import Foundation
 enum WireFormat {
     typealias Object = StudioJSON.Object
 
+    private static let timestampPattern = #/
+        [^T]+T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?
+        (?:[Zz]|(?<sign>[+-])(?<hours>[0-9]{2})(?::?(?<minutes>[0-9]{2})(?::?(?<seconds>[0-9]{2}))?)?)
+        /#
+
+    static func parseTimestamp(_ value: String) -> (date: Date, utcOffset: Int)? {
+        guard let zone = value.wholeMatch(of: timestampPattern) else { return nil }
+        let hours = zone.hours.flatMap { Int($0) } ?? 0
+        let minutes = zone.minutes.flatMap { Int($0) } ?? 0
+        let seconds = zone.seconds.flatMap { Int($0) } ?? 0
+        let magnitude = hours * 3600 + minutes * 60 + seconds
+        guard minutes < 60, seconds < 60, magnitude <= 64_800 else { return nil }
+        let offset = zone.sign == "-" ? -magnitude : magnitude
+
+        let clock = ISO8601DateFormatter()
+        if let date = clock.date(from: value) { return (date, offset) }
+        clock.formatOptions.insert(.withFractionalSeconds)
+        return clock.date(from: value).map { ($0, offset) }
+    }
+
     static func function(_ tool: StudioTool) throws -> Object {
         try definition(tool, parameters: tool.spec().schema)
     }
@@ -51,8 +71,16 @@ enum WireFormat {
         if !forRepair { try row.check() }
         let messages: [Object] = try row.messages.map { m in
             var object: Object = ["role": m.role.rawValue, "content": m.text]
-            if let date = m.sentAt { object["sent_at"] = ISO8601DateFormatter().string(from: date) }
-            if let offset = m.utcOffset { object["utc_offset_seconds"] = offset }
+            if let date = m.sentAt {
+                let clock = ISO8601DateFormatter()
+                if date.timeIntervalSinceReferenceDate.rounded() != date.timeIntervalSinceReferenceDate {
+                    clock.formatOptions.insert(.withFractionalSeconds)
+                }
+                object["sent_at"] = clock.string(from: date)
+                if m.role == .user {
+                    object["utc_offset_seconds"] = m.utcOffset ?? TimeZone.current.secondsFromGMT(for: date)
+                }
+            }
             if let card = m.cardFallback { object["supergem_card_fallback"] = card.rawValue }
             if let generation = m.generation {
                 object["supergem_generation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(generation))
@@ -155,11 +183,10 @@ enum WireFormat {
                 message.availableTools = names
             }
             if let raw = msg["sent_at"] as? String {
-                let clock = ISO8601DateFormatter()
-                let seconds = clock.date(from: raw)
-                clock.formatOptions.insert(.withFractionalSeconds)
-                guard let date = seconds ?? clock.date(from: raw) else { throw SuperGemError("Проверьте sent_at в формате ISO 8601.") }
-                message.sentAt = date
+                guard let timestamp = parseTimestamp(raw) else { throw SuperGemError("Проверьте sent_at в формате ISO 8601.") }
+                message.sentAt = timestamp.date
+                // Studio exports the instant in UTC and stores the original offset separately.
+                if role == .user, message.utcOffset == nil { message.utcOffset = timestamp.utcOffset }
             }
             if let calls = msg["tool_calls"], !(calls is NSNull) {
                 guard let list = calls as? [Object] else { throw SuperGemError("В tool_calls нужен массив вызовов.") }

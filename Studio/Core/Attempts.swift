@@ -26,47 +26,78 @@ struct TrainingSelection {
 
     static func dialogForComparison(_ row: StudioRecord, in rows: [StudioRecord]) -> StudioRecord? {
         guard row.issue == nil, (try? row.check()) != nil else { return nil }
-        let earlier = rows.prefix { $0.id != row.id }
-        let selection = Self(Array(earlier) + [row], comparisonTarget: row.id)
-        return selection.dialogs.last
+        let selection = Self(rows.filter { $0.id != row.id } + [row], comparisonTarget: row.id)
+        return selection.dialogs.first
     }
 
     private init(_ rows: [StudioRecord], comparisonTarget: UUID?) {
-        // Retain every selected parent while composing branches, but emit only
-        // the tips. Excluded phone turns break the chain at that point.
+        let byID = Dictionary(grouping: rows, by: \.id)
+        let selected = byID.compactMapValues { matches -> StudioRecord? in
+            guard matches.count == 1, let row = matches.first,
+                  row.suitable || row.id == comparisonTarget else { return nil }
+            return row
+        }
+        for (id, matches) in byID where matches.count > 1 && matches.contains(where: \.suitable) {
+            disconnected.insert(id)
+        }
+
+        let candidates = comparisonTarget.flatMap { selected[$0] }.map { [$0] } ?? rows
         var assembled = [UUID: StudioRecord]()
         var joinedParents = Set<UUID>()
-        for row in rows where row.suitable || row.id == comparisonTarget {
-            let parentID = row.phone?.previousID ?? row.attempt?.previousID
-            let parent = parentID.flatMap { assembled[$0] }
-            if let parent, let joined = Self.join(parent, with: row) {
-                assembled[row.id] = joined
-                joinedParents.insert(parent.id)
-            } else if row.phone == nil && parentID != nil && row.id != comparisonTarget {
-                disconnected.insert(row.id)
-                continue
-            } else {
-                assembled[row.id] = row
+        var resolved = Set<UUID>()
+        for candidate in candidates where selected[candidate.id] != nil && !resolved.contains(candidate.id) {
+            // SQLite insertion order can differ from chat order after a reimport.
+            // Follow explicit links, then assemble each path from parent to child.
+            var path = [(row: StudioRecord, previousID: UUID?, parentID: UUID?)]()
+            var positions = [UUID: Int]()
+            var cycleStart: Int?
+            var next: StudioRecord? = candidate
+            while let row = next, !resolved.contains(row.id) {
+                if let position = positions[row.id] {
+                    cycleStart = position
+                    break
+                }
+                positions[row.id] = path.count
+                let previousID = row.phone != nil ? row.phone?.previousID : row.attempt?.previousID
+                let parent = previousID.flatMap { selected[$0] }.flatMap { Self.sameHistory($0, row) ? $0 : nil }
+                path.append((row, previousID, parent?.id))
+                next = parent
             }
-            includedCount += 1
+            // Ignore every link within a cycle. The first loaded member must
+            // not decide which history a later reply receives.
+            for i in path.indices.reversed() {
+                let (row, previousID, parentID) = path[i]
+                resolved.insert(row.id)
+                let parent = i < (cycleStart ?? path.endIndex) ? parentID.flatMap { assembled[$0] } : nil
+                if let parent, let joined = Self.join(parent, with: row) {
+                    assembled[row.id] = joined
+                    joinedParents.insert(parent.id)
+                } else if row.phone == nil && previousID != nil && row.id != comparisonTarget {
+                    disconnected.insert(row.id)
+                    continue
+                } else {
+                    assembled[row.id] = row
+                }
+                includedCount += 1
+            }
         }
-        dialogs = rows.compactMap { row -> StudioRecord? in
+        dialogs = candidates.compactMap { row -> StudioRecord? in
             guard !joinedParents.contains(row.id), let dialog = assembled[row.id],
                   !dialog.targets.isEmpty || row.id == comparisonTarget else { return nil }
             return dialog
         }
     }
 
-    static func join(_ parent: StudioRecord, with row: StudioRecord) -> StudioRecord? {
+    private static func sameHistory(_ parent: StudioRecord, _ row: StudioRecord) -> Bool {
         if let phone = row.phone {
-            guard parent.phone?.chatID == phone.chatID else { return nil }
-        } else {
-            guard let attempt = row.attempt, let older = parent.attempt, older.modelPath == attempt.modelPath else {
-                return nil
-            }
+            return parent.phone?.chatID == phone.chatID
         }
+        guard parent.phone == nil, let older = parent.attempt, let attempt = row.attempt else { return false }
+        return older.modelPath == attempt.modelPath
+    }
 
-        guard parent.messages.count + row.messages.count <= 256 else { return nil }
+    static func join(_ parent: StudioRecord, with row: StudioRecord) -> StudioRecord? {
+        guard Self.sameHistory(parent, row), parent.messages.count + row.messages.count <= 256 else { return nil }
         var combined = row
         combined.tools = parent.tools
         let parentTools = Dictionary(parent.tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })

@@ -7,21 +7,25 @@ struct AttachmentPreview: View {
     let item: Attachment
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var imageData: Data?
+    @State private var failed = false
 
     private var fileType: String { (item.name as NSString).pathExtension.lowercased() }
 
     private var copyableText: String? {
         if item.photoUnavailable == true { return item.recoveredPhotoText }
-        return item.availableJPEG == nil ? item.text : nil
+        return item.isPhoto ? nil : item.text
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if let jpeg = item.availableJPEG {
+                if let jpeg = imageData {
                     PhotoPreview(data: jpeg, name: item.name)
                         .background(Color.black.ignoresSafeArea())
-                } else if item.photoUnavailable == true {
+                } else if item.hasPhoto && !failed {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if item.isPhoto {
                     if let recoveredText = item.recoveredPhotoText {
                         VStack(alignment: .leading, spacing: 0) {
                             Label("Фото недоступно. Сохранился распознанный текст.", systemImage: "photo")
@@ -65,7 +69,14 @@ struct AttachmentPreview: View {
                 copied = false
             }
         }
-        .preferredColorScheme(item.availableJPEG == nil ? nil : .dark)
+        .task(id: item.id) {
+            guard item.hasPhoto else { return }
+            let bytes = await item.loadJPEG()
+            guard !Task.isCancelled else { return }
+            imageData = bytes
+            failed = bytes == nil
+        }
+        .preferredColorScheme(item.hasPhoto && !failed ? .dark : nil)
     }
 }
 

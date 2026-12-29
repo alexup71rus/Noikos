@@ -1,151 +1,5 @@
 import Foundation
 import Combine
-import CryptoKit
-import Darwin
-
-struct ModelStudioAdapter: Identifiable, Equatable, Sendable {
-    let url: URL
-    let title: String
-    let checksum: String?
-    fileprivate let stamp: StudioAdapterFileStamp
-    var id: String { url.lastPathComponent }
-
-    static var directory: URL {
-        URL.applicationSupportDirectory.appendingPathComponent("StudioAdapters", isDirectory: true)
-    }
-}
-
-private struct LegacyStudioAdapter: Decodable {
-    let id: UUID
-    let title: String
-    let enabled: Bool
-    let strength: Float
-
-    var filename: String { id.uuidString + ".gguf" }
-}
-
-private struct StudioAdapterPreferences: Codable {
-    var selection: String?
-    var strengths: [String: Float] = [:]
-}
-
-fileprivate struct StudioAdapterFileStamp: Equatable, Sendable {
-    let device: dev_t
-    let inode: ino_t
-    let size: off_t
-    let modified: timespec
-    let changed: timespec
-
-    init?(_ url: URL) {
-        var info = stat()
-        guard url.withUnsafeFileSystemRepresentation({ lstat($0, &info) }) == 0,
-              info.st_mode & S_IFMT == S_IFREG else { return nil }
-        device = info.st_dev
-        inode = info.st_ino
-        size = info.st_size
-        modified = info.st_mtimespec
-        changed = info.st_ctimespec
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
-            && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
-            && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
-    }
-}
-
-private final class StudioAdapterMonitor {
-    private let source: DispatchSourceFileSystemObject
-
-    init?(url: URL, onChange: @escaping @MainActor () -> Void) {
-        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return open(path, O_EVTONLY | O_NOFOLLOW)
-        }
-        guard fd >= 0 else { return nil }
-        source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke], queue: .main
-        )
-        source.setEventHandler { MainActor.assumeIsolated { onChange() } }
-        source.setCancelHandler { close(fd) }
-        source.activate()
-    }
-
-    deinit { source.cancel() }
-}
-
-private actor StudioAdapterIndex {
-    struct Candidate: Sendable {
-        let url: URL
-        let checksum: String?
-        var legacyTitle: String? = nil
-    }
-
-    #if canImport(llama)
-    private struct Check {
-        let stamp: StudioAdapterFileStamp
-        let title: String?
-    }
-
-    private var baseURL: URL?
-    private var baseStamp: StudioAdapterFileStamp?
-    private var base: StudioAdapter.Base?
-    private var checks: [URL: Check] = [:]
-    #endif
-
-    func scan(_ candidates: [Candidate], baseURL url: URL, checksum: String) -> [ModelStudioAdapter] {
-        #if canImport(llama)
-        // Inspect only the active base, and only if a candidate exists.
-        guard !candidates.isEmpty, let stamp = StudioAdapterFileStamp(url) else {
-            checks.removeAll()
-            return []
-        }
-        if url != baseURL || stamp != baseStamp {
-            baseURL = url
-            baseStamp = stamp
-            base = try? StudioAdapter.inspectBase(at: url, checksum: checksum)
-            checks.removeAll()
-        }
-        guard let base, StudioAdapterFileStamp(url) == stamp else { return [] }
-        var current: [URL: Check] = [:]
-        var adapters: [ModelStudioAdapter] = []
-        for candidate in candidates {
-            guard !Task.isCancelled, let stamp = StudioAdapterFileStamp(candidate.url) else { continue }
-            let check: Check
-            if let cached = checks[candidate.url], cached.stamp == stamp {
-                check = cached
-            } else {
-                let title = validatedTitle(of: candidate, against: base)
-                guard StudioAdapterFileStamp(candidate.url) == stamp else { continue }
-                check = Check(stamp: stamp, title: title)
-            }
-            current[candidate.url] = check
-            if let title = check.title {
-                adapters.append(ModelStudioAdapter(url: candidate.url, title: candidate.legacyTitle ?? title,
-                                                   checksum: candidate.checksum, stamp: stamp))
-            }
-        }
-        checks = current
-        return adapters.sorted {
-            let order = $0.title.localizedStandardCompare($1.title)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
-        #else
-        []
-        #endif
-    }
-
-    #if canImport(llama)
-    private func validatedTitle(of candidate: Candidate, against base: StudioAdapter.Base) -> String? {
-        guard let data = try? StudioAdapter.read(from: candidate.url) else { return nil }
-        if let checksum = candidate.checksum {
-            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            guard actual == checksum else { return nil }
-        }
-        return try? StudioAdapter.validate(data, against: base)
-    }
-    #endif
-}
 
 private struct ToolApprovalDenied: LocalizedError {
     var errorDescription: String? { "Действие отменено." }
@@ -293,6 +147,23 @@ struct ChatItem: Identifiable, Codable {
     }
     var interruption: Interruption?
     var continuesPrevious: Bool?
+    // Reconstruct the history visible at the limit without saving the prompt or any media twice.
+    struct ContinuationHistory: Codable {
+        let replayTools: Bool
+        let includeRecap: Bool
+        let includeInterruption: Bool
+        let limit: Int
+    }
+    var continuationHistory: ContinuationHistory?
+
+    // Keep only the excerpts used in the final prompt. The saved batch contains
+    // executed calls, unlike an in-flight prompt which can also contain a rejected proposal.
+    mutating func recordToolResults(from prompt: [Turn]) {
+        for (index, turn) in zip(toolTurns.indices, prompt.dropFirst()) where turn.role == "tool" {
+            guard toolTurns[index].role == "tool", toolTurns[index].callID == turn.callID else { continue }
+            toolTurns[index].text = turn.text
+        }
+    }
 
     var hasUnconfirmedWrite: Bool {
         activities.contains { $0.writeState == .unknown || $0.writeState == .executing }
@@ -351,61 +222,18 @@ struct ToolApproval: Identifiable {
     let detail: String
 }
 
-protocol ChatInference: Actor {
-    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
-                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply
-    func unload() async
-    func resetConversation() async
-}
-
-extension ChatInference {
-    func resetConversation() async { await unload() }
-}
-
-extension LocalEngine: ChatInference {}
-extension LiteRTEngine: ChatInference {}
-
-/// One active runtime per chat, including summary generation and skill editing.
-actor OnDeviceEngine: ChatInference {
-    private let gguf: any ChatInference
-    private let liteRT: any ChatInference
-    private var active: (any ChatInference)?
-
-    init(gguf: any ChatInference = LocalEngine(), liteRT: any ChatInference = LiteRTEngine()) {
-        self.gguf = gguf
-        self.liteRT = liteRT
-    }
-
-    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
-                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
-        let next = file.pathExtension.lowercased() == "litertlm" ? liteRT : gguf
-        if let active, active !== next { await active.unload() }
-        try Task.checkCancellation()
-        active = next
-        return try await next.generate(file: file, family: family, messages: messages, tools: tools,
-                                       thinking: thinking, forceTool: forceTool, options: options, onText: onText)
-    }
-
-    func resetConversation() async {
-        await active?.resetConversation()
-    }
-
-    func unload() async {
-        let current = active
-        active = nil
-        await current?.unload()
-    }
-}
-
 @MainActor
 final class ChatSession: ObservableObject {
     @Published private(set) var items: [ChatItem] = []
-    @Published private(set) var busy = false
+    @Published private(set) var busy = false {
+        didSet { studioAdapterLibrary.paused = studioAdapterControlsDisabled }
+    }
     @Published private(set) var hasUnavailableHistory = false
     @Published private(set) var loadingHistory = false
     @Published private(set) var historyRecoveryNotice: String?
-    @Published private var studioAdapterSnapshot: (modelID: String, adapters: [ModelStudioAdapter])?
-    @Published private var improvingSkill = false
+    @Published private var improvingSkill = false {
+        didSet { studioAdapterLibrary.paused = studioAdapterControlsDisabled }
+    }
     @Published var approval: ToolApproval?
     @Published var skillDraft: SkillDraft?
     @Published var draft = ""
@@ -417,6 +245,7 @@ final class ChatSession: ObservableObject {
         didSet { if !modelKey.isEmpty { settings.save(modelKey, defaults: defaults) } }
     }
     @Published private(set) var usage = 0
+    private(set) var usageIsEstimate = false
     @Published private(set) var memory = ContextMemory()
     @Published var toolsEnabled: Bool {
         didSet {
@@ -443,6 +272,22 @@ final class ChatSession: ObservableObject {
         return result
     }
     var contextLimit: Int { settings.effectiveLimit(capabilities) }
+    var contextUsage: ContextUsage? {
+        guard usage > 0, !items.isEmpty else { return nil }
+        if catalog.isRemote {
+            guard currentScope == "remote." + modelKey else { return nil }
+        } else {
+            guard let model = catalog.current, currentScope == "local" else { return nil }
+            if let lastModel = items.last?.modelSHA256, lastModel != model.id { return nil }
+        }
+        return ContextUsage(tokens: usage, limit: contextLimit)
+    }
+
+    // The local engine or a provider's usage event supersedes the prompt estimate.
+    private func recordUsage(_ tokens: Int, estimated: Bool = false) {
+        usageIsEstimate = estimated && tokens > 0
+        usage = tokens
+    }
     var isCaptioning: Bool { !catalog.isRemote && catalog.current?.family == .joycaption }
     var supportsTemperature: Bool {
         guard var profile = selectedRemote else { return true }
@@ -450,24 +295,8 @@ final class ChatSession: ObservableObject {
         return profile.supportsTemperature
     }
     private var selectedRemote: RemoteProfile? { catalog.isRemote ? catalog.remoteProfile : nil }
-    private var studioAdapterModel: ModelFile? {
-        #if canImport(llama)
-        guard let model = catalog.current, !model.isLiteRT, model.family != .joycaption,
-              model.weight.hasValidSHA256 else { return nil }
-        return model
-        #else
-        return nil
-        #endif
-    }
-    var studioAdapters: [ModelStudioAdapter] {
-        guard let snapshot = studioAdapterSnapshot, snapshot.modelID == studioAdapterModel?.id else { return [] }
-        return snapshot.adapters
-    }
-    var selectedStudioAdapter: ModelStudioAdapter? {
-        guard let model = studioAdapterModel else { return nil }
-        let selection = adapterPreferences(for: model).selection
-        return studioAdapters.first { $0.id == selection }
-    }
+    var studioAdapters: [ModelStudioAdapter] { studioAdapterLibrary.adapters }
+    var selectedStudioAdapter: ModelStudioAdapter? { studioAdapterLibrary.selected }
     var studioAdapterControlsDisabled: Bool { busy || improvingSkill }
     private var runtime: SkillRuntime { SkillRuntime(hub: hub, library: skills, active: active) }
     var availableTools: [ToolSpec] { hub.specs() + runtime.bindings.map(\.spec) }
@@ -488,12 +317,7 @@ final class ChatSession: ObservableObject {
     let engine: any ChatInference
     private let defaults: UserDefaults
     private let store: ChatStore?
-    private let studioAdapterDirectory: URL
-    private let studioAdapterIndex = StudioAdapterIndex()
-    private var studioAdapterDirectoryMonitor: StudioAdapterMonitor?
-    private var studioAdapterFileMonitors: [StudioAdapterMonitor] = []
-    private var studioAdapterRefresh: Task<Void, Never>?
-    private var studioAdaptersNeedRefresh = false
+    private let studioAdapterLibrary: ChatStudioAdapters
     private var checkpoint: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
     private var historyPaused = false
@@ -512,7 +336,7 @@ final class ChatSession: ObservableObject {
         self.engine = engine
         self.defaults = defaults
         self.store = store
-        self.studioAdapterDirectory = studioAdapterDirectory
+        self.studioAdapterLibrary = ChatStudioAdapters(catalog: catalog, defaults: defaults, directory: studioAdapterDirectory)
         self.toolsEnabled = defaults.object(forKey: "chat.tools") as? Bool ?? true
         self.catalog = catalog
         self.skills = skills
@@ -544,11 +368,8 @@ final class ChatSession: ObservableObject {
             self.hub.registerSkillServers(updated.filter { !disabled.contains($0.id) }.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
-        catalog.$selection.combineLatest(catalog.$installed.map { $0.map(\.id) })
-            .removeDuplicates { $0 == $1 }
-            .sink { [weak self] _ in self?.refreshStudioAdapters() }
+        studioAdapterLibrary.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &observers)
-        monitorStudioAdapterDirectory()
     }
 
     func restoreHistory(directoryError: Error? = nil) async {
@@ -578,7 +399,7 @@ final class ChatSession: ObservableObject {
             contextStart = restored.contextStart
             currentScope = restored.currentScope
             memory = restored.memory
-            usage = restored.usage
+            recordUsage(restored.usage, estimated: restored.usageIsEstimate ?? currentScope.hasPrefix("remote."))
         case .success(nil): items = []
         case .failure:
             items = []
@@ -594,189 +415,26 @@ final class ChatSession: ObservableObject {
         modelKey = ""
         settings = .load(key, remote: remote, defaults: defaults)
         modelKey = key
-        usage = 0
+        recordUsage(0)
     }
 
-    private func legacyAdapter(for model: ModelFile) -> LegacyStudioAdapter? {
-        guard let data = defaults.data(forKey: "studio.adapter." + model.sha256) else { return nil }
-        return try? JSONDecoder().decode(LegacyStudioAdapter.self, from: data)
-    }
+    func selectStudioAdapter(_ id: String?) { studioAdapterLibrary.select(id) }
 
-    private func adapterPreferences(for model: ModelFile) -> StudioAdapterPreferences {
-        if let data = defaults.data(forKey: "studio.adapters." + model.sha256),
-           let preferences = try? JSONDecoder().decode(StudioAdapterPreferences.self, from: data) {
-            return preferences
-        }
-        guard let legacy = legacyAdapter(for: model), (0...2).contains(legacy.strength) else { return .init() }
-        return .init(selection: legacy.enabled ? legacy.filename : nil, strengths: [legacy.filename: legacy.strength])
-    }
-
-    private func saveAdapterPreferences(_ preferences: StudioAdapterPreferences, for model: ModelFile) {
-        guard let data = try? JSONEncoder().encode(preferences) else { return }
-        objectWillChange.send()
-        defaults.set(data, forKey: "studio.adapters." + model.sha256)
-    }
-
-    func selectStudioAdapter(_ id: String?) {
-        guard !studioAdapterControlsDisabled, let model = studioAdapterModel,
-              id == nil || studioAdapters.contains(where: { $0.id == id }) else { return }
-        var preferences = adapterPreferences(for: model)
-        preferences.selection = id
-        saveAdapterPreferences(preferences, for: model)
-    }
-
-    func studioAdapterStrength(_ id: String) -> Float {
-        guard let model = studioAdapterModel, let strength = adapterPreferences(for: model).strengths[id],
-              (0...2).contains(strength) else { return 1 }
-        return strength
-    }
+    func studioAdapterStrength(_ id: String) -> Float { studioAdapterLibrary.strength(id) }
 
     func updateStudioAdapter(_ id: String, strength: Float) {
-        guard !studioAdapterControlsDisabled, let model = studioAdapterModel, (0...2).contains(strength),
-              studioAdapters.contains(where: { $0.id == id }) else { return }
-        var preferences = adapterPreferences(for: model)
-        preferences.strengths[id] = strength
-        saveAdapterPreferences(preferences, for: model)
+        studioAdapterLibrary.updateStrength(id, strength: strength)
     }
 
-    func removeStudioAdapter(_ adapter: ModelStudioAdapter) throws {
-        guard !studioAdapterControlsDisabled else {
-            throw SuperGemError("Дождитесь окончания генерации и повторите удаление.")
-        }
-        let id = adapter.id
-        guard let model = studioAdapterModel, studioAdapters.contains(adapter),
-              StudioAdapterFileStamp(adapter.url) == adapter.stamp else {
-            refreshStudioAdapters()
-            throw SuperGemError("Список LoRA изменился. Выберите адаптер заново.")
-        }
-        do {
-            try FileManager.default.removeItem(at: adapter.url)
-        } catch let error as CocoaError where error.code == .fileNoSuchFile { }
-        var preferences = adapterPreferences(for: model)
-        if preferences.selection == id { preferences.selection = nil }
-        preferences.strengths.removeValue(forKey: id)
-        saveAdapterPreferences(preferences, for: model)
-        if legacyAdapter(for: model)?.filename == id {
-            defaults.removeObject(forKey: "studio.adapter." + model.sha256)
-        }
-        studioAdapterSnapshot = (model.id, studioAdapters.filter { $0.id != id })
-        refreshStudioAdapters()
-    }
+    func removeStudioAdapter(_ adapter: ModelStudioAdapter) throws { try studioAdapterLibrary.remove(adapter) }
 
     private func activeAdapter(for model: ModelFile?) throws -> LocalAdapter? {
-        guard let model, model.id == studioAdapterModel?.id,
-              adapterPreferences(for: model).selection != nil else { return nil }
-        guard studioAdapterSnapshot?.modelID == model.id else {
-            throw SuperGemError("Проверяю LoRA выбранной модели. Повторите отправку через несколько секунд.")
-        }
-        guard let adapter = selectedStudioAdapter else { return nil }
-        guard StudioAdapterFileStamp(adapter.url) == adapter.stamp else {
-            refreshStudioAdapters()
-            throw SuperGemError("Файл LoRA изменился. Дождитесь окончания проверки и повторите отправку.")
-        }
-        return LocalAdapter(url: adapter.url, scale: studioAdapterStrength(adapter.id), expectedSHA256: adapter.checksum)
+        try studioAdapterLibrary.activeAdapter(for: model)
     }
 
-    private func monitorStudioAdapterDirectory() {
-        guard studioAdapterDirectoryMonitor == nil else { return }
-        try? FileManager.default.createDirectory(at: studioAdapterDirectory, withIntermediateDirectories: true)
-        studioAdapterDirectoryMonitor = StudioAdapterMonitor(url: studioAdapterDirectory) { [weak self] in
-            self?.refreshStudioAdapters()
-        }
-    }
+    func refreshStudioAdapters() { studioAdapterLibrary.refresh() }
 
-    func refreshStudioAdapters() {
-        studioAdaptersNeedRefresh = true
-        startStudioAdapterRefresh()
-    }
-
-    func importAdapter(_ urls: [URL]) async throws -> String {
-        #if canImport(llama)
-        guard let model = studioAdapterModel else {
-            if isCaptioning {
-                throw SuperGemError("Для импорта LoRA выберите совместимую базовую модель GGUF.")
-            }
-            if catalog.current?.isLiteRT == true {
-                throw SuperGemError("Для этой LoRA выберите Gemma в формате GGUF. Версия LiteRT-LM использует другой движок.")
-            }
-            throw SuperGemError("Сначала выберите скачанную модель GGUF, для которой создана LoRA.")
-        }
-        let url = catalog.installedWeightURL(model)
-        let folder = studioAdapterDirectory
-        let title = try await Task.detached(priority: .userInitiated) {
-            try AdapterImport.install(urls, baseURL: url, checksum: model.sha256, directory: folder)
-        }.value
-        refreshStudioAdapters()
-        return "«\(title)» доступна для \(model.displayName). Выберите её в меню LoRA вверху чата."
-        #else
-        throw SuperGemError("В этой сборке нет движка GGUF.")
-        #endif
-    }
-
-    private func startStudioAdapterRefresh() {
-        guard !studioAdapterControlsDisabled, studioAdapterRefresh == nil else { return }
-        studioAdapterRefresh = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard let self else { return }
-            defer {
-                studioAdapterRefresh = nil
-                if studioAdaptersNeedRefresh { startStudioAdapterRefresh() }
-            }
-            guard !studioAdapterControlsDisabled else { return }
-            studioAdaptersNeedRefresh = false
-            monitorStudioAdapterDirectory()
-            guard let model = studioAdapterModel else {
-                studioAdapterFileMonitors = []
-                studioAdapterSnapshot = nil
-                return
-            }
-            guard let candidates = studioAdapterCandidates(for: model) else { return }
-            // A direct USB copy may keep writing after the directory entry first appears.
-            studioAdapterFileMonitors = candidates.compactMap { candidate in
-                StudioAdapterMonitor(url: candidate.url) { [weak self] in self?.refreshStudioAdapters() }
-            }
-            let adapters = await studioAdapterIndex.scan(candidates, baseURL: catalog.installedWeightURL(model),
-                                                         checksum: model.sha256)
-            guard !studioAdapterControlsDisabled, studioAdapterModel?.id == model.id, !studioAdaptersNeedRefresh else {
-                studioAdaptersNeedRefresh = true
-                return
-            }
-            // A USB transfer can remove an adapter or leave a partial file during a copy.
-            // Only confirmed absence should forget the selection and strength.
-            let files = Set(candidates.map { $0.url.lastPathComponent })
-            var preferences = adapterPreferences(for: model)
-            let missing = preferences.selection.map { !files.contains($0) } ?? false
-            if missing || !files.isSuperset(of: preferences.strengths.keys) {
-                if missing { preferences.selection = nil }
-                preferences.strengths = preferences.strengths.filter { files.contains($0.key) }
-                saveAdapterPreferences(preferences, for: model)
-            }
-            if let legacy = legacyAdapter(for: model), !files.contains(legacy.filename) {
-                defaults.removeObject(forKey: "studio.adapter." + model.sha256)
-            }
-            if studioAdapterSnapshot?.modelID != model.id || studioAdapterSnapshot?.adapters != adapters {
-                studioAdapterSnapshot = (model.id, adapters)
-            }
-        }
-    }
-
-    private func studioAdapterCandidates(for model: ModelFile) -> [StudioAdapterIndex.Candidate]? {
-        let legacy = legacyAdapter(for: model)
-        let prefix = model.sha256 + "."
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: studioAdapterDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        ) else { return nil }
-        return files.compactMap { url in
-            let filename = url.lastPathComponent
-            if let legacy, filename == legacy.filename {
-                return .init(url: url, checksum: nil, legacyTitle: legacy.title)
-            }
-            guard filename.hasPrefix(prefix), filename.hasSuffix(".gguf") else { return nil }
-            let checksum = String(filename.dropFirst(prefix.count).dropLast(".gguf".count))
-            guard ModelAsset.validSHA256(checksum) else { return nil }
-            return .init(url: url, checksum: checksum)
-        }
-    }
+    func importAdapter(_ urls: [URL]) async throws -> String { try await studioAdapterLibrary.importAdapter(urls) }
 
     func refreshServers() {
         hub.registerSkillServers(availableSkills.flatMap(\.servers))
@@ -808,7 +466,7 @@ final class ChatSession: ObservableObject {
         hasUnavailableHistory = false
         historyRecoveryNotice = nil
         memory = ContextMemory()
-        usage = 0
+        recordUsage(0)
         draft = ""
         attachments = []
         selectedSkill = nil
@@ -824,13 +482,17 @@ final class ChatSession: ObservableObject {
         guard let store else { return }
         do {
             try await store.finishWrites(recovering: discarding || items.isEmpty ? nil : historySnapshot)
+            store.photoLibrary.purge(suspending: true)
         } catch {
             historyPaused = false
             throw SuperGemError("Не удалось сохранить переписку. Текущий чат остался открыт.")
         }
     }
 
-    func resumeHistory() { historyPaused = false }
+    func resumeHistory() {
+        store?.photoLibrary.resume()
+        historyPaused = false
+    }
 
     func saveForBackground() async {
         if let resetTask {
@@ -844,12 +506,28 @@ final class ChatSession: ObservableObject {
 
     private var historySnapshot: ChatSnapshot {
         ChatSnapshot(items: items, contextStart: contextStart, currentScope: currentScope,
-                     memory: memory, usage: usage, generating: busy)
+                     memory: memory, usage: usage, generating: busy, usageIsEstimate: usageIsEstimate)
     }
 
     private func saveChat(changedFrom row: Int, completion: (@Sendable () -> Void)? = nil) {
         guard let store, !loadingHistory, !historyPaused, resetTask == nil, !items.isEmpty else { completion?(); return }
+        let question = items.count - 2
+        let id = items[question].id
+        let releasePhotos = items[question].attachments.contains(where: \.hasInlineJPEG)
         store.save(historySnapshot, changedFrom: row) { [weak self] result in
+            // A successful checkpoint also commits any earlier failed row. Only
+            // release bytes from that question, never a later draft or retry.
+            if case .success = result, releasePhotos {
+                Task { @MainActor in
+                    guard let self, self.items.indices.contains(question), self.items[question].id == id,
+                          !self.historyPaused, self.resetTask == nil else { return }
+                    var item = self.items[question]
+                    for i in item.attachments.indices where item.attachments[i].hasInlineJPEG {
+                        item.attachments[i].useStoredPhoto(in: store.photoLibrary)
+                    }
+                    self.items[question] = item
+                }
+            }
             if case .failure = result {
                 Task { @MainActor in
                     if self?.busy == false { self?.error = "Не удалось сохранить историю чата." }
@@ -889,10 +567,7 @@ final class ChatSession: ObservableObject {
             guard let self, !self.studioAdapterControlsDisabled else { throw SuperGemError("Сначала завершите текущий ответ.") }
             guard !self.isCaptioning else { throw SuperGemError("Выберите модель для работы с текстом.") }
             self.improvingSkill = true
-            defer {
-                self.improvingSkill = false
-                if self.studioAdaptersNeedRefresh { self.startStudioAdapterRefresh() }
-            }
+            defer { self.improvingSkill = false }
             let messages = [Turn(role: "system", text: SkillDraft.generationSystemPrompt),
                             Turn(role: "user", text: SkillDraft.generationPrompt(for: request))]
             var options = LocalOptions(contextLimit: self.contextLimit, temperature: 0, maxOutputTokens: 1024)
@@ -933,12 +608,13 @@ final class ChatSession: ObservableObject {
 
     func dismissHistoryNotice() { historyRecoveryNotice = nil }
 
-    private func originalQuestion(before answer: Int) -> ChatItem? {
+    private func originalQuestionIndex(before answer: Int) -> Int? {
         var index = answer - 1
         while index >= contextStart {
             let question = items[index]
-            guard question.unavailable != true, items[index + 1].interruption == .outputLimit else { return nil }
-            if question.continuesPrevious != true { return question }
+            guard question.user, question.unavailable != true, items[index + 1].unavailable != true,
+                  items[index + 1].interruption == .outputLimit else { return nil }
+            if question.continuesPrevious != true { return index }
             index -= 2
         }
         return nil
@@ -950,14 +626,46 @@ final class ChatSession: ObservableObject {
               let last = items.last, last.interruption == .outputLimit,
               !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               currentScope == scope(for: selectedRemote),
-              let original = originalQuestion(before: items.count - 1),
-              !isCaptioning || original.attachments.first?.availableJPEG != nil else { return false }
+              let original = originalQuestionIndex(before: items.count - 1),
+              !isCaptioning || items[original].attachments.first?.hasPhoto == true else { return false }
         return catalog.isRemote || (catalog.current != nil && last.modelSHA256 == catalog.current?.sha256)
     }
 
     func continueReply() {
         guard canContinueReply else { return }
         send(continuing: true)
+    }
+
+    var usesQRScanner: Bool { !isCaptioning && toolsEnabled && selectedSkill == "qr" }
+
+    func addAttachments(_ added: [Attachment]) {
+        attachments += added
+        if usesQRScanner { setQRPhotos(true) }
+    }
+
+    // Only an explicit choice in the picker can change a scan into a normal attachment.
+    func chooseSkill(_ id: String?, group: ToolGroup? = nil) {
+        toolsEnabled = true
+        selectedSkill = id
+        selectedGroup = group
+        setQRPhotos(id == "qr")
+    }
+
+    func restoreDraft(from item: ChatItem) {
+        draft = item.text
+        attachments = item.attachments
+        if item.localQR == true, toolsEnabled, !isCaptioning, selectedRemote?.tools != false, isSkillAvailable("qr") {
+            selectedGroup = nil
+            selectedSkill = "qr"
+        }
+        if item.localQR == true || usesQRScanner { setQRPhotos(true) }
+    }
+
+    private func setQRPhotos(_ enabled: Bool) {
+        let flag: Bool? = enabled ? true : nil
+        for i in attachments.indices where attachments[i].isPhoto && attachments[i].qrOnly != flag {
+            attachments[i].qrOnly = flag
+        }
     }
 
     func send() { send(continuing: false) }
@@ -988,11 +696,15 @@ final class ChatSession: ObservableObject {
             error = "Фото недоступно. Прикрепите его заново или уберите из сообщения."
             return
         }
-        if caption, originals.count != 1 || originals.first?.availableJPEG == nil {
+        if caption, originals.count != 1 || originals.first?.hasPhoto != true {
             error = LocalEngineError.captionRequiresImage.localizedDescription
             return
         }
-        let localQR = !caption && toolsEnabled && selectedSkill == "qr" && attachments.contains(where: { $0.jpeg != nil })
+        let localQR = usesQRScanner && originals.contains(where: \.isPhoto)
+        if !localQR && originals.contains(where: { $0.qrOnly == true }) {
+            error = "Для сканирования на iPhone выберите навык QR. Чтобы отправить фото модели, выберите «Автовыбор» или прикрепите его заново."
+            return
+        }
         let projector = profile == nil && (features.vision || caption) ? model.flatMap(catalog.installedProjectorURL) : nil
         if caption && (!features.vision || projector == nil) {
             error = projector == nil
@@ -1000,7 +712,7 @@ final class ChatSession: ObservableObject {
                 : "Этот модуль зрения несовместим с выбранной моделью."
             return
         }
-        if !caption, !localQR, model?.projector != nil, !features.vision, attachments.contains(where: { $0.jpeg != nil }) {
+        if !caption, !localQR, model?.projector != nil, !features.vision, attachments.contains(where: \.hasPhoto) {
             error = "Для этой модели нужен модуль зрения. Проверьте его в списке моделей."
             return
         }
@@ -1030,10 +742,25 @@ final class ChatSession: ObservableObject {
             self.error = error.localizedDescription
             return
         }
-        prepareContext(for: profile)
         let request = GenerationRequest(model: model, remote: profile, settings: settings, capabilities: features,
                                         weight: model.map(catalog.installedWeightURL),
                                         projector: features.vision ? projector : nil, adapter: adapter)
+        let continuation: ContextMemory.Continuation?
+        if continuing {
+            guard let original = originalQuestionIndex(before: items.count - 1) else { return }
+            do {
+                let context = ChatGuidance.ModelContext(catalogName: profile == nil ? model?.builtInDisplayName : nil,
+                                                        remote: profile != nil)
+                continuation = try .init(items: items, original: original, memory: memory, instruction: text,
+                                         model: context, vision: features.vision, caption: caption, limit: request.limit)
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+        } else {
+            continuation = nil
+        }
+        prepareContext(for: profile)
         var answer = ChatItem(user: false)
         if profile == nil { answer.modelSHA256 = model?.sha256 }
         items += [item, answer]
@@ -1042,12 +769,12 @@ final class ChatSession: ObservableObject {
         selectedSkill = nil
         selectedGroup = nil
         run { [self] in
-            if continuing {
-                try await continueText(request, caption: caption)
+            if let continuation {
+                try await continueText(request, context: continuation)
                 return
             }
             if caption {
-                let turn = items[items.count - 2].turn(vision: true)
+                let turn = items[items.count - 2].turn(vision: true, photos: .required)
                 var measurement: ContextUsage?
                 do {
                     _ = try await generate(request, messages: [turn], tools: [],
@@ -1057,7 +784,7 @@ final class ChatSession: ObservableObject {
                 }
                 return
             }
-            if !localQR && !features.vision && originals.contains(where: { $0.jpeg != nil }) {
+            if !localQR && !features.vision && originals.contains(where: \.hasPhoto) {
                 items[items.count - 1].status = "Распознаю фото на iPhone…"
                 let recognition = Task.detached(priority: .userInitiated) {
                     try originals.map { file in
@@ -1070,7 +797,7 @@ final class ChatSession: ObservableObject {
                 try Task.checkCancellation()
                 items[items.count - 2].attachments = results
                 saveChat(changedFrom: items.count - 2)
-                if results.contains(where: { $0.jpeg != nil && $0.recognized.isEmpty }) {
+                if results.contains(where: { $0.hasPhoto && $0.recognized.isEmpty }) {
                     throw SuperGemError("iPhone не распознал текст или объекты. Выберите модель с поддержкой фото и повторите запрос.")
                 }
             }
@@ -1078,29 +805,48 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    // Keep the tail in the current request even when the previous generation filled the
-    // entire window. A continuation has no tools and cannot repeat earlier side effects.
-    private func continueText(_ request: GenerationRequest, caption: Bool) async throws {
-        let last = items.count - 3
-        guard let question = originalQuestion(before: last) else {
-            throw SuperGemError("Исходный вопрос недоступен. Отправьте новый запрос.")
-        }
-        let instruction = items[last + 1].text
-        let input = ContextMemory.toolFreeContinuation(question: question.text, partial: items[last].text,
-                                                       instruction: instruction, limit: request.limit)
-        var measurement: ContextUsage?
-        let messages: [Turn]
-        if caption {
-            messages = [Turn(role: "user", text: input.map(\.text).joined(separator: "\n"),
-                             images: question.attachments.compactMap(\.availableJPEG))]
-        } else {
-            messages = input
-        }
-        do {
-            let reply = try await generate(request, messages: messages, tools: [], canCompact: false, measurement: &measurement)
-            guard reply.calls.isEmpty else { throw LocalEngineError.invalidToolCall }
-        } catch LocalEngineError.promptTooLong {
-            throw SuperGemError("Для продолжения увеличьте окно контекста в параметрах модели.")
+    private func continueText(_ request: GenerationRequest, context: ContextMemory.Continuation) async throws {
+        var context = context
+        while true {
+            try Task.checkCancellation()
+            let messages = context.messages
+            var measurement: ContextUsage?
+            var sentToServer = false
+            do {
+                if request.remote != nil {
+                    recordUsage(ContextMemory.estimatedTokens(messages), estimated: true)
+                    let estimate = ContextUsage(tokens: usage, limit: request.limit)
+                    if usage > estimate.hardInputLimit {
+                        measurement = estimate
+                        throw LocalEngineError.promptTooLong
+                    }
+                    sentToServer = true
+                }
+                let reply = try await generate(request, messages: messages, tools: [], canCompact: false, measurement: &measurement)
+                guard reply.calls.isEmpty else { throw LocalEngineError.invalidToolCall }
+                return
+            } catch let failure as ChatPromptContext.MissingPhoto {
+                items.removeLast(2)
+                error = failure.localizedDescription
+                return
+            } catch LocalEngineError.promptTooLong {
+                try Task.checkCancellation()
+                guard let last = items.last, last.text.isEmpty, last.reasoning.isEmpty else {
+                    throw LocalEngineError.promptTooLong
+                }
+                // Only retry a local prefill or a preflight estimate, never a rejected HTTP request.
+                if !sentToServer,
+                   try await context.makeRoom(limit: measurement?.limit ?? request.limit, autoCompact: request.settings.autoCompact) {
+                    continue
+                }
+                // No text was generated. Leave the original button available after a window change.
+                items.removeLast(2)
+                let advice = request.settings.autoCompact
+                    ? "Увеличьте окно в параметрах модели или сократите материалы и повторите исходный запрос."
+                    : "Включите автосжатие или увеличьте окно в параметрах модели и нажмите «Продолжить»."
+                error = "Запрос с исходными материалами не помещается в контекст. " + advice
+                return
+            }
         }
     }
 
@@ -1110,7 +856,7 @@ final class ChatSession: ObservableObject {
         contextStart = fresh.start
         currentScope = scope
         memory = fresh
-        usage = 0
+        recordUsage(0)
     }
 
     private func run(_ body: @escaping @MainActor () async throws -> Void) {
@@ -1133,7 +879,6 @@ final class ChatSession: ObservableObject {
                 active.removeAll()
                 hub.setSkillServers([])
                 busy = false
-                if studioAdaptersNeedRefresh { startStudioAdapterRefresh() }
                 if !Task.isCancelled, let pendingSkillDraft { skillDraft = pendingSkillDraft }
                 pendingSkillDraft = nil
                 work = nil
@@ -1237,7 +982,7 @@ final class ChatSession: ObservableObject {
         let deferTools = request.remote.map(OpenAIResponses.supportsAdditionalTools) ?? (request.model?.family == .lfm3)
         let model = ChatGuidance.ModelContext(catalogName: request.remote == nil ? request.model?.builtInDisplayName : nil,
                                               remote: request.remote != nil)
-        var messages = [items[index - 1].turn(vision: request.capabilities.vision)]
+        var messages = [items[index - 1].turn(vision: request.capabilities.vision, photos: .required)]
         var previousCalls = Set<String>()
         var loadedCategories: [ChatToolCatalog.Category] = []
         var renderedInstantSkills = Set<String>()
@@ -1248,6 +993,7 @@ final class ChatSession: ObservableObject {
         var toolNamesByStep: [[String]] = []
         var guidanceByStep = [ChatGuidance]()
         var generationByStep = [ChatGeneration]()
+        var mcpListings = [Int: String]()
         // A chain is one user turn. Keep any compaction provisional until
         // the chain finishes, including retries of malformed calls.
         var pendingMemory = memory
@@ -1307,16 +1053,21 @@ final class ChatSession: ObservableObject {
             }
             toolNamesByStep.append(names)
             guidanceByStep.append(guidance)
+            if names.contains("mcp_list"), let listing = tools.first(where: { $0.name == "mcp_list" }) {
+                mcpListings[generationByStep.count] = listing.summary
+            }
             generationByStep.append(generation)
             guard !answer.calls.isEmpty else {
                 // Commit the exact evidence the model saw. The display keeps the full sources.
-                items[index].toolTurns = messages.dropFirst().map { turn in
-                    var turn = turn
-                    turn.reasoning = ""
-                    turn.responseItems = nil
-                    return turn
-                }
+                items[index].recordToolResults(from: messages)
                 if items[index].toolResponseFailed != true {
+                    // Store a reference only if the calls reproduce the complete
+                    // menu. Never export additional server names from settings.
+                    if !mcpListings.isEmpty, let listing = ChatReplay.mcpListing(for: items[index].toolTurns.flatMap(\.calls)) {
+                        for (step, summary) in mcpListings where summary == listing.summary {
+                            generationByStep[step].mcpListingFromCalls = true
+                        }
+                    }
                     items[index].toolNamesByStep = toolNamesByStep
                     items[index].guidanceByStep = guidanceByStep
                     items[index].generationByStep = generationByStep
@@ -1586,31 +1337,21 @@ final class ChatSession: ObservableObject {
                            candidate: inout ContextMemory, generation: inout ChatGeneration) async throws -> Reply {
         let currentRow = items.count - 2
         let autoCompact = request.settings.autoCompact
-        var window = request.limit
-        var allowSoftLimit = true
-        var includeRecap = true
-        var includeInterruption = true
-        let preserveCatalog = request.remote?.usesResponses == true && tools.contains { $0.name == SkillLibrary.listingName }
-        func history(for memory: ContextMemory) -> [(Int, Turn)] {
-            let turns = memory.historicalTurns(items, vision: request.capabilities.vision,
-                                               replayTools: !tools.isEmpty, activeSkills: Set(active.keys),
-                                               preserveCardCatalog: preserveCatalog, contextLimit: window)
-            return includeInterruption ? turns : turns.filter {
-                items[$0.0 | 1].interruption?.continuationNotice == nil
-            }
-        }
+        var context = ChatPromptContext(vision: request.capabilities.vision, replayTools: !tools.isEmpty,
+            skills: Set(active.keys), preserveCatalog: request.remote?.usesResponses == true && tools.contains { $0.name == SkillLibrary.listingName },
+            autoCompact: autoCompact, window: request.limit)
         while true {
             try Task.checkCancellation()
-            let previous = history(for: candidate)
+            let previous = context.history(items, for: candidate)
             let exchanges = previous.count(where: { $0.1.role == "user" })
-            let prompt = candidate.prompt(system: system, history: previous, current: current, includeRecap: includeRecap)
-            let earlyLimit = autoCompact && allowSoftLimit &&
+            let prompt = candidate.prompt(system: system, history: previous, current: current, includeRecap: context.includeRecap)
+            let earlyLimit = autoCompact && context.allowSoftLimit &&
                 (exchanges > 1 || !ContextMemory.searchCallIDs(current).isEmpty)
             var measurement: ContextUsage?
             do {
                 if request.remote != nil {
-                    usage = ContextMemory.estimatedTokens(prompt, tools: tools)
-                    let estimated = ContextUsage(tokens: usage, limit: window)
+                    recordUsage(ContextMemory.estimatedTokens(prompt, tools: tools), estimated: true)
+                    let estimated = ContextUsage(tokens: usage, limit: context.window)
                     if usage > (earlyLimit ? estimated.softInputLimit : estimated.hardInputLimit) {
                         measurement = estimated
                         throw LocalEngineError.promptTooLong
@@ -1621,85 +1362,41 @@ final class ChatSession: ObservableObject {
                 // Capture the successful pass only, after any compaction. Studio
                 // checks the digest before edits and never imports the recap.
                 generation.recordMenu(tools)
-                generation.contextLimit = window
+                generation.contextLimit = context.window
                 generation.thinking = request.thinking
                 generation.historyCount = exchanges
                 generation.briefBeforeDepth = candidate.briefToolsBefore.map { (currentRow - $0) / 2 }
-                if let live = previous.last(where: { $0.1.calls.contains { $0.name == ToolSpec.activationName } }) {
+                generation.briefSearchBeforeDepth = candidate.briefSearchBefore.map { (currentRow - $0) / 2 }
+                if let live = previous.last(where: { $0.1.calls.contains { $0.name == ToolSpec.activationName } }),
+                   let activation = live.1.calls.first(where: { $0.name == ToolSpec.activationName }) {
                     generation.liveCardDepth = (currentRow - live.0 + 1) / 2
+                    // Studio may rename repeated call IDs when joining a conversation.
+                    let activations = items[live.0].toolTurns.flatMap(\.calls).filter { $0.name == ToolSpec.activationName }
+                    generation.liveActivationIndex = activations.firstIndex { $0.id == activation.id }
+                    generation.keepCardCatalog = context.preserveCatalog
                 }
                 if generation.source == .model {
                     generation.fingerprint = ChatReplay.fingerprint(prompt, tools: tools)
                 }
                 return result
+            } catch LocalEngineError.outputLimitReached {
+                try Task.checkCancellation()
+                let row = currentRow + 1
+                if !items[row].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    items[row].recordToolResults(from: current)
+                    items[row].continuationHistory = .init(replayTools: !tools.isEmpty, includeRecap: context.includeRecap,
+                                                           includeInterruption: context.includeInterruption, limit: context.window)
+                    memory = candidate
+                }
+                throw LocalEngineError.outputLimitReached
             } catch LocalEngineError.promptTooLong {
                 try Task.checkCancellation()
-                let tooLong = SuperGemError("Запрос не помещается в контекст. Сократите вложение, отключите лишние навыки или увеличьте окно в параметрах модели.")
-                guard autoCompact else {
-                    if previous.isEmpty && candidate.summary.isEmpty { throw tooLong }
-                    throw SuperGemError("Контекст заполнен. Включите автосжатие или увеличьте окно в параметрах модели.")
-                }
-
-                let estimated = ContextMemory.estimatedTokens(prompt, tools: tools)
-                let measured = measurement ?? ContextUsage(tokens: max(estimated, window - min(384, window / 4) + 1),
-                                                           limit: window)
-                window = measured.limit
-                let softOnly = earlyLimit && measured.tokens > measured.softInputLimit &&
-                    measured.tokens <= measured.hardInputLimit
-                let occupancy = softOnly ? measured.tokens : max(measured.tokens, measured.hardInputLimit + 1)
-                // Convert the measured deficit to the units used by the
-                // cheap per-exchange estimate. Only the engine decides if it fits.
-                let target = tools.isEmpty ? window * 3 / 4 : window * 2 / 3
-                let saving = (occupancy - target) * estimated / occupancy + 1
-
-                let searchIDs = ContextMemory.searchCallIDs(previous.map(\.1))
-                if !searchIDs.isEmpty { candidate.briefSearchBefore = currentRow }
-                if previous.contains(where: { $0.1.role == "tool" && !searchIDs.contains($0.1.callID ?? "") }) {
-                    candidate.briefToolsBefore = currentRow
-                }
-                ContextMemory.compactActiveToolResults(&current, limit: window, includingLatest: false)
-                let shorter = history(for: candidate)
-                let compactPrompt = candidate.prompt(system: system, history: shorter, current: current,
-                                                     includeRecap: includeRecap)
-                let saved = estimated - ContextMemory.estimatedTokens(compactPrompt, tools: tools)
-                if saved >= saving || (saved > 0 && measurement == nil) { continue }
-
-                // Prefer keeping two recent exchanges. Always try making
-                // room from older history before dropping the latest pair.
-                let protected = min(2, max(0, exchanges - 1))
-                let recapCost = includeRecap && candidate.summary.isEmpty ? ContextMemory.recapBytes(limit: window) / 3 : 0
-                let retired = ContextMemory.retiredPrefix(shorter, saving: saving - saved + recapCost,
-                                                          keepingRecent: protected)
-                if !retired.isEmpty, protected > 0 {
-                    candidate = try await compact(request, memory: candidate, retired: retired, limit: window)
-                    continue
-                }
-
-                if saved > 0 { continue }
-                if softOnly {
-                    allowSoftLimit = false
-                    continue
-                }
-                let beforeTools = ContextMemory.estimatedTokens(current)
-                ContextMemory.compactActiveToolResults(&current, limit: window, includingLatest: true)
-                if ContextMemory.estimatedTokens(current) < beforeTools { continue }
-                // Temporarily leave the recap out before dropping the last
-                // completed exchange. It remains available for the next turn.
-                if includeRecap, exchanges <= 1, !candidate.summary.isEmpty {
-                    includeRecap = false
-                    continue
-                }
-                let completed = retired.filter { items[$0.0 | 1].interruption?.continuationNotice == nil }
-                if !completed.isEmpty {
-                    candidate = try await compact(request, memory: candidate, retired: completed, limit: window)
-                    includeRecap = true
-                    continue
-                }
+                let retired = try context.makeRoom(items: items, system: system, previous: previous, prompt: prompt,
+                                                   current: &current, tools: tools, candidate: &candidate,
+                                                   measurement: measurement, earlyLimit: earlyLimit)
                 if !retired.isEmpty {
-                    includeInterruption = false
-                    continue
+                    candidate = try await compact(request, memory: candidate, retired: retired, limit: context.window)
                 }
-                throw tooLong
             }
         }
     }
@@ -1727,155 +1424,29 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    enum GenerationEvent: Sendable {
-        case loading, text(String), reasoning(String), usage(Int), progress(Int, Int), context(ContextUsage), publish
-    }
-
-    static func readGenerationEvents(_ stream: AsyncStream<GenerationEvent>,
-                                     sink: AsyncStream<GenerationEvent>.Continuation, hasPreviousReasoning: Bool,
-                                     updateItem: ((inout ChatItem) -> Void) -> Void,
-                                     onUsage: (Int) -> Void) async -> ContextUsage? {
-        var measuredContext: ContextUsage?
-        var pendingText = ""
-        var pendingReasoning = ""
-        var pendingDuration: TimeInterval = 0
-        var reasoningStart: ContinuousClock.Instant?
-        var reasoningState: Bool?
-        var receivedThought = false
-        var receivedText = false
-        var loading = false
-        var timer: Task<Void, Never>?
-
-        func finishThought() {
-            guard let since = reasoningStart else { return }
-            let elapsed = since.duration(to: .now).components
-            pendingDuration += Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-            reasoningState = false
-            reasoningStart = nil
-        }
-
-        func publish() {
-            guard !pendingText.isEmpty || !pendingReasoning.isEmpty || reasoningState != nil else { return }
-            updateItem { item in
-                if !pendingText.isEmpty || !pendingReasoning.isEmpty { item.status = nil }
-                item.text += pendingText
-                item.reasoning += pendingReasoning
-                if let reasoningState { item.isReasoning = reasoningState }
-                if pendingDuration > 0 { item.reasoningDuration = (item.reasoningDuration ?? 0) + pendingDuration }
-            }
-            pendingText = ""
-            pendingReasoning = ""
-            pendingDuration = 0
-            reasoningState = nil
-        }
-
-        func schedulePublish() {
-            guard timer == nil else { return }
-            timer = Task {
-                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                sink.yield(.publish)
-            }
-        }
-
-        // The producer finishes the stream on every exit. Drain everything
-        // before returning, even if the request itself was cancelled.
-        defer {
-            timer?.cancel()
-            finishThought()
-            publish()
-        }
-        for await event in stream {
-            switch event {
-            case .loading:
-                loading = true
-                publish()
-                updateItem { $0.status = "Загружаю модель…" }
-            case let .text(value):
-                guard !value.isEmpty else { continue }
-                finishThought()
-                pendingText += value
-                if receivedText {
-                    schedulePublish()
-                } else {
-                    receivedText = true
-                    publish()
-                }
-            case let .reasoning(value):
-                guard !value.isEmpty else { continue }
-                if !receivedThought && hasPreviousReasoning { pendingReasoning += "\n\n" }
-                receivedThought = true
-                if reasoningStart == nil { reasoningStart = .now }
-                reasoningState = true
-                pendingReasoning += value
-                schedulePublish()
-            case let .usage(tokens):
-                onUsage(tokens)
-                if loading {
-                    loading = false
-                    publish()
-                    updateItem { $0.status = "Готовлю ответ…" }
-                }
-            case let .progress(done, total):
-                publish()
-                updateItem { $0.status = prefillStatus(done: done, total: total, prompt: measuredContext?.tokens) }
-            case let .context(value):
-                measuredContext = value
-            case .publish:
-                timer = nil
-                publish()
-            }
-        }
-        return measuredContext
-    }
-
     private func generate(_ request: GenerationRequest, messages: [Turn], tools: [ToolSpec],
                           canCompact: Bool, measurement: inout ContextUsage?) async throws -> Reply {
         let row = items.count - 1
         items[row].status = request.remote == nil ? "Обрабатываю запрос…" : "Жду ответ сервера…"
         let initialText = items[row].text
-        let (stream, sink) = AsyncStream<GenerationEvent>.makeStream()
-        let reader = Task { @MainActor in
-            await Self.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: !items[row].reasoning.isEmpty,
-                                            updateItem: { update in update(&items[row]) },
-                                            onUsage: { usage = $0 })
+        if request.remote == nil, request.model?.isLiteRT == false,
+           messages.reduce(0, { $0 + $1.imageCount }) > LocalOptions.maxGGUFImages {
+            throw LocalEngineError.promptTooLong
         }
-        let update: @Sendable (String) -> Void = { sink.yield(.text($0)) }
-        let options = LocalOptions(contextLimit: request.limit, temperature: request.settings.temperature,
-                                   projector: request.projector, onReasoning: { sink.yield(.reasoning($0)) },
-                                   onUsage: { sink.yield(.usage($0)) }, autoCompact: canCompact,
-                                   onPrefill: { sink.yield(.progress($0, $1)) },
-                                   onLoad: { sink.yield(.loading) }, onContext: { sink.yield(.context($0)) },
-                                   adapter: request.adapter)
-        do {
-            let reply: Reply
-            if let profile = request.remote {
-                reply = try await RemoteEngine.generate(profile: profile, messages: messages, tools: tools, options: options, onText: update)
-            } else if let model = request.model, let weight = request.weight {
-                reply = try await engine.generate(file: weight, family: model.family, messages: messages, tools: tools,
-                                                  thinking: request.thinking, forceTool: false, options: options, onText: update)
-            } else { throw SuperGemError("Выберите модель.") }
-            sink.finish()
-            _ = await reader.value
-            let completeText = initialText + reply.text
-            if items[row].text != completeText || items[row].status != nil {
-                var item = items[row]
-                item.text = completeText
-                item.status = nil
-                items[row] = item
-            }
-            return reply
-        } catch {
-            sink.finish()
-            measurement = await reader.value
-            throw error
+        let messages = try await ChatPromptContext.resolvePhotos(messages)
+        let reply = try await ChatGenerationStream.generate(
+            request, engine: engine, messages: messages, tools: tools, canCompact: canCompact, measurement: &measurement,
+            hasPreviousReasoning: !items[row].reasoning.isEmpty, updateItem: { update in update(&self.items[row]) },
+            onUsage: { self.recordUsage($0) }
+        )
+        let completeText = initialText + reply.text
+        if items[row].text != completeText || items[row].status != nil {
+            var item = items[row]
+            item.text = completeText
+            item.status = nil
+            items[row] = item
         }
-    }
-
-    // Both runtimes report just the incoming suffix, after checking the cache.
-    nonisolated static func prefillStatus(done: Int, total: Int, prompt: Int?) -> String {
-        if done >= total { return "Готовлю ответ…" }
-        let label = (prompt ?? total) > total ? "Дополняю контекст" : "Читаю контекст"
-        return "\(label) · \(done) из \(total)"
+        return reply
     }
 
     private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn]) async throws -> String {

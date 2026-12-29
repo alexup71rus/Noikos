@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import Combine
 import CryptoKit
 @testable import SuperGem
 
@@ -80,6 +81,9 @@ final class GenerationTests: XCTestCase {
                                studioAdapterDirectory: directory)
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
         XCTAssertTrue(chat.studioAdapters.isEmpty)
+        var adapterPublications = 0
+        let observation = chat.objectWillChange.sink { _ in adapterPublications += 1 }
+        defer { observation.cancel() }
 
         let firstData = adapterFixture(checksum: first.id, title: "Редактор")
         let firstID = first.id + "." + digest(firstData) + ".gguf"
@@ -91,6 +95,7 @@ final class GenerationTests: XCTestCase {
         // Let the first directory scan finish before completing the write in place.
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertTrue(chat.studioAdapters.isEmpty)
+        let publicationsBeforeScan = adapterPublications
         let handle = try FileHandle(forWritingTo: firstURL)
         try handle.seekToEnd()
         try handle.write(contentsOf: firstData.dropFirst(cutoff))
@@ -98,6 +103,7 @@ final class GenerationTests: XCTestCase {
         try await waitForStudioAdapters(chat, ids: [firstID])
         XCTAssertEqual(chat.studioAdapters.first?.title, "Редактор")
         XCTAssertNil(chat.selectedStudioAdapter)
+        XCTAssertGreaterThan(adapterPublications, publicationsBeforeScan)
 
         let legacyID = UUID()
         let legacyFilename = legacyID.uuidString + ".gguf"
@@ -107,11 +113,22 @@ final class GenerationTests: XCTestCase {
         try await waitForStudioAdapters(chat, ids: [firstID, legacyFilename])
         XCTAssertNil(chat.selectedStudioAdapter)
         XCTAssertEqual(chat.studioAdapterStrength(legacyFilename), 0.5)
+        let publicationsBeforeSelection = adapterPublications
         chat.selectStudioAdapter(firstID)
+        XCTAssertGreaterThan(adapterPublications, publicationsBeforeSelection)
+        let publicationsBeforeStrength = adapterPublications
         chat.updateStudioAdapter(firstID, strength: 0.75)
+        XCTAssertGreaterThan(adapterPublications, publicationsBeforeStrength)
         for _ in 0..<200 where catalog.checkingModel { try await Task.sleep(for: .milliseconds(10)) }
         chat.draft = "Проверь адаптер"
         chat.send()
+        XCTAssertTrue(chat.busy)
+        chat.selectStudioAdapter(nil)
+        chat.updateStudioAdapter(firstID, strength: 0.5)
+        XCTAssertEqual(chat.selectedStudioAdapter?.id, firstID)
+        XCTAssertEqual(chat.studioAdapterStrength(firstID), 0.75)
+        let active = try XCTUnwrap(chat.selectedStudioAdapter)
+        XCTAssertThrowsError(try chat.removeStudioAdapter(active))
         for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
         let adapter = await engine.requests.last?.adapter
         XCTAssertEqual(adapter, .init(url: firstURL, scale: 0.75, expectedSHA256: digest(firstData)))
@@ -569,9 +586,9 @@ final class GenerationTests: XCTestCase {
     }
 
     func testPrefillStatusDistinguishesPartialReuseFromFullRead() {
-        XCTAssertEqual(ChatSession.prefillStatus(done: 128, total: 750, prompt: 2400), "Дополняю контекст · 128 из 750")
-        XCTAssertEqual(ChatSession.prefillStatus(done: 0, total: 1200, prompt: 1200), "Читаю контекст · 0 из 1200")
-        XCTAssertEqual(ChatSession.prefillStatus(done: 750, total: 750, prompt: 2400), "Готовлю ответ…")
+        XCTAssertEqual(ChatGenerationStream.prefillStatus(done: 128, total: 750, prompt: 2400), "Дополняю контекст · 128 из 750")
+        XCTAssertEqual(ChatGenerationStream.prefillStatus(done: 0, total: 1200, prompt: 1200), "Читаю контекст · 0 из 1200")
+        XCTAssertEqual(ChatGenerationStream.prefillStatus(done: 750, total: 750, prompt: 2400), "Готовлю ответ…")
     }
 
     func testLocalModelIdleTimeFollowsContextWindow() {
@@ -692,7 +709,8 @@ final class GenerationTests: XCTestCase {
         for (pieces, expected) in [
             ([["reasoning_content": "План"], ["content": "Ответ"]], "План"),
             ([["reasoning": "План"], ["content": "Ответ"]], "План"),
-            ([["content": " \n<th"], ["content": "ink>1<"], ["content": "/thi"], ["content": "nk>Ответ"]], "1")
+            ([["content": " \n"], ["content": "\t"], ["content": "<th"], ["content": "ink>1<"],
+              ["content": "/thi"], ["content": "nk>Ответ"]], "1")
         ] {
             var stream = RemoteStream()
             var answer = ""
@@ -1014,16 +1032,15 @@ extension GenerationTests {
     }
 
     @MainActor func testGenerationStreamCoalescesBurstsAndDrainsAtEnd() async throws {
-        let (stream, sink) = AsyncStream<ChatSession.GenerationEvent>.makeStream()
+        let (stream, sink) = AsyncStream<ChatGenerationStream.Event>.makeStream()
         var item = ChatItem(user: false, text: "До потока ")
         item.reasoning = "Ранее"
         var snapshots: [ChatItem] = []
         let reader = Task {
-            await ChatSession.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: true,
-                                                   updateItem: { update in
-                                                       update(&item)
-                                                       snapshots.append(item)
-                                                   }, onUsage: { _ in })
+            await ChatGenerationStream.read(stream, sink: sink, hasPreviousReasoning: true, updateItem: { update in
+                update(&item)
+                snapshots.append(item)
+            }, onUsage: { _ in })
         }
         sink.yield(.reasoning("Сначала"))
         sink.yield(.text("Первый"))
@@ -1046,19 +1063,18 @@ extension GenerationTests {
     }
 
     @MainActor func testGenerationStreamPublishesPendingTextBeforeEnd() async {
-        let (stream, sink) = AsyncStream<ChatSession.GenerationEvent>.makeStream()
+        let (stream, sink) = AsyncStream<ChatGenerationStream.Event>.makeStream()
         let first = expectation(description: "First text")
         let batched = expectation(description: "Timed publication while stream is open")
         var item = ChatItem(user: false)
         var texts: [String] = []
         let reader = Task {
-            await ChatSession.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: false,
-                                                   updateItem: { update in
-                                                       update(&item)
-                                                       texts.append(item.text)
-                                                       if texts.count == 1 { first.fulfill() }
-                                                       if texts.count == 2 { batched.fulfill() }
-                                                   }, onUsage: { _ in })
+            await ChatGenerationStream.read(stream, sink: sink, hasPreviousReasoning: false, updateItem: { update in
+                update(&item)
+                texts.append(item.text)
+                if texts.count == 1 { first.fulfill() }
+                if texts.count == 2 { batched.fulfill() }
+            }, onUsage: { _ in })
         }
         sink.yield(.text("Первый"))
         for _ in 0..<30 { sink.yield(.text(" токен")) }
@@ -1400,9 +1416,12 @@ extension GenerationTests {
         try truncated.append(Array((marker + valid).utf8)) { _ in XCTFail("Leaked a function call") }
         XCTAssertThrowsError(try truncated.finish { _ in XCTFail("Leaked a function call") })
 
-        var bare = LocalOutput(prompt: prompt, tools: [])
-        try bare.append(Array(forbidden[0].utf8)) { _ in XCTFail("Leaked unmarked tool JSON") }
-        XCTAssertThrowsError(try bare.finish { _ in XCTFail("Leaked unmarked tool JSON") })
+        for suffix in ["", "<"] {
+            var bare = LocalOutput(prompt: prompt, tools: [])
+            try bare.append(Array((forbidden[0] + suffix).utf8)) { _ in XCTFail("Leaked unmarked tool JSON") }
+            try bare.endGigaTurn()
+            XCTAssertThrowsError(try bare.finish { _ in XCTFail("Leaked unmarked tool JSON") })
+        }
 
         var example = LocalOutput(prompt: prompt, tools: [tool], latestUserText: "Покажи пример JSON")
         try example.append(Array(valid.utf8)) { _ in }
@@ -1616,10 +1635,44 @@ extension GenerationTests {
         XCTAssertEqual(accepted.calls.first?.arguments["city"] as? String, "Moscow")
     }
 
+    func testLocalOutputPreservesLiteralAngleBracketAtEndOfTurn() throws {
+        for family: ModelFamily in [.qwen3, .gigachat] {
+            let prompt = LocalPrompt(family: family, thinking: false, lfmThinking: false)
+            for answer in ["<", "A <", "А 🧭 <"] {
+                let bytes = Array(answer.utf8)
+                for split in 0...bytes.count {
+                    var output = LocalOutput(prompt: prompt, tools: [])
+                    var visible = ""
+                    try output.append(Array(bytes[..<split])) { visible += $0 }
+                    try output.append(Array(bytes[split...])) { visible += $0 }
+                    XCTAssertEqual(visible, String(answer.dropLast()))
+                    if family == .gigachat { try output.endGigaTurn() }
+                    let reply = try output.finish { visible += $0 }
+                    XCTAssertEqual(reply.text, answer)
+                    XCTAssertEqual(visible, answer)
+                }
+            }
+        }
+    }
+
+    func testLocalOutputKeepsPartialProtocolMarkersAndHiddenThoughtOutOfText() throws {
+        let prompt = LocalPrompt(family: .qwen3, thinking: false, lfmThinking: false)
+        for suffix in ["<t", "<tool_call", "<|im_end", "<think>секрет <", "<think>секрет <tool_call>payload<"] {
+            var output = LocalOutput(prompt: prompt, tools: []) { _ in XCTFail("Leaked hidden thought") }
+            var visible = ""
+            for byte in ("Ответ. " + suffix).utf8 { try output.append([byte]) { visible += $0 } }
+            let reply = try output.finish { visible += $0 }
+            XCTAssertEqual(reply.text, "Ответ. ")
+            XCTAssertEqual(visible, reply.text)
+            XCTAssertTrue(reply.reasoning.isEmpty)
+            XCTAssertTrue(reply.calls.isEmpty)
+        }
+    }
+
     func testLocalOutputLimitPreservesStreamedTextAndRejectsUnfinishedCall() throws {
         let prompt = LocalPrompt(family: .qwen3, thinking: false, lfmThinking: false)
         let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
-        for suffix in ["", #"<tool_call>{"name":"lookup","arguments":{"city":"Ту"#] {
+        for suffix in ["", "<", #"<tool_call>{"name":"lookup","arguments":{"city":"Ту"#] {
             var output = LocalOutput(prompt: prompt, tools: [tool])
             var partial = ""
             try output.append(Array(("Начало ответа" + suffix).utf8)) { partial += $0 }
@@ -1644,6 +1697,60 @@ extension GenerationTests {
             guard case LocalEngineError.outputLimitReached = $0 else { return XCTFail("Expected output limit") }
         }
         XCTAssertEqual(partial, "Начало ответа")
+    }
+
+    func testChatCompletionsLimitsBufferedLeadingWhitespace() throws {
+        let fragment = String(repeating: " ", count: 500_001)
+        let frame = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": fragment]]]])
+        var stream = RemoteStream()
+        for _ in 0..<7 {
+            try stream.accept(frame) { _ in XCTFail("Expected the leading tag check to buffer whitespace") }
+        }
+        XCTAssertThrowsError(try stream.accept(frame) { _ in XCTFail("Streamed oversized output") }) {
+            XCTAssertEqual(($0 as? SuperGemError)?.message, "Слишком большой ответ.")
+        }
+        let answer = #"{"choices":[{"delta":{"content":"A"}}]}"#
+        var visibleBytes = 0
+        try stream.accept(Data(answer.utf8)) { visibleBytes += $0.utf8.count }
+        XCTAssertEqual(visibleBytes, 7 * 500_001 + 1)
+        XCTAssertEqual(try stream.reply().text.utf8.count, visibleBytes)
+    }
+
+    func testChatCompletionsChecksCombinedUTF8LimitBeforePublishing() throws {
+        let thought = String(repeating: "я", count: 1_999_999)
+        let start = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["reasoning_content": thought]]]])
+        var stream = RemoteStream()
+        try stream.accept(start) { _ in XCTFail("Reasoning appeared in the answer") }
+        let boundary = #"{"choices":[{"delta":{"reasoning_content":"!","content":"A"}}]}"#
+        let options = LocalOptions(onReasoning: { _ in XCTFail("Streamed oversized reasoning") })
+        XCTAssertThrowsError(try stream.accept(Data(boundary.utf8), options: options) { _ in
+            XCTFail("Streamed oversized output")
+        }) {
+            XCTAssertEqual(($0 as? SuperGemError)?.message, "Слишком большой ответ.")
+        }
+        let answer = #"{"choices":[{"delta":{"content":"A"}}]}"#
+        var visible = ""
+        try stream.accept(Data(answer.utf8)) { visible += $0 }
+        let reply = try stream.reply()
+        XCTAssertEqual(visible, "A")
+        XCTAssertEqual(reply.text, visible)
+        XCTAssertEqual(reply.reasoning.utf8.count, 3_999_998)
+    }
+
+    func testChatCompletionsRejectsWhitespaceOnlyWithoutCalls() throws {
+        let blank = #"{"choices":[{"delta":{"content":" \n\t\u2003"}}]}"#
+        let thought = #"{"choices":[{"delta":{"content":"<think>План</think>"}}]}"#
+        let call = #"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]}}]}"#
+        for events in [[blank], [thought, blank]] {
+            var stream = RemoteStream()
+            for event in events { try stream.accept(Data(event.utf8)) { _ in } }
+            stream.flush(options: .init()) { _ in }
+            XCTAssertThrowsError(try stream.reply()) {
+                guard case LocalEngineError.emptyReply = $0 else { return XCTFail("Expected an empty reply") }
+            }
+            try stream.accept(Data(call.utf8)) { _ in }
+            XCTAssertEqual(try stream.reply().calls.map(\.name), ["lookup"])
+        }
     }
 
     func testResponsesOutputLimitPreservesFinalTextWithoutReturningCalls() throws {

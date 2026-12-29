@@ -17,27 +17,49 @@ struct AttachmentButton: View {
 
     @MainActor static func clearThumbnails() { thumbnails.removeAllObjects() }
 
-    @MainActor private var thumbnail: UIImage? {
-        guard let bytes = item.availableJPEG else { return nil }
+    @State private var thumbnail: UIImage?
+    @State private var failed = false
+
+    private var thumbnailKey: String {
+        let source = item.photos?.identity.uuidString ?? "draft"
+        return "\(source)-\(item.id)-\(displayScale)"
+    }
+
+    private func loadThumbnail() async {
+        thumbnail = nil
+        failed = false
+        guard item.hasPhoto else { return }
+        let key = thumbnailKey as NSString
+        if let cached = Self.thumbnails.object(forKey: key) {
+            thumbnail = cached
+            return
+        }
         let pixels = Int((42 * displayScale).rounded(.up))
-        let key = "\(item.id)-\(pixels)" as NSString
-        if let cached = Self.thumbnails.object(forKey: key) { return cached }
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, [
-            kCGImageSourceShouldCache: false
-        ] as CFDictionary),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: pixels,
-                kCGImageSourceShouldCacheImmediately: true
-              ] as CFDictionary) else { return nil }
+        let file = item
+        let image = await Self.downsample(file, pixels: pixels)
+        guard !Task.isCancelled else { return }
+        guard let image else { failed = true; return }
         let result = UIImage(cgImage: image, scale: displayScale, orientation: .up)
         Self.thumbnails.setObject(result, forKey: key, cost: image.bytesPerRow * image.height)
-        return result
+        thumbnail = result
+    }
+
+    nonisolated private static func downsample(_ item: Attachment, pixels: Int) async -> CGImage? {
+        guard !Task.isCancelled, let bytes = item.availableJPEG, !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(bytes as CFData, [
+                kCGImageSourceShouldCache: false
+              ] as CFDictionary) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
     }
 
     private var summary: String {
-        guard item.availableJPEG != nil else { return item.summary }
+        if failed { return "Фото недоступно" }
+        guard item.hasPhoto else { return item.summary }
         if localQR { return "Фото · QR на iPhone" }
         if vision { return "Фото · В модель" }
         if needsProjector { return "Фото · Нужен модуль зрения" }
@@ -50,6 +72,8 @@ struct AttachmentButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Открыть вложение")
+        .task(id: thumbnailKey) { await loadThumbnail() }
+        .onDisappear { thumbnail = nil }
     }
 
     @MainActor private var label: some View {
@@ -60,7 +84,7 @@ struct AttachmentButton: View {
                     .frame(width: 42, height: 42)
                     .clipShape(.rect(cornerRadius: 9))
             } else {
-                Image(systemName: item.photoUnavailable == true ? "photo" : "doc.text.fill")
+                Image(systemName: item.isPhoto ? "photo" : "doc.text.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.indigo)
                     .frame(width: 42, height: 42)
@@ -79,7 +103,7 @@ struct MessageView: View {
     let item: ChatItem
     let generating: Bool
     let preview: (Attachment) -> Void
-    var qrPhoto: Data? = nil
+    var qrPhoto: Attachment? = nil
     var artifactViewportHeight: CGFloat = 0
     var expandedArtifact: UUID? = nil
     var toggleArtifact: (UUID) -> Void = { _ in }

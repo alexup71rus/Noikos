@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 
 struct ChatSnapshot {
     var items: [ChatItem]
@@ -8,6 +7,7 @@ struct ChatSnapshot {
     var memory: ContextMemory
     var usage: Int
     var generating: Bool
+    var usageIsEstimate: Bool?
     var recoveryNotice: String?
 
     mutating func markInterrupted() {
@@ -48,6 +48,7 @@ final class ChatStore: @unchecked Sendable {
         var memory: ContextMemory
         var usage: Int
         var generating: Bool
+        var usageIsEstimate: Bool?
 
         var valid: Bool {
             !rows.isEmpty && rows.count.isMultiple(of: 2) && Set(rows).count == rows.count &&
@@ -68,6 +69,7 @@ final class ChatStore: @unchecked Sendable {
     private static let protection: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
 
     private let directory: URL
+    private(set) var photoLibrary: ChatPhotos
     private let queue = DispatchQueue(label: "SuperGem.chat-history", qos: .utility)
     // Access only on queue.
     private var manifest: Manifest?
@@ -75,8 +77,10 @@ final class ChatStore: @unchecked Sendable {
     private var loadFailed = false
     private var repair: Repair?
 
-    init(directory: URL = URL.applicationSupportDirectory.appending(path: "ChatHistory", directoryHint: .isDirectory)) {
+    init(directory: URL = URL.applicationSupportDirectory.appending(path: "ChatHistory", directoryHint: .isDirectory),
+         photoLibrary: ChatPhotos? = nil) {
         self.directory = directory
+        self.photoLibrary = photoLibrary ?? ChatPhotos(directory: directory)
     }
 
     func load(recent: (@Sendable ([ChatItem]) -> Void)? = nil) throws -> ChatSnapshot? {
@@ -164,18 +168,10 @@ final class ChatStore: @unchecked Sendable {
             for i in row.item.attachments.indices {
                 let photo = row.item.attachments[i].id
                 guard ids.contains(photo) || row.item.attachments[i].photoUnavailable == true else { continue }
-                // Keep the photo reference even when access is temporary. A later
-                // launch can restore the bytes without rewriting the message.
-                if let jpeg = try? read(photoURL(photo)), jpeg.suffix(2).elementsEqual([0xff, 0xd9]),
-                   let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-                   CGImageSourceGetCount(source) > 0, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete {
-                    row.item.attachments[i].jpeg = jpeg
-                    row.item.attachments[i].photoUnavailable = nil
-                } else {
-                    row.item.attachments[i].jpeg = nil
-                    row.item.attachments[i].photoUnavailable = true
-                    lostPhotos.insert(photo)
-                }
+                photos.insert(photo)
+                let missing = !photoLibrary.exists(photo)
+                row.item.attachments[i].useStoredPhoto(in: photoLibrary, missing: missing)
+                if missing { lostPhotos.insert(photo) }
             }
             return row.item
         }
@@ -199,7 +195,8 @@ final class ChatStore: @unchecked Sendable {
             throw SuperGemError("Не удалось прочитать сообщения чата.")
         }
         var result = ChatSnapshot(items: items, contextStart: index.contextStart, currentScope: index.currentScope,
-                                  memory: index.memory, usage: index.usage, generating: index.generating)
+                                  memory: index.memory, usage: index.usage, generating: index.generating,
+                                  usageIsEstimate: index.usageIsEstimate)
         var notices: [String] = []
         if validated == nil {
             notices.append("Сообщения восстановлены. Модель начнёт с нового контекста.")
@@ -272,6 +269,7 @@ final class ChatStore: @unchecked Sendable {
 
     func clear(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         queue.async {
+            self.photoLibrary.purge(suspending: true)
             let result = Result {
                 do {
                     try FileManager.default.removeItem(at: self.directory)
@@ -282,7 +280,9 @@ final class ChatStore: @unchecked Sendable {
                 self.firstUncommittedRow = nil
                 self.loadFailed = false
                 self.repair = nil
+                self.photoLibrary = ChatPhotos(directory: self.directory)
             }
+            if case .failure = result { self.photoLibrary.resume() }
             completion(result)
         }
     }
@@ -293,10 +293,6 @@ final class ChatStore: @unchecked Sendable {
 
     private func rowURL(_ id: UUID) -> URL {
         directory.appending(path: id.uuidString + ".plist")
-    }
-
-    private func photoURL(_ id: UUID) -> URL {
-        directory.appending(path: id.uuidString + ".jpeg")
     }
 
     private func pruneOrphans(rows: Set<UUID>, photos: Set<UUID>) {
@@ -337,13 +333,13 @@ final class ChatStore: @unchecked Sendable {
                 for attachmentIndex in item.attachments.indices {
                     let attachment = item.attachments[attachmentIndex]
                     guard attachment.isPhoto else { continue }
-                    let url = photoURL(attachment.id)
-                    if let jpeg = attachment.availableJPEG, !FileManager.default.fileExists(atPath: url.path) {
+                    let url = photoLibrary.url(attachment.id)
+                    if attachment.photos !== photoLibrary, !FileManager.default.fileExists(atPath: url.path),
+                       let jpeg = attachment.availableJPEG {
                         try jpeg.write(to: url, options: Self.protection)
                     }
                     photos.append(attachment.id)
-                    item.attachments[attachmentIndex].jpeg = nil
-                    item.attachments[attachmentIndex].photoUnavailable = nil
+                    item.attachments[attachmentIndex].stripPhoto()
                 }
                 let id = UUID()
                 staged.append(id)
@@ -353,7 +349,8 @@ final class ChatStore: @unchecked Sendable {
             }
             let index = Manifest(rows: rows, messageIDs: snapshot.items.map(\.id),
                                  contextStart: snapshot.contextStart, currentScope: snapshot.currentScope,
-                                 memory: snapshot.memory, usage: snapshot.usage, generating: snapshot.generating)
+                                 memory: snapshot.memory, usage: snapshot.usage, generating: snapshot.generating,
+                                 usageIsEstimate: snapshot.usageIsEstimate)
             guard index.valid else { throw SuperGemError("Нарушена структура истории чата.") }
             data = try encoder.encode(index)
             try data.write(to: indexURL, options: Self.protection)

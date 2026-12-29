@@ -2,6 +2,17 @@ import XCTest
 import UIKit
 @testable import SuperGem
 
+private final class PhotoReadLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var files: [URL] = []
+    var count: Int { lock.withLock { files.count } }
+
+    func read(_ url: URL) throws -> Data {
+        lock.withLock { files.append(url) }
+        return try Data(contentsOf: url)
+    }
+}
+
 final class ChatStoreTests: XCTestCase {
     func testRecentExchangesAppearBeforeCompleteHistoryInOriginalOrder() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -30,6 +41,219 @@ final class ChatStoreTests: XCTestCase {
         UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).jpegData(withCompressionQuality: 0.8) {
             $0.cgContext.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
         }
+    }
+
+    func testOpeningAndCompactingLongHistoryDoesNotReadJPEGs() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data = photoData()
+        var items: [ChatItem] = []
+        for i in 0..<100 {
+            let image = Attachment(name: "frame-\(i)", text: "OCR-\(i)", jpeg: data, qrOnly: i == 98 ? true : nil, usedOCR: true)
+            items += [ChatItem(user: true, text: "Страница \(i)", attachments: [image], context: "Вопрос"),
+                      ChatItem(user: false, text: "Описание \(i)")]
+        }
+        let snapshot = ChatSnapshot(items: items, contextStart: 0, currentScope: "local", memory: .init(),
+                                    usage: 0, generating: false)
+        try await save(snapshot, to: ChatStore(directory: directory))
+        let log = PhotoReadLog()
+        let library = ChatPhotos(directory: directory, read: { try log.read($0) })
+        let store = ChatStore(directory: directory, photoLibrary: library)
+        let restored = try XCTUnwrap(store.load { recent in
+            XCTAssertEqual(recent.count, 12)
+            XCTAssertEqual(log.count, 0)
+        })
+        XCTAssertNil(restored.recoveryNotice)
+        let images = restored.items.flatMap(\.attachments)
+        XCTAssertEqual(images.count, 100)
+        XCTAssertTrue(images.allSatisfy { $0.isPhoto && $0.hasPhoto && !$0.hasInlineJPEG && $0.summary == "Фото · OCR" })
+        try await save(restored, to: store)
+        let conversation = restored.items + [ChatItem(user: true, text: "Что на фото?"), ChatItem(user: false)]
+        let text = restored.memory.historicalTurns(conversation, vision: false)
+        XCTAssertTrue(text.contains { $0.1.text.contains("OCR-99") })
+        XCTAssertFalse(text.contains { $0.1.text.contains("OCR-98") })
+        let history = restored.memory.historicalTurns(conversation, vision: true)
+        XCTAssertEqual(history.reduce(0) { $0 + $1.1.imageCount }, 99)
+        XCTAssertGreaterThan(ContextMemory.estimatedTokens(history.map(\.1)), 99 * 768)
+        let retired = Array(history.dropLast(4))
+        let memory = try await restored.memory.compressed(history: retired, limit: 4096, retainingRecent: false)
+        let kept = memory.historicalTurns(conversation, vision: true).map(\.1)
+        XCTAssertEqual(kept.count, 4)
+        XCTAssertEqual(log.count, 0)
+        let resolved = try await ChatPromptContext.resolvePhotos(kept)
+        XCTAssertEqual(resolved.flatMap(\.images), [data])
+        XCTAssertTrue(resolved.allSatisfy { $0.pendingImages.isEmpty })
+        XCTAssertEqual(log.count, 1)
+    }
+
+    func testJPEGCacheEvictsLeastRecentlyUsedAndBypassesOversizeFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let bytes = photoData()
+        let log = PhotoReadLog()
+        let library = ChatPhotos(directory: directory, byteLimit: 2 * bytes.count, read: { try log.read($0) })
+        let a = UUID(), b = UUID(), c = UUID()
+        for id in [a, b, c] { try bytes.write(to: library.url(id)) }
+        for id in [a, b, a, c, a] { XCTAssertEqual(library.jpeg(id), bytes) }
+        XCTAssertEqual(log.count, 3)
+        XCTAssertEqual(library.jpeg(b), bytes)
+        XCTAssertEqual(log.count, 4)
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        XCTAssertEqual(library.jpeg(b), bytes)
+        XCTAssertEqual(log.count, 5)
+        let small = ChatPhotos(directory: directory, byteLimit: bytes.count - 1, read: { try log.read($0) })
+        for _ in 0..<2 { XCTAssertEqual(small.jpeg(c), bytes) }
+        XCTAssertEqual(log.count, 7)
+    }
+
+    func testSuspendingStoreDiscardsInFlightReadBeforeDirectorySwap() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let started = expectation(description: "JPEG read")
+        let resume = DispatchSemaphore(value: 0)
+        let library = ChatPhotos(directory: directory) { url in
+            let data = try Data(contentsOf: url)
+            started.fulfill()
+            _ = resume.wait(timeout: .now() + 5)
+            return data
+        }
+        let id = UUID()
+        try photoData().write(to: library.url(id))
+        let read = Task.detached { library.jpeg(id) }
+        await fulfillment(of: [started], timeout: 2)
+        library.purge(suspending: true)
+        resume.signal()
+        let staleBytes = await read.value
+        XCTAssertNil(staleBytes)
+        XCTAssertNil(library.jpeg(id))
+    }
+
+    func testDamagedHistoricalPhotoDoesNotBlockFirstNewVisionRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let damaged = Attachment(name: "old.jpg", text: "Сумма 340", jpeg: photoData(), usedOCR: true)
+        let good = Attachment(name: "ok.jpg", text: "HIDDEN_OCR", jpeg: photoData())
+        let old = [ChatItem(user: true, text: "Чеки", attachments: [damaged, good]),
+                   ChatItem(user: false, text: "Покупки")]
+        try await save(ChatSnapshot(items: old, contextStart: 0, currentScope: "local", memory: .init(),
+                                    usage: 0, generating: false), to: ChatStore(directory: directory))
+        let store = ChatStore(directory: directory)
+        try Data([0xff, 0xd8, 0, 0, 0xff, 0xd9]).write(to: store.photoLibrary.url(damaged.id))
+        let items = try XCTUnwrap(store.load()).items + [ChatItem(user: true, text: "Итого?"), ChatItem(user: false)]
+        for _ in 0..<2 {
+            let history = ContextMemory().historicalTurns(items, vision: true).map(\.1)
+            let resolved = try await ChatPromptContext.resolvePhotos(history)
+            let first = try XCTUnwrap(resolved.first)
+            XCTAssertEqual(first.images, [try XCTUnwrap(good.jpeg)])
+            XCTAssertTrue(first.text.contains(damaged.text))
+            XCTAssertFalse(first.text.contains(good.text))
+            XCTAssertTrue(first.pendingImages.isEmpty)
+        }
+    }
+
+    func testCorruptJPEGDiscoveredOnDemandPreservesOCRAndCannotContinueAsVision() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = Attachment(name: "scan", text: "Сумма 340", jpeg: photoData(), usedOCR: true)
+        let items = [ChatItem(user: true, text: "Чек", attachments: [image], analyzesPhotos: true),
+                     ChatItem(user: false, text: "Покупки", interruption: .outputLimit)]
+        let snapshot = ChatSnapshot(items: items, contextStart: 0, currentScope: "local", memory: .init(),
+                                    usage: 0, generating: false)
+        try await save(snapshot, to: ChatStore(directory: directory))
+        let store = ChatStore(directory: directory)
+        try Data([0xff, 0xd8, 0, 0, 0xff, 0xd9]).write(to: store.photoLibrary.url(image.id))
+        let restored = try XCTUnwrap(store.load())
+        let prompt = try ContextMemory.Continuation(items: restored.items, original: 0, memory: .init(),
+            instruction: "Дальше", model: .init(catalogName: nil, remote: false), vision: true,
+            caption: false, limit: 4096)
+        do {
+            _ = try await ChatPromptContext.resolvePhotos(prompt.messages)
+            XCTFail("Corrupt image silently omitted")
+        } catch is ChatPromptContext.MissingPhoto {}
+        let file = try XCTUnwrap(restored.items.first?.attachments.first)
+        XCTAssertEqual(file.summary, "Фото недоступно")
+        XCTAssertEqual(file.recoveredPhotoText, image.text)
+        XCTAssertTrue(restored.items[0].turn(vision: true).text.contains(image.text))
+    }
+
+    func testReopenedContinuationRestoresPhotoRecapAndOnlyCompletedEvidenceForBothRemoteAPIs() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = Attachment(name: "plan.jpg", text: "HIDDEN_OCR", jpeg: photoData())
+        let note = Attachment(name: "route.txt", text: "ROUTE_DATA")
+        let call = ToolCall(id: "read", name: "fact_search", arguments: ["query": "PRIVATE_ARGUMENT"])
+        let items = [
+            ChatItem(user: true, text: "OTHER_SCOPE", context: "OTHER_SCOPE"),
+            ChatItem(user: false, text: "OTHER_PROVIDER"),
+            ChatItem(user: true, text: "Опиши маршрут", attachments: [image, note], analyzesPhotos: true),
+            ChatItem(user: false, text: "Справа", reasoning: "HIDDEN_REASONING", toolTurns: [
+                Turn(role: "assistant", text: "HIDDEN_PROPOSAL", calls: [call]),
+                Turn(role: "tool", text: "READ_RESULT", callID: call.id),
+                Turn(role: "tool", text: "ORPHAN", callID: "unknown")
+            ], interruption: .outputLimit, continuationHistory: .init(replayTools: true, includeRecap: true,
+                                                                     includeInterruption: true, limit: 4096))
+        ]
+        let snapshot = ChatSnapshot(items: items, contextStart: 2, currentScope: "remote",
+                                    memory: ContextMemory(start: 2, summary: "SAVED_RECAP", compressions: 1),
+                                    usage: 800, generating: false)
+        try await save(snapshot, to: ChatStore(directory: directory))
+        let restored = try XCTUnwrap(ChatStore(directory: directory).load())
+        let context = try ContextMemory.Continuation(items: restored.items, original: 2, memory: restored.memory,
+            instruction: "Продолжи", model: .init(catalogName: nil, remote: true), vision: true, caption: false, limit: 4096)
+        let messages = try await ChatPromptContext.resolvePhotos(context.messages)
+        XCTAssertEqual(messages.flatMap(\.images), [try XCTUnwrap(image.jpeg)])
+        XCTAssertEqual(restored.items.last?.continuationHistory?.limit, 4096)
+        for responses in [false, true] {
+            var profile = RemoteProfile()
+            profile.model = "gpt-6-luna"
+            profile.vision = true
+            profile.responsesAPI = responses
+            let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: [])
+            let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+            for value in ["data:image", "SAVED_RECAP", "ROUTE_DATA", "READ_RESULT", "Справа", "Продолжи"] {
+                XCTAssertTrue(body.contains(value), value)
+            }
+            for value in ["OTHER_SCOPE", "OTHER_PROVIDER", "PRIVATE_ARGUMENT", "ORPHAN", "HIDDEN_",
+                          "tool_calls", "function_call", "fact_search"] {
+                XCTAssertFalse(body.contains(value), value)
+            }
+        }
+    }
+
+    func testContinuationKeepsOCRTextOnlyAndReportsUnavailableOriginals() throws {
+        func resume(_ photo: Attachment, wasImage: Bool, vision: Bool) throws -> [Turn] {
+            let question = ChatItem(user: true, text: "Разбери чек", attachments: [photo], analyzesPhotos: wasImage)
+            let reply = ChatItem(user: false, text: "Итого", interruption: .outputLimit)
+            return try ContextMemory.Continuation(items: [question, reply], original: 0, memory: .init(),
+                instruction: "Продолжи", model: .init(catalogName: nil, remote: true), vision: vision,
+                caption: false, limit: 4096).messages
+        }
+        var image = Attachment(name: "scan.jpg", text: "252 рубля", jpeg: photoData(), usedOCR: true)
+        let text = try resume(image, wasImage: false, vision: true)
+        XCTAssertTrue(text.flatMap(\.images).isEmpty)
+        XCTAssertTrue(text.contains { $0.text.contains(image.text) })
+        XCTAssertThrowsError(try resume(image, wasImage: true, vision: false))
+        image.photoUnavailable = true
+        XCTAssertThrowsError(try resume(image, wasImage: true, vision: true))
+        let recovered = try resume(image, wasImage: false, vision: false)
+        XCTAssertTrue(recovered.contains { $0.text.contains(image.text) })
+        let lost = Attachment(name: "scan.jpg", text: "", photoUnavailable: true, labels: ["этикетка"])
+        XCTAssertThrowsError(try resume(lost, wasImage: false, vision: false))
+    }
+
+    func testCaptionContinuationRemainsASingleImageRequestWithoutHistory() throws {
+        let image = Attachment(name: "scan.jpg", text: "", jpeg: photoData())
+        let items = [ChatItem(user: true, text: "Ранее", context: "Ранее"), ChatItem(user: false, text: "Старый ответ"),
+                     ChatItem(user: true, text: "Опиши", attachments: [image], analyzesPhotos: true),
+                     ChatItem(user: false, text: "Вдали", interruption: .outputLimit)]
+        let messages = try ContextMemory.Continuation(items: items, original: 2, memory: .init(summary: "Резюме"),
+            instruction: "Продолжи", model: .init(catalogName: nil, remote: false), vision: true,
+            caption: true, limit: 4096).messages
+        XCTAssertEqual(messages.map(\.role), ["user"])
+        XCTAssertEqual(messages.first?.text, "Опиши\nВдали\nПродолжи")
+        XCTAssertEqual(messages.first?.images, [try XCTUnwrap(image.jpeg)])
     }
 
     func testRestoresTranscriptAndMetadataWithoutRewritingOlderRows() async throws {
@@ -522,6 +746,35 @@ final class ChatStoreTests: XCTestCase {
 }
 
 extension ChatStoreTests {
+    @MainActor func testCloudContextUsageKeepsEstimateAndProviderScopeOnReopen() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appending(path: suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let catalog = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory,
+                                   credential: .init(read: { _ in nil }, write: { _, _ in }))
+        let profile = CloudDiscovery.inferred(base: "https://example.org/v1", model: "test")
+        try catalog.saveProvider(profile, newKey: nil)
+        try catalog.selectRemote(catalog.remoteProfile)
+        let history = directory.appending(path: "history")
+        let skills = SkillLibrary(directory: directory.appending(path: "skills"), bundledDirectory: nil, defaults: defaults)
+        let hub = ToolHub(defaults: defaults, hasSecret: { _ in false })
+        let active = "remote." + catalog.selectionID
+        for (scope, estimate) in [(active, true), (active, false), ("local", false)] {
+            let snapshot = ChatSnapshot(items: [ChatItem(user: true, text: "Вопрос"), ChatItem(user: false, text: "Ответ")],
+                                        contextStart: 0, currentScope: scope, memory: .init(), usage: 2048,
+                                        generating: false, usageIsEstimate: estimate)
+            try await save(snapshot, to: ChatStore(directory: history))
+            let restored = ChatSession(catalog: catalog, skills: skills, hub: hub, defaults: defaults,
+                                       store: ChatStore(directory: history))
+            XCTAssertEqual(restored.contextUsage?.tokens, scope == active ? 2048 : nil)
+            XCTAssertEqual(restored.usageIsEstimate, estimate)
+            await restored.saveForBackground()
+            XCTAssertEqual(try ChatStore(directory: history).load()?.usageIsEstimate, estimate)
+        }
+    }
+
     @MainActor func testSwitchCloudModelsWithoutReenteringKeyAndRestoreSelection() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

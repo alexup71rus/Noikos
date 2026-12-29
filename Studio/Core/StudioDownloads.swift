@@ -50,15 +50,16 @@ final class StudioDownloads {
             error = "Неверные данные загрузки модели."
             return
         }
-        var model = choice
-        model.projector = nil
+        let original = paused.first { $0.id == choice.id }?.model.refreshingPaths(from: choice) ?? choice
         let id = UUID()
         transferID = id
         current = choice
-        paused.removeAll { $0.id == model.id }
+        paused.removeAll { $0.id == choice.id }
         progress = 0
         error = nil
         transfer = Task {
+            var model = original
+            model.projector = nil
             var destination: URL?
             defer {
                 if discarding || destination != nil {
@@ -73,7 +74,7 @@ final class StudioDownloads {
                 discarding = false
                 if let destination { finished(destination) }
             }
-            do { destination = try await install(model, id: id) }
+            do { destination = try await install(&model, id: id) }
             catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
@@ -102,7 +103,7 @@ final class StudioDownloads {
         return values.isDirectory == true && values.isSymbolicLink == false
     }
 
-    private func install(_ model: ModelFile, id: UUID) async throws -> URL {
+    private func install(_ model: inout ModelFile, id: UUID) async throws -> URL {
         try Task.checkCancellation()
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -131,8 +132,7 @@ final class StudioDownloads {
             throw SuperGemError("Недостаточно места для загрузки модели.")
         }
         progress = Double(offset) / Double(asset.size)
-        try await AssetTransfer.fetch(from: asset.downloadURL, size: asset.size, to: partial,
-                                      offset: offset, configuration: configuration) { [weak self] bytes in
+        try await staging.fetch(asset, for: &model, offset: offset, configuration: configuration) { [weak self] bytes in
             let fraction = Double(bytes) / Double(asset.size)
             Task { @MainActor in
                 guard let self, self.transferID == id, !self.verifying else { return }

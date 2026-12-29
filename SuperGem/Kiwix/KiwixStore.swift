@@ -102,6 +102,7 @@ final class KiwixStore: NSObject, ObservableObject {
         self.background = background
         archives = defaults.data(forKey: "kiwix.archives").flatMap { try? JSONDecoder().decode([KiwixArchive].self, from: $0) } ?? []
         super.init()
+        refreshArchives()
         transfer = defaults.data(forKey: "kiwix.transfer")
             .flatMap { try? JSONDecoder().decode(Transfer.self, from: $0) }
             .flatMap { $0.download.size > 0 && $0.download.mirrors.indices.contains($0.mirror) ? $0 : nil }
@@ -275,6 +276,24 @@ final class KiwixStore: NSObject, ObservableObject {
         defaults.set(try? JSONEncoder().encode(archives), forKey: "kiwix.archives")
     }
 
+    func refreshArchives() {
+        guard !archives.isEmpty, UIApplication.shared.isProtectedDataAvailable else { return }
+        let installed = archives.filter { archive in
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: location(archive.id).path)
+                return true
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                return false
+            } catch {
+                // A failed lookup can mean the file is temporarily inaccessible.
+                return true
+            }
+        }
+        guard installed.count != archives.count else { return }
+        archives = installed
+        save()
+    }
+
     func setEnabled(_ enabled: Bool, for id: UUID) {
         guard let index = archives.firstIndex(where: { $0.id == id }) else { return }
         archives[index].enabled = enabled
@@ -291,7 +310,9 @@ final class KiwixStore: NSObject, ObservableObject {
     }
 
     func download(_ book: KiwixBook) {
-        guard !busy, !archives.contains(where: { $0.book?.id == book.id }) else { return }
+        guard !busy else { return }
+        refreshArchives()
+        guard !archives.contains(where: { $0.book?.id == book.id }) else { return }
         let id = UUID()
         error = nil
         job = id

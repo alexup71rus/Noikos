@@ -156,6 +156,84 @@ extension KiwixTests {
         XCTAssertThrowsError(try KiwixCatalog.parseMetalink(Data(xml.replacingOccurrences(of: "example.zim", with: "x.zim").utf8), book: entry))
     }
 
+    @MainActor func testLaunchForgetsMissingArchivesAndKeepsInstalledNeighbor() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let book = try sampleEntry()
+        let missing = KiwixArchive(id: UUID(), book: book, title: book.label, size: book.size, indexed: true, enabled: true)
+        let imported = KiwixArchive(id: UUID(), book: nil, title: "Импортирован", size: 1, indexed: false, enabled: true)
+        let neighbor = KiwixArchive(id: UUID(), book: nil, title: "Сосед", size: 1, indexed: false, enabled: false)
+        let file = folder.appendingPathComponent(neighbor.id.uuidString + ".zim")
+        try Data([0]).write(to: file)
+        try defaults.set(JSONEncoder().encode([missing, neighbor, imported]), forKey: "kiwix.archives")
+
+        let store = KiwixStore(directory: folder, defaults: defaults)
+
+        XCTAssertEqual(store.archives.map(\.id), [neighbor.id])
+        XCTAssertEqual(store.enabledCount, 0)
+        let persisted = try XCTUnwrap(defaults.data(forKey: "kiwix.archives"))
+        XCTAssertEqual(try JSONDecoder().decode([KiwixArchive].self, from: persisted).map(\.id), [neighbor.id])
+        XCTAssertEqual(try Data(contentsOf: file), Data([0]))
+    }
+
+    @MainActor func testArchiveLookupFailureKeepsMetadataUntilStorageReturns() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let directory = folder.appendingPathComponent("Kiwix")
+        let displaced = folder.appendingPathComponent("Displaced")
+        let archive = KiwixArchive(id: UUID(), book: nil, title: "Архив", size: 1, indexed: false, enabled: true)
+        let file = directory.appendingPathComponent(archive.id.uuidString + ".zim")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data([0]).write(to: file)
+        let saved = try JSONEncoder().encode([archive])
+        defaults.set(saved, forKey: "kiwix.archives")
+        try FileManager.default.moveItem(at: directory, to: displaced)
+        // A non-directory ancestor makes the lookup fail without losing the archive.
+        try Data().write(to: directory)
+
+        let store = KiwixStore(directory: directory, defaults: defaults)
+
+        XCTAssertEqual(store.archives.map(\.id), [archive.id])
+        XCTAssertEqual(defaults.data(forKey: "kiwix.archives"), saved)
+        try FileManager.default.removeItem(at: directory)
+        try FileManager.default.moveItem(at: displaced, to: directory)
+        store.refreshArchives()
+        XCTAssertEqual(store.archives.map(\.id), [archive.id])
+        XCTAssertEqual(try Data(contentsOf: file), Data([0]))
+    }
+
+    @MainActor func testDownloadCanRestartAfterInstalledFileDisappears() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let book = try sampleEntry()
+        let archive = KiwixArchive(id: UUID(), book: book, title: book.label, size: book.size, indexed: true, enabled: true)
+        let file = folder.appendingPathComponent(archive.id.uuidString + ".zim")
+        try Data([0]).write(to: file)
+        try defaults.set(JSONEncoder().encode([archive]), forKey: "kiwix.archives")
+        let store = KiwixStore(directory: folder, defaults: defaults)
+        store.download(book)
+        XCTAssertFalse(store.busy)
+
+        try FileManager.default.removeItem(at: file)
+        store.download(book)
+        XCTAssertTrue(store.busy)
+        XCTAssertNotNil(store.job)
+        XCTAssertTrue(store.archives.isEmpty)
+        // Cancel before yielding the main actor so the catalog request never starts.
+        store.cancel()
+        for _ in 0..<100 where store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(store.busy)
+        XCTAssertNil(store.error)
+    }
+
     @MainActor func testPausedDownloadRestoresOpaqueTokenAndProgress() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

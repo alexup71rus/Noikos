@@ -3,7 +3,7 @@ import Foundation
 enum PhoneChatTests {
     private static let tools = StudioToolCatalog.groups.flatMap(\.tools)
 
-    /// Input is the synthetic attachment from ToolRecoveryTests.testStudioReplayOfSyntheticChat.
+    /// Input is a synthetic attachment from ToolRecoveryTests.testStudioReplay*.
     /// No connected device or private chat is accessed. Optional GGUF is read-only.
     static func auditSnapshot(_ file: URL, model: URL?) throws {
         struct Fixture: Decodable {
@@ -11,6 +11,7 @@ enum PhoneChatTests {
             let index: Data
             let rows: [Data]
             let prompts: [String]
+            let mcp: Bool?
         }
         let fixture = try PropertyListDecoder().decode(Fixture.self, from: Data(contentsOf: file))
         var rows = try PhoneChat.decode(PhoneSnapshot(index: fixture.index, rows: fixture.rows), catalog: tools)
@@ -30,7 +31,8 @@ enum PhoneChatTests {
         }
         let selection = TrainingSelection(rows)
         guard let dialog = selection.dialogs.first, selection.dialogs.count == 1, dialog.targets.count == fixture.prompts.count,
-              dialog.callCount == 3, dialog.targets.count == 6 else { throw SuperGemError("Missing simulator steps") }
+              dialog.callCount == (fixture.mcp == true ? 1 : 3),
+              dialog.targets.count == (fixture.mcp == true ? 3 : 7) else { throw SuperGemError("Missing simulator steps") }
         let format = LocalPrompt(family: fixture.family, thinking: false, lfmThinking: false,
                                  lfm3AdditionalTools: fixture.family == .lfm3)
         let menu = try dialog.checkedTools()
@@ -101,13 +103,14 @@ enum PhoneChatTests {
               "issues", rows.filter { $0.issue != nil }.count)
     }
 
-    static func snapshot(pairs: Int = 2, busy: Bool = false, withMenus: Bool = false, startPair: Int = 0) throws -> PhoneSnapshot {
+    static func snapshot(pairs: Int = 2, busy: Bool = false, withMenus: Bool = false, startPair: Int = 0,
+                         firstTools: [Turn]? = nil, followUp: ChatGeneration? = nil) throws -> PhoneSnapshot {
         var rows = [Data]()
         var ids = [String]()
         let encoder = PropertyListEncoder()
         let call = ToolCall(id: "c1", name: "fact_search", arguments: ["query": "42"])
         let call2 = ToolCall(id: "c2", name: "fact_search", arguments: ["query": "43"])
-        let steps = [
+        let steps = firstTools ?? [
             Turn(role: "assistant", text: "", calls: [call, call2]),
             Turn(role: "tool", text: "7", callID: call.id),
             Turn(role: "tool", text: "8", callID: call2.id),
@@ -122,7 +125,10 @@ enum PhoneChatTests {
                 "toolTurns": try PropertyListSerialization.propertyList(from: encoder.encode(n == 1 ? steps : []), format: nil),
                 "attachments": [], "reasoning": "not-for-training"
             ]
-            if withMenus, !n.isMultiple(of: 2) {
+            if n == 3, let followUp {
+                item["toolNamesByStep"] = [["weather"]]
+                item["generationByStep"] = try PropertyListSerialization.propertyList(from: encoder.encode([followUp]), format: nil)
+            } else if withMenus, !n.isMultiple(of: 2) {
                 item["toolNamesByStep"] = n == 1 ? [["weather", "fact_search"], ["fact_search"], []] : [["exchange_rates"]]
                 item["modelSHA256"] = String(repeating: "a", count: 64)
                 let rules = n == 1 ? [ChatGuidance(), ChatGuidance(group: .facts), ChatGuidance(atLimit: true)] : [ChatGuidance()]
@@ -140,6 +146,7 @@ enum PhoneChatTests {
     static func run() throws {
         try checkArticleImport()
         try checkDecisions()
+        try checkHistoryCompaction()
         try checkReopenedGroup()
         let source = try snapshot()
         let rows = try PhoneChat.decode(source, catalog: tools)
@@ -270,11 +277,93 @@ enum PhoneChatTests {
               card.promptMessages(before: 5, visible: []).map(\.role) == [.system, .user] else {
             throw SuperGemError("A card-only answer must be replayed like the phone and never supervised")
         }
+        var skipped = card
+        skipped.messages.insert(contentsOf: [.init(role: .user, text: "Раньше"), .init(role: .assistant, text: "Тула")], at: 0)
+        guard skipped.promptMessages(before: 7, visible: []).dropFirst().map(\.text) == ["Раньше", "Тула", "А завтра?"] else {
+            throw SuperGemError("A skipped card displaced the last visible exchange")
+        }
         card.messages[3].generation = .init(.model)
         guard (try? card.check()) == nil else { throw SuperGemError("An empty model answer was accepted") }
         row.messages[5].generation?.historyCount = 0
         guard row.promptMessages(before: 5, visible: menu).map(\.role) == [.system, .user] else {
             throw SuperGemError("Retired history was replayed")
+        }
+    }
+
+    private static func checkHistoryCompaction() throws {
+        let call = ToolCall(name: "mcp_call", arguments: ["server": "test", "tool": "report", "arguments": [:]])
+        func report(_ padding: Int, number: Int = 1701) throws -> String {
+            try toolJSON(["content": [["type": "text", "text": String(repeating: "a", count: padding)]],
+                          "structuredContent": ["number": number]])
+        }
+        let padding = 5795 - (try report(0)).utf8.count
+        let menu = try tools.filter { $0.name == "weather" }.map { try $0.spec() }
+        let instruction = ChatGuidance().instruction(tools: menu, prefix: [ChatGuidance.base])
+        let expected = [
+            Turn(role: "system", text: instruction),
+            Turn(role: "user", text: "0", sentAt: Date(timeIntervalSinceReferenceDate: 700_000_000)),
+            Turn(role: "assistant", text: "", calls: [call]),
+            Turn(role: "tool", text: #"{"structuredContent":{"number":1701},"truncated":true}"#, callID: call.id),
+            Turn(role: "assistant", text: "1"),
+            Turn(role: "user", text: "2", sentAt: Date(timeIntervalSinceReferenceDate: 700_000_002))
+        ]
+        var followUp = ChatGeneration(.model)
+        followUp.historyCount = 1
+        followUp.fingerprint = ChatReplay.fingerprint(expected, tools: menu)
+        func imported(_ number: Int) throws -> [StudioRecord] {
+            let turns = [Turn(role: "assistant", text: "", calls: [call]),
+                         Turn(role: "tool", text: try report(padding, number: number), callID: call.id)]
+            return try PhoneChat.decode(snapshot(firstTools: turns, followUp: followUp), catalog: tools)
+        }
+        var rows = try imported(1701)
+        for i in rows.indices { rows[i].included = true }
+        let selection = TrainingSelection(rows)
+        guard rows.allSatisfy(\.suitable), selection.dialogs.count == 1, selection.includedCount == 2,
+              rows[0].promptMessages(before: 3, visible: []).last?.text == (try report(padding)),
+              try imported(1702)[1].issue != nil else {
+            throw SuperGemError("MCP replay lost structured fields, rewrote active evidence or accepted a changed result")
+        }
+
+        let read = StudioCall(name: "library_read", arguments: #"{"path":"report","offset":19}"#)
+        let body = String(repeating: "Описание. ", count: 260) + "\nТемпература 27 градусов"
+        let document = try toolJSON(["path": "report", "source": "test", "text": body, "next_offset": NSNull()])
+        followUp.briefBeforeDepth = 0
+        let row = StudioRecord(messages: [
+            .init(role: .user, text: "Температура"), .init(role: .assistant, calls: [read]),
+            .init(role: .tool, text: document, resultFor: read.id), .init(role: .assistant, text: "27"),
+            .init(role: .user, text: "Где?"), .init(role: .assistant, text: "В отчёте.", generation: followUp)
+        ])
+        let prompt = row.promptMessages(before: 5, visible: menu)
+        guard let page = prompt.first(where: { $0.role == .tool }), page.text.utf8.count <= 1024,
+              let fields = try JSONSerialization.jsonObject(with: Data(page.text.utf8)) as? [String: Any],
+              let prefix = fields["text"] as? String, body.hasPrefix(prefix),
+              fields["next_offset"] as? Int == 19 + prefix.count,
+              (fields["relevant_excerpt"] as? [String: Any])?["text"] as? String == "Температура 27 градусов" else {
+            throw SuperGemError("Document replay lost its quote or continuation offset")
+        }
+
+        let catalog = StudioCall(name: SkillCatalogSpecs.listingName)
+        let live = StudioCall(name: ToolSpec.activationName)
+        let other = StudioCall(name: ToolSpec.activationName)
+        followUp.liveCardDepth = 1
+        followUp.liveActivationIndex = 0
+        followUp.keepCardCatalog = true
+        var card = StudioRecord(messages: [
+            .init(role: .user, text: "Покажи карточку"),
+            .init(role: .assistant, calls: [catalog]), .init(role: .tool, text: "Список", resultFor: catalog.id),
+            .init(role: .assistant, calls: [live, other]),
+            .init(role: .tool, text: "Другая", resultFor: other.id),
+            .init(role: .tool, text: "Нужная", resultFor: live.id, introduced: ["render_card"]),
+            .init(role: .assistant, text: "Готово"), .init(role: .user, text: "Измени"),
+            .init(role: .assistant, text: "Готово", generation: followUp)
+        ])
+        let retained = card.promptMessages(before: 8, visible: menu)
+        card.messages[8].generation?.liveCardDepth = nil
+        guard retained.flatMap(\.calls).map(\.id) == [catalog.id, live.id],
+              retained.compactMap(\.resultFor) == [catalog.id, live.id],
+              retained.flatMap(\.introduced) == ["render_card"],
+              card.promptMessages(before: 8, visible: menu).flatMap(\.calls).isEmpty else {
+            throw SuperGemError("Card history kept the wrong activation or a stale catalog")
         }
     }
 

@@ -63,6 +63,15 @@ struct Turn: Codable {
     var introducedTools: [String]?
     // Opaque Responses items live only between tool calls within one answer.
     var responseItems: [Data]?
+    // In-memory prompt planning only. Never persist readers or count a file
+    // reference as a decoded image in either engine.
+    enum PhotoPayload: Sendable {
+        case jpeg(Data)
+        case historyFallback(String?)
+        case missing
+    }
+    var pendingImages: [@Sendable () -> PhotoPayload] = []
+    var imageCount: Int { images.count + pendingImages.count }
 
     // Rebuild labels from the retained turns, so an appended message doesn't
     // change the cached prefix and a shortened history gets its own first date.
@@ -322,6 +331,7 @@ struct LocalAdapter: Sendable, Equatable {
 }
 
 struct LocalOptions: Sendable {
+    static let maxGGUFImages = 12
     var contextLimit = 4096
     var temperature: Float? = nil
     var projector: URL? = nil

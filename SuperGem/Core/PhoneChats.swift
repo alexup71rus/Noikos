@@ -8,6 +8,11 @@ struct PhoneConversation: Identifiable, Codable, Equatable, Sendable {
     var modified: Date
 }
 
+private struct ArchivedChatLocation: Sendable {
+    let folder: URL
+    var needsIdentityWrite = false
+}
+
 // Studio reads the open conversation at ChatHistory/Index.plist. Keep that path
 // stable and exchange directories, including their attachments, on the same volume.
 private struct PhoneHistoryFiles: Sendable {
@@ -15,9 +20,14 @@ private struct PhoneHistoryFiles: Sendable {
     var current: URL { root.appending(path: "ChatHistory", directoryHint: .isDirectory) }
     var archive: URL { root.appending(path: "Conversations", directoryHint: .isDirectory) }
 
-    func header(in folder: URL) -> PhoneConversation? {
-        guard let data = try? Data(contentsOf: folder.appending(path: "Title.plist")) else { return nil }
-        return try? PropertyListDecoder().decode(PhoneConversation.self, from: data)
+    func header(in folder: URL) throws -> PhoneConversation? {
+        let url = folder.appending(path: "Title.plist")
+        guard let mode = try entryMode(url) else { return nil }
+        guard mode == S_IFREG else { throw SuperGemError("Файл названия чата недоступен.") }
+        do {
+            let data = try Data(contentsOf: url)
+            return try PropertyListDecoder().decode(PhoneConversation.self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
     func write(_ header: PhoneConversation, to folder: URL) throws {
@@ -25,37 +35,87 @@ private struct PhoneHistoryFiles: Sendable {
             options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    func archived() throws -> [(PhoneConversation, URL)] {
-        guard try isDirectory(archive, allowOtherFileTypes: false) else { return [] }
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
-        let folders: [URL]
-        do {
-            folders = try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: Array(keys))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
-        return try folders.compactMap { folder in
-            guard let slot = UUID(uuidString: folder.lastPathComponent) else { return nil }
-            let values = try folder.resourceValues(forKeys: keys)
-            guard values.isDirectory == true, values.isSymbolicLink != true else { return nil }
-            let row = header(in: folder) ?? PhoneConversation(id: slot, title: "Сохранённый чат",
-                                                             modified: values.contentModificationDate ?? .distantPast)
-            return (row, folder)
+    func archived(excluding activeID: UUID) throws
+        -> (entries: [(row: PhoneConversation, location: ArchivedChatLocation)], skipped: Int, untitled: Int, recovered: Int) {
+        var candidates: [(row: PhoneConversation, folder: URL, slot: UUID, unreadableTitle: Bool)] = []
+        var skipped = 0
+        for folder in try archiveSlots().sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let slot = UUID(uuidString: folder.lastPathComponent) else { continue }
+            do {
+                guard try isDirectory(folder, allowOtherFileTypes: false) else { continue }
+            } catch {
+                skipped += 1
+                continue
+            }
+            let header = Result { try self.header(in: folder) }
+            if case .success(let row?) = header {
+                candidates.append((row, folder, slot, false))
+            } else {
+                let values = try? folder.resourceValues(forKeys: [.contentModificationDateKey])
+                let fallback = PhoneConversation(id: slot, title: "Сохранённый чат",
+                                                 modified: values?.contentModificationDate ?? .distantPast)
+                let unreadable: Bool
+                if case .failure = header { unreadable = true } else { unreadable = false }
+                candidates.append((fallback, folder, slot, unreadable))
+            }
+        }
+
+        var entries: [(row: PhoneConversation, location: ArchivedChatLocation)] = []
+        var claimedIDs: Set<UUID> = [activeID]
+        let byID = Dictionary(grouping: candidates, by: { $0.row.id })
+        var reservedIDs = Set(byID.keys).union(claimedIDs)
+        var untitled = 0
+        var recovered = 0
+        for candidate in candidates {
+            let row = candidate.row
+            if row.id == activeID || (byID[row.id]?.count ?? 0) > 1 {
+                guard hasHistory(in: candidate.folder) else {
+                    skipped += 1
+                    continue
+                }
+            }
+            var location = ArchivedChatLocation(folder: candidate.folder)
+            if claimedIDs.insert(row.id).inserted {
+                entries.append((row, location))
+            } else {
+                var id = candidate.slot
+                while !reservedIDs.insert(id).inserted { id = UUID() }
+                location.needsIdentityWrite = true
+                entries.append((PhoneConversation(id: id, title: row.title, modified: row.modified), location))
+                recovered += 1
+            }
+            if candidate.unreadableTitle { untitled += 1 }
+        }
+        return (entries, skipped, untitled, recovered)
+    }
+
+    private func hasHistory(in folder: URL) -> Bool {
+        ["Index.plist", "Index.backup.plist"].contains {
+            (try? entryMode(folder.appending(path: $0))) == S_IFREG
         }
     }
 
     func archiveSlots() throws -> [URL] {
         guard try isDirectory(archive, allowOtherFileTypes: false) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
-            .filter { UUID(uuidString: $0.lastPathComponent) != nil }
+        do {
+            return try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+                .filter { UUID(uuidString: $0.lastPathComponent) != nil }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
     }
 
     // lstat checks the entry itself, including a dangling symbolic link.
-    func isDirectory(_ path: URL, allowOtherFileTypes: Bool = true) throws -> Bool {
+    private func entryMode(_ path: URL) throws -> mode_t? {
         var attributes = stat()
         guard lstat(path.path, &attributes) == 0 else {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        if attributes.st_mode & S_IFMT == S_IFDIR { return true }
+        return attributes.st_mode & S_IFMT
+    }
+
+    func isDirectory(_ path: URL, allowOtherFileTypes: Bool = true) throws -> Bool {
+        guard let mode = try entryMode(path) else { return false }
+        if mode == S_IFDIR { return true }
         if allowOtherFileTypes { return false }
         throw SuperGemError("Папка «\(path.lastPathComponent)» недоступна.")
     }
@@ -66,13 +126,14 @@ private struct PhoneHistoryFiles: Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
-    func exchange(outgoing: PhoneConversation?, incoming: URL?) throws -> URL? {
+    func exchange(outgoing: PhoneConversation?, incoming: URL?, restoredIdentity: PhoneConversation?) throws -> URL? {
         let files = FileManager.default
         if let incoming {
-            let properties = try incoming.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard properties.isDirectory == true, properties.isSymbolicLink != true else {
+            guard try isDirectory(incoming) else {
                 throw SuperGemError("Папка чата недоступна.")
             }
+            // Write the recovered identity before moving the folder, so a failed write leaves both chats in place.
+            if let restoredIdentity { try write(restoredIdentity, to: incoming) }
         }
         if let outgoing {
             try write(outgoing, to: current)
@@ -119,7 +180,7 @@ final class PhoneChats: ObservableObject {
     @Published private var history: [PhoneConversation] = []
     @Published private var title: String?
     @Published var problem: String?
-    private var folders: [UUID: URL] = [:]
+    private var folders: [UUID: ArchivedChatLocation] = [:]
     private var drafts: [UUID: Draft] = [:]
     private let files: PhoneHistoryFiles
     private let defaults: UserDefaults
@@ -143,7 +204,10 @@ final class PhoneChats: ObservableObject {
         defer { changing = false }
         let files = self.files
         let current = await Task.detached(priority: .userInitiated) {
-            Result { try files.isDirectory(files.current, allowOtherFileTypes: false) ? files.header(in: files.current) : nil }
+            Result<PhoneConversation?, Error> {
+                guard try files.isDirectory(files.current, allowOtherFileTypes: false) else { return nil }
+                return try? files.header(in: files.current)
+            }
         }.value
         switch current {
         case .success(let header):
@@ -153,14 +217,21 @@ final class PhoneChats: ObservableObject {
             await chat.restoreHistory(directoryError: error)
         }
         do {
-            let archived = try await Task.detached(priority: .userInitiated) { try files.archived() }.value
-            for (row, folder) in archived {
-                guard row.id != activeID, folders[row.id] == nil else {
-                    throw SuperGemError("Найдены две переписки с одинаковым идентификатором.")
-                }
-                history.append(row)
-                folders[row.id] = folder
+            let activeID = self.activeID
+            let archived = try await Task.detached(priority: .userInitiated) { try files.archived(excluding: activeID) }.value
+            history = archived.entries.map(\.row)
+            folders = Dictionary(uniqueKeysWithValues: archived.entries.map { ($0.row.id, $0.location) })
+            var warnings: [String] = []
+            if archived.skipped > 0 {
+                warnings.append("Некоторые чаты не показаны из-за недоступных папок или совпадающих идентификаторов (\(archived.skipped)). Их файлы сохранены.")
             }
+            if archived.recovered > 0 {
+                warnings.append("Чаты с совпадающими идентификаторами показаны отдельными записями (\(archived.recovered)).")
+            }
+            if archived.untitled > 0 {
+                warnings.append("Не удалось прочитать названия чатов (\(archived.untitled)). Они показаны как «Сохранённый чат».")
+            }
+            if !warnings.isEmpty { problem = warnings.joined(separator: "\n") }
         } catch { problem = "Не удалось открыть список чатов. \(error.localizedDescription)" }
     }
 
@@ -195,7 +266,10 @@ final class PhoneChats: ObservableObject {
                 if hasTranscript { try files.write(row, to: files.current) }
                 title = name
             } else if let index = history.firstIndex(where: { $0.id == id }) {
-                if let folder = folders[id] { try files.write(row, to: folder) }
+                if let location = folders[id] {
+                    try files.write(row, to: location.folder)
+                    folders[id]?.needsIdentityWrite = false
+                }
                 drafts[id]?.title = name
                 history[index] = row
             }
@@ -224,11 +298,13 @@ final class PhoneChats: ObservableObject {
         do {
             try await chat.pauseHistory(discarding: false)
             let outgoing = activeRow
+            let incoming = selected.flatMap { folders[$0.id] }
+            let restoredIdentity = incoming?.needsIdentityWrite == true ? selected : nil
             let slot = try files.exchange(outgoing: hasTranscript ? outgoing : nil,
-                                          incoming: selected.flatMap { folders[$0.id] })
+                                          incoming: incoming?.folder, restoredIdentity: restoredIdentity)
             if let outgoing {
                 history.append(outgoing)
-                folders[outgoing.id] = slot
+                folders[outgoing.id] = slot.map { ArchivedChatLocation(folder: $0) }
                 if hasDraft {
                     drafts[outgoing.id] = Draft(text: chat.draft, files: chat.attachments,
                                                 skill: chat.selectedSkill, group: chat.selectedGroup, title: title)
@@ -258,7 +334,12 @@ final class PhoneChats: ObservableObject {
         if let draft = drafts.removeValue(forKey: activeID) {
             if next.items.isEmpty && !next.hasUnavailableHistory && next.historyRecoveryNotice == nil { title = draft.title }
             next.draft = draft.text
-            next.attachments = draft.files
+            next.attachments = draft.files.map { file in
+                guard file.photos != nil else { return file }
+                var restored = file
+                restored.useStoredPhoto(in: store.photoLibrary, missing: !store.photoLibrary.exists(file.id))
+                return restored
+            }
             if let skill = draft.skill, next.isSkillAvailable(skill) { next.selectedSkill = skill }
             if let group = draft.group, next.availableTools.contains(where: group.includes) { next.selectedGroup = group }
         }
@@ -274,8 +355,8 @@ final class PhoneChats: ObservableObject {
 
         let result = await Self.deleteAll(files)
         let removed = history.filter { row in
-            guard let folder = folders[row.id] else { return true }
-            return result.archiveError == nil && result.failures[folder.path] == nil
+            guard let location = folders[row.id] else { return true }
+            return result.archiveError == nil && result.failures[location.folder.path] == nil
         }
         let removedIDs = Set(removed.map(\.id))
         history.removeAll { removedIDs.contains($0.id) }
@@ -316,7 +397,7 @@ final class PhoneChats: ObservableObject {
             do { try await chat.pauseHistory(discarding: true) }
             catch { problem = error.localizedDescription; return }
         }
-        var paths = folders.filter { ids.contains($0.key) }
+        var paths = folders.filter { ids.contains($0.key) }.mapValues(\.folder)
         if clearCurrent { paths[activeID] = files.current }
         let failed = await Self.delete(paths)
         let removed = ids.subtracting(failed)

@@ -130,11 +130,21 @@ struct RecordEditor: View {
             Spacer()
             if current.role == .user {
                 if let date = current.sentAt {
+                    let zone = current.utcOffset.flatMap { TimeZone(secondsFromGMT: $0) } ?? .current
                     DatePicker("Время", selection: Binding(get: { message.wrappedValue.sentAt ?? date },
-                                                            set: { message.wrappedValue.sentAt = $0 })).labelsHidden().controlSize(.small)
-                    Button { message.wrappedValue.sentAt = nil } label: { Image(systemName: "xmark.circle") }.smallIcon("Убрать время")
+                                                            set: { message.wrappedValue.sentAt = $0 }))
+                        .environment(\.timeZone, zone).labelsHidden().controlSize(.small)
+                        .help(zone.identifier)
+                    Button {
+                        message.wrappedValue.sentAt = nil
+                        message.wrappedValue.utcOffset = nil
+                    } label: { Image(systemName: "xmark.circle") }.smallIcon("Убрать время")
                 } else {
-                    Button { message.wrappedValue.sentAt = Date() } label: { Label("Время запроса", systemImage: "clock") }
+                    Button {
+                        let now = Date()
+                        message.wrappedValue.sentAt = now
+                        message.wrappedValue.utcOffset = TimeZone.current.secondsFromGMT(for: now)
+                    } label: { Label("Время запроса", systemImage: "clock") }
                         .buttonStyle(.borderless)
                 }
             }

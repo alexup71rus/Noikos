@@ -1,11 +1,13 @@
 import Foundation
 
 enum AttemptTests {
-    static func run() throws {
+    @MainActor static func run() throws {
         try review()
         try repair()
         try history()
         try importedHistory()
+        try brokenLinks()
+        try reimportedHistory()
     }
 
     private static func review() throws {
@@ -72,12 +74,13 @@ enum AttemptTests {
         var sibling = chain[2]
         sibling.id = UUID()
         sibling.attempt?.previousID = chain[0].id
-        let branches = TrainingSelection(chain + [sibling])
+        let branches = TrainingSelection([chain[2], sibling, chain[1], chain[0]])
         try expect(branches.includedCount == 4 && branches.dialogs.map(\.id) == [chain[2].id, sibling.id] &&
+                   branches.dialogs.first?.messages == chain.flatMap(\.messages) &&
                    branches.dialogs.last?.messages == chain[0].messages + sibling.messages,
-                   "обе одобренные ветки старого чата сохраняются")
+                   "обе одобренные ветки старого чата собираются по связям")
         try chain[1].review(.rejected)
-        let split = TrainingSelection(chain)
+        let split = TrainingSelection(Array(chain.reversed()))
         try expect(split.dialogs == [chain[0]] && split.disconnected == [chain[2].id] && split.includedCount == 1,
                    "исключённый ответ не попадает в историю следующего")
         var failed = chain[0]
@@ -106,7 +109,7 @@ enum AttemptTests {
         let first = turn("first", tool: firstTool, introduced: [laterTool])
         let unrelated = turn("unrelated", tool: firstTool, chatID: UUID())
         var next = turn("next", tool: secondTool, introduced: [laterTool], previous: first.id)
-        let selected = TrainingSelection([first, unrelated, next])
+        let selected = TrainingSelection([unrelated, next, first])
         let joined = selected.dialogs.last
         try expect(selected.includedCount == 3 && selected.dialogs.map(\.id) == [unrelated.id, next.id] &&
                    joined?.messages.map(\.id) == (first.messages + next.messages).map(\.id) &&
@@ -127,7 +130,7 @@ enum AttemptTests {
         try expect(TrainingSelection([excluded, next]).dialogs == [next],
                    "невыбранный родитель не исключает выбранную реплику")
         next.included = false
-        let comparison = TrainingSelection.dialogForComparison(next, in: [first, unrelated, next])
+        let comparison = TrainingSelection.dialogForComparison(next, in: [next, unrelated, first])
         let withoutHistory = TrainingSelection.dialogForComparison(next, in: [excluded, next])
         try expect(comparison?.messages.map(\.id) == (first.messages + next.messages).map(\.id) && withoutHistory == next,
                    "сравнение доступно для невыбранной цели с выбранной историей")
@@ -137,6 +140,96 @@ enum AttemptTests {
         let testIDs = Set(partition.test.map(\.id))
         try expect(!partition.train.isEmpty && !partition.test.isEmpty && testIDs.contains(first.id) == testIDs.contains(next.id),
                    "части одного чата не разделяются между обучением и проверкой")
+    }
+
+    private static func brokenLinks() throws {
+        let chat = UUID()
+        func turn(_ text: String, previous: UUID? = nil, chatID: UUID? = nil) -> StudioRecord {
+            StudioRecord(messages: [.init(role: .user, text: text), .init(role: .assistant, text: "answer \(text)")],
+                         phone: .init(chatID: chatID ?? chat, previousID: previous))
+        }
+
+        let first = turn("first")
+        let foreign = turn("foreign", previous: first.id, chatID: UUID())
+        let missingParent = turn("missing parent", previous: UUID())
+        let suffix = turn("suffix", previous: missingParent.id)
+        let split = TrainingSelection([suffix, foreign, missingParent, first])
+        try expect(split.includedCount == 4 && split.dialogs.map(\.id) == [suffix.id, foreign.id, first.id] &&
+                   split.dialogs.first?.messages.map(\.id) == (missingParent.messages + suffix.messages).map(\.id) &&
+                   split.dialogs[1] == foreign,
+                   "пропущенный родитель начинает отдельный фрагмент, связь с другим чатом игнорируется")
+
+        var duplicate = turn("duplicate")
+        duplicate.id = first.id
+        let child = turn("child", previous: first.id)
+        for rows in [[child, first, duplicate], [duplicate, first, child]] {
+            let ambiguous = TrainingSelection(rows)
+            try expect(ambiguous.dialogs == [child] && ambiguous.disconnected == [first.id] &&
+                       ambiguous.includedCount == 1 && TrainingSelection.dialogForComparison(child, in: rows) == child,
+                       "неоднозначный идентификатор не выбирает произвольного родителя")
+        }
+
+        var left = turn("left")
+        let right = turn("right", previous: left.id)
+        left.phone?.previousID = right.id
+        var selfLink = turn("self")
+        selfLink.phone?.previousID = selfLink.id
+        let tail = turn("tail", previous: left.id)
+        for rows in [[tail, right, selfLink, left], [left, selfLink, right, tail]] {
+            let cycle = TrainingSelection(rows)
+            try expect(cycle.includedCount == 4 && Set(cycle.dialogs.map(\.id)) == [tail.id, right.id, selfLink.id] &&
+                       cycle.dialogs.first { $0.id == right.id } == right &&
+                       cycle.dialogs.first { $0.id == selfLink.id } == selfLink &&
+                       cycle.dialogs.first { $0.id == tail.id }?.messages.map(\.id) == (left.messages + tail.messages).map(\.id) &&
+                       TrainingSelection.dialogForComparison(right, in: rows) == right,
+                       "циклические связи не создают общий контекст, независимое продолжение сохраняется")
+        }
+
+        var older = StudioRecord(messages: left.messages, attempt: .init(model: "x", review: .approved))
+        let newer = StudioRecord(messages: right.messages, attempt: .init(model: "x", previousID: older.id, review: .approved))
+        older.attempt?.previousID = newer.id
+        let legacy = TrainingSelection([newer, older])
+        try expect(legacy.dialogs.isEmpty && legacy.disconnected == [older.id, newer.id] && legacy.includedCount == 0 &&
+                   TrainingSelection.dialogForComparison(newer, in: [older, newer]) == newer,
+                   "старые попытки с циклом исключаются из обучения, ответ остаётся доступен для сравнения")
+    }
+
+    @MainActor private static func reimportedHistory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("studio-reimport-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let initial = StudioState(root: root)
+        let library = try initial.database()
+        let chat = try PhoneChat.decode(PhoneChatTests.snapshot(pairs: 3, startPair: 10), catalog: initial.catalog)
+        let other = try PhoneChat.decode(PhoneChatTests.snapshot(pairs: 1, startPair: 20), catalog: initial.catalog)
+        try initial.importPhone(PhoneImport(chat, library: library), name: "Reimport", target: nil, include: true)
+        let dataset = initial.index.active
+        try initial.importPhone(PhoneImport(other, library: library), name: "", target: dataset, include: true)
+        var edited = initial.rows[1]
+        edited.messages[1].text = "edited answer"
+        try initial.save(edited)
+        let expected = initial.ready
+        let messageIDs = chat.flatMap(\.messages).map(\.id)
+        try expect(expected.map(\.id) == [chat[2].id, other[0].id] && expected.first?.messages.map(\.id) == messageIDs &&
+                   expected.first?.messages[3].text == edited.messages[1].text && expected.last?.messages == other[0].messages,
+                   "первичный импорт собирает три реплики и отдельный чат")
+
+        try library.remove(rows: [chat[0].id], in: dataset)
+        let reimporting = StudioState(root: root)
+        try expect(reimporting.ready.first?.messages.map(\.id) == chat.dropFirst().flatMap(\.messages).map(\.id),
+                   "после удаления начала доступны оставшиеся реплики")
+        let snapshot = try PhoneChatTests.snapshot(pairs: 3, startPair: 10)
+        let preview = try PhoneImport(PhoneChat.decode(snapshot, catalog: reimporting.catalog), library: reimporting.database())
+        try expect(preview.existingDataset == dataset && preview.additions.map(\.id) == [chat[0].id],
+                   "повторный импорт обнаруживает только удалённую реплику")
+        try reimporting.importPhone(preview, name: "", target: nil, include: true)
+        try expect(reimporting.ready == expected, "диалог восстанавливается сразу после повторного импорта")
+
+        let reopened = StudioState(root: root)
+        try expect(reopened.rows.map(\.id) == [chat[1].id, chat[2].id, other[0].id, chat[0].id] &&
+                   reopened.ready == expected && reopened.selection.includedCount == 4 &&
+                   reopened.trainingMix.sources.first?.dialogs == expected &&
+                   reopened.dialogForComparison(chat[2])?.messages == expected.first?.messages,
+                   "порядок реплик, правка и границы чатов сохраняются в обучении и сравнении после переоткрытия")
     }
 
     private static func expect(_ condition: Bool, _ detail: String) throws {

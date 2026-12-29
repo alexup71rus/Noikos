@@ -81,7 +81,12 @@ struct LocalOutput {
             }
             releaseBufferedText(emit: emit)
         }
-        // Any suffix left in pending could be the start of a private protocol marker.
+        // A lone angle bracket is also ordinary prose. Longer prefixes may
+        // identify private protocol markers and stay hidden.
+        if state == .text, pending == "<" {
+            consumeText(pending, emit: emit)
+            pending.removeAll(keepingCapacity: true)
+        }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !calls.isEmpty else {
             throw LocalEngineError.emptyReply
         }
@@ -99,11 +104,9 @@ struct LocalOutput {
     // GigaChat closes a native call with the same separator or EOS as prose.
     // Only the engine's definitive end of turn may accept an unclosed call.
     mutating func endGigaTurn() throws {
-        guard family == .gigachat else { return }
-        if state == .call {
-            guard pending.isEmpty, bytes.isEmpty else { throw LocalEngineError.invalidToolCall }
-            try acceptCalls()
-        }
+        guard family == .gigachat, state == .call else { return }
+        guard pending.isEmpty, bytes.isEmpty else { throw LocalEngineError.invalidToolCall }
+        try acceptCalls()
         state = .stopped
     }
 

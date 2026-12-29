@@ -2,6 +2,7 @@ import Foundation
 
 #if canImport(CLiteRTLM)
 import CLiteRTLM
+import CryptoKit
 import OSLog
 
 actor LiteRTEngine {
@@ -148,8 +149,8 @@ actor LiteRTEngine {
         }
         let assistant = try Message.assistant(text: reply.text, reasoning: reply.reasoning, calls: reply.calls)
         try cancellation.check()
-        state.history.append(input)
-        state.history.append(assistant)
+        state.history.append(input.cacheEntry)
+        state.history.append(assistant.cacheEntry)
         conversation = state
         reusedTokenCount = priorTokens
         completed = true
@@ -295,12 +296,12 @@ actor LiteRTEngine {
         let pointer: OpaquePointer
         let model: Model
         let config: Config
-        var history: [Message]
+        var history: [Message.CacheEntry]
 
         init(model: Model, config: Config, history: [Message], latestUser: Int, hasTools: Bool) throws {
             self.model = model
             self.config = config
-            self.history = history
+            self.history = history.map(\.cacheEntry)
 
             let native = try allocate(litert_lm_conversation_config_create)
             defer { litert_lm_conversation_config_delete(native) }
@@ -434,16 +435,31 @@ actor LiteRTEngine {
         var calls: [Call] = []
         var results: [Result] = []
 
-        static func matches(_ prefix: ArraySlice<Self>, cached: [Self], latestUser: Int) -> Bool {
+        // The native conversation already contains the images. Keep only the
+        // information needed to decide whether its prefix can be reused.
+        struct CacheEntry {
+            let message: Message
+            let images: [SHA256.Digest]
+        }
+
+        var cacheEntry: CacheEntry {
+            var message = self
+            message.images = []
+            return CacheEntry(message: message, images: images.map { SHA256.hash(data: $0) })
+        }
+
+        static func matches(_ prefix: ArraySlice<Self>, cached: [CacheEntry], latestUser: Int) -> Bool {
             guard prefix.count == cached.count else { return false }
             // A previous user exchange can be persisted without its reasoning. Within
             // the active tool chain, a cold request can still render the supplied channels.
-            return zip(prefix.indices, cached).allSatisfy { index, stored in
+            return zip(prefix.indices, cached).allSatisfy { index, entry in
+                let stored = entry.message
                 let incoming = prefix[index]
-                return incoming.role == stored.role && incoming.images == stored.images &&
+                return incoming.role == stored.role && incoming.images.count == entry.images.count &&
                     sameBytes(incoming.text, stored.text) && incoming.calls == stored.calls &&
                     incoming.results == stored.results &&
-                    (index <= latestUser || sameBytes(incoming.reasoning, stored.reasoning))
+                    (index <= latestUser || sameBytes(incoming.reasoning, stored.reasoning)) &&
+                    zip(incoming.images, entry.images).allSatisfy { SHA256.hash(data: $0) == $1 }
             }
         }
 

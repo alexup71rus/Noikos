@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import SuperGem
 
 final class ToolRecoveryTests: XCTestCase {
@@ -195,6 +196,65 @@ final class ToolRecoveryTests: XCTestCase {
         let requests = await engine.requests
         XCTAssertEqual(requests.first?.tools, ["render_qr"])
         XCTAssertEqual(chat.items.last?.artifacts.first?.qr?.kind, .scan)
+    }
+
+    @MainActor func testReturnQRToDraftKeepsPhotoOutOfBothRemoteAPIs() async throws {
+        let photo = Attachment(name: "private.jpg", text: "PRIVATE-OCR", jpeg: Data("QR-PHOTO".utf8))
+        let document = Attachment(name: "note.txt", text: "PUBLIC-NOTE")
+        let original = ChatItem(user: true, text: "Прочитай код", attachments: [photo, document], localQR: true)
+        let engine = ToolRecoveryFixture([.call("render_qr", ["kind": "scan"]), .text("Готово.")])
+        let chat = try await submit(original.text, group: .web, configure: { chat in
+            chat.restoreDraft(from: original)
+            XCTAssertEqual(chat.draft, original.text)
+            XCTAssertTrue(chat.usesQRScanner)
+            XCTAssertNil(chat.selectedGroup)
+        }, engine: engine)
+        let sent = try XCTUnwrap(chat.items.first)
+        XCTAssertEqual(sent.localQR, true)
+        XCTAssertEqual(sent.attachments.first?.availableJPEG, photo.jpeg)
+        XCTAssertEqual(chat.items.last?.artifacts.first?.qr?.kind, .scan)
+        XCTAssertNil(chat.selectedSkill)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.first?.tools, ["render_qr"])
+        XCTAssertFalse(requests.flatMap(\.messages).contains { $0.contains("PRIVATE-OCR") })
+        for responses in [false, true] {
+            for vision in [false, true] {
+                var profile = RemoteProfile()
+                profile.model = "gpt-6-luna"
+                profile.responsesAPI = responses
+                profile.vision = vision
+                let turn = sent.turn(vision: vision)
+                let request = try RemoteEngine.request(profile: profile, key: nil, messages: [turn], tools: [])
+                let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+                XCTAssertTrue(body.contains("PUBLIC-NOTE"))
+                XCTAssertFalse(body.contains("PRIVATE-OCR"))
+                XCTAssertFalse(body.contains("private.jpg"))
+                XCTAssertFalse(body.contains("data:image/"))
+                XCTAssertTrue(turn.images.isEmpty)
+            }
+        }
+    }
+
+    @MainActor func testDisabledQRDoesNotSilentlyChangeDraftToOrdinaryPhoto() async throws {
+        let photo = Attachment(name: "scan.jpg", text: "Обычное фото", jpeg: Data([1]), usedOCR: true)
+        let original = ChatItem(user: true, text: "Прочитай код", attachments: [photo], localQR: true)
+        let engine = ToolRecoveryFixture([.text("Готово.")])
+        let chat = try await submit(original.text, configure: { chat in
+            chat.restoreDraft(from: original)
+            chat.skills.setEnabled(false, for: "qr")
+            XCTAssertNil(chat.selectedSkill)
+            chat.send()
+            XCTAssertTrue(chat.error?.contains("QR") == true)
+            XCTAssertTrue(chat.items.isEmpty)
+            XCTAssertEqual(chat.attachments.first?.id, photo.id)
+            chat.error = nil
+            chat.chooseSkill(nil)
+        }, engine: engine)
+        let sent = try XCTUnwrap(chat.items.first)
+        XCTAssertNil(sent.localQR)
+        XCTAssertEqual(sent.turn(vision: true).images, [try XCTUnwrap(photo.jpeg)])
+        let requests = await engine.requests
+        XCTAssertTrue(requests.first?.userMessages.first?.contains(photo.text) == true)
     }
 
     @MainActor func testWeatherInputErrorIsReturnedToModel() async throws {
@@ -591,7 +651,7 @@ final class ToolRecoveryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let engine = ToolRecoveryFixture([.call("fact_add", ["text": "Не записывать"])])
         let store = ChatStore(directory: directory)
-        let chat = try await submit("Новая запись", approve: true, history: store, expectSaveFailure: true,
+        let chat = try await submit("Новая запись", approve: true, history: store, expectError: true,
                                     configure: { _ in try Data([1]).write(to: directory) }, engine: engine)
         XCTAssertFalse(chat.hub.facts.contains { $0.text == "Не записывать" })
         XCTAssertTrue(chat.items[1].problem?.contains("Действие не выполнялось") == true)
@@ -694,18 +754,244 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(chat.canContinueReply)
         let next = try XCTUnwrap(requests.last)
         XCTAssertTrue(next.tools.isEmpty)
+        XCTAssertTrue(next.callBatches.isEmpty)
         XCTAssertTrue(next.results.isEmpty)
         XCTAssertTrue(next.messages.contains { $0.hasSuffix("выбрать 🧭") && !$0.contains("�") && $0.utf8.count <= 4100 })
         XCTAssertEqual(chat.hub.facts.count(where: { $0.text == "Запись" }), 1)
     }
 
-    @MainActor func testSecondContinuationKeepsOriginalQuestion() async throws {
+    @MainActor func testTwoContinuationsKeepOriginalQuestionAndDocument() async throws {
+        let question = "Составь план посещения архива по документу"
+        let document = Attachment(name: "archive.txt", text: "Пропуск № А-271 выдают у северного входа.")
         let engine = ToolRecoveryFixture([.limited("Первый"), .limited("Второй"), .text("Третий")])
-        let chat = try await submit("Назови три пункта", continuations: 2, engine: engine)
-        let last = await engine.requests.last
-        XCTAssertEqual(last?.userMessages.first, "Назови три пункта")
-        XCTAssertTrue(last?.messages.contains("Второй") == true)
+        let chat = try await submit(question, continuations: 2, configure: {
+            $0.addAttachments([document])
+        }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 3)
+        for request in requests {
+            XCTAssertTrue(request.userMessages.contains { $0.contains(question) })
+            XCTAssertTrue(request.messages.contains { $0.contains(document.text) })
+        }
+        for (request, partial) in zip(requests.dropFirst(), ["Первый", "Второй"]) {
+            XCTAssertTrue(request.messages.contains { $0.contains(partial) })
+            XCTAssertTrue(request.tools.isEmpty)
+            XCTAssertTrue(request.callBatches.isEmpty)
+            XCTAssertTrue(request.results.isEmpty)
+        }
         XCTAssertEqual(chat.items.last?.text, "Третий")
+        let last = try XCTUnwrap(requests.last)
+        XCTAssertEqual(last.messages.filter { $0.contains(document.text) }.count, 1)
+        XCTAssertTrue(last.messages.contains("Первый"))
+        XCTAssertTrue(chat.items.dropFirst(2).allSatisfy { $0.attachments.isEmpty })
+    }
+
+    @MainActor func testContinuationShortensAnswerBeforeTouchingQuestionOrDocument() async throws {
+        let question = String(repeating: "а", count: 1500) + " Сверь артикул."
+        let document = Attachment(name: "codes.txt", text: "Код изделия С-979.")
+        let partial = String(repeating: "Начало. ", count: 600) + "Артикул 🧭"
+        let engine = ToolRecoveryFixture([.limited(partial), .overflow(tokens: 4500, limit: 4096), .text("С-979")])
+        let chat = try await submit(question, continuations: 1, configure: {
+            $0.addAttachments([document])
+        }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 3)
+        let tails = requests.dropFirst().flatMap(\.messages).filter { $0.hasSuffix("Артикул 🧭") }
+        XCTAssertEqual(tails.count, 2)
+        XCTAssertLessThan(try XCTUnwrap(tails.last).utf8.count, try XCTUnwrap(tails.first).utf8.count)
+        XCTAssertFalse(tails.contains { $0.contains("�") })
+        for request in requests.dropFirst() {
+            XCTAssertTrue(request.userMessages.contains { $0.contains(question) && $0.contains(document.text) })
+            XCTAssertTrue(request.tools.isEmpty)
+        }
+        XCTAssertEqual(chat.items[1].text, partial)
+        XCTAssertEqual(chat.items.last?.text, "С-979")
+    }
+
+    @MainActor func testContinuationCompactsOlderTurnsLocallyWithoutChangingChatMemory() async throws {
+        let earlier = String(repeating: "Вспомогательные данные. ", count: 100)
+        let engine = ToolRecoveryFixture([.text(earlier), .limited("Начало"),
+                                          .overflow(tokens: 4500, limit: 4096), .text("Конец")])
+        let chat = try await submit("Список №77", followUps: ["Сравни цены"], continuations: 1, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 4)
+        XCTAssertFalse(requests.contains(where: \.summary))
+        let last = try XCTUnwrap(requests.last)
+        XCTAssertTrue(last.messages.contains { $0.contains("Список №77") })
+        XCTAssertFalse(last.messages.contains(earlier))
+        XCTAssertTrue(last.userMessages.contains("Сравни цены"))
+        XCTAssertEqual(chat.memory.start, 0)
+        XCTAssertEqual(chat.memory.summary, "")
+        XCTAssertEqual(chat.items[1].text, earlier)
+        XCTAssertEqual(chat.items.last?.text, "Конец")
+    }
+
+    @MainActor func testContinuationWithoutRoomKeepsOriginalRetryableOnDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ChatStore(directory: directory)
+        let engine = ToolRecoveryFixture([.limited("Начало"), .failure(.promptTooLong)])
+        let chat = try await submit("Вопрос", history: store, continuations: 1, expectError: true, engine: engine)
+        XCTAssertTrue(chat.error?.contains("контекст") == true)
+        XCTAssertTrue(chat.canContinueReply)
+        XCTAssertEqual(chat.items.map(\.text), ["Вопрос", "Начало"])
+        try await store.finishWrites(recovering: nil)
+        let reopened = ChatStore(directory: directory)
+        let loaded = try XCTUnwrap(reopened.load())
+        XCTAssertEqual(loaded.items.map(\.id), chat.items.map(\.id))
+        XCTAssertEqual(loaded.items.last?.interruption, .outputLimit)
+        let retry = ToolRecoveryFixture([.text("Конец")])
+        let resumed = try await submit(nil, history: reopened, continuations: 1, configure: {
+            $0.settings.contextLimit = 8192
+        }, engine: retry)
+        let requests = await retry.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.first?.userMessages.contains("Вопрос") == true)
+        XCTAssertTrue(requests.first?.messages.contains("Начало") == true)
+        XCTAssertEqual(resumed.items.last?.text, "Конец")
+        try await reopened.finishWrites(recovering: nil)
+    }
+
+    @MainActor func testContinuationRespectsDisabledHistoryCompaction() async throws {
+        let earlier = String(repeating: "Условия. ", count: 250)
+        let engine = ToolRecoveryFixture([.text(earlier), .limited("Начало"), .overflow(tokens: 4500, limit: 4096)])
+        let chat = try await submit("Подготовь условия", followUps: ["Сравни цены"], continuations: 1,
+                                    expectError: true, configure: { $0.settings.autoCompact = false }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(chat.error?.contains("автосжатие") == true)
+        XCTAssertTrue(chat.canContinueReply)
+        XCTAssertEqual(chat.memory.compressions, 0)
+    }
+
+    @MainActor func testContinuationUsesRecapCreatedImmediatelyBeforeOutputLimit() async throws {
+        let engine = ToolRecoveryFixture([.text("А"), .text("Б"), .overflow(tokens: 4300, limit: 4096),
+                                          .text("Резюме №35"), .limited("Начало"), .text("Конец")])
+        let chat = try await submit("Первый", followUps: ["Второй", "Третий"], continuations: 1, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.filter(\.summary).count, 1)
+        let last = try XCTUnwrap(requests.last)
+        XCTAssertTrue(last.messages.contains { $0.contains("Резюме №35") })
+        XCTAssertFalse(last.userMessages.contains("Первый"))
+        XCTAssertTrue(last.userMessages.contains("Второй"))
+        XCTAssertTrue(last.userMessages.contains("Третий"))
+        XCTAssertEqual(chat.memory.compressions, 1)
+        XCTAssertEqual(chat.memory.summary, "Резюме №35")
+    }
+
+    @MainActor func testContinuationUsesOnlyTheSearchExcerptAfterCompaction() async throws {
+        let engine = ToolRecoveryFixture([.call("web_search", ["query": "музей"]),
+                                          .overflow(tokens: 4300, limit: 4096), .limited("Вход"), .text("в 17 часов.")])
+        let chat = try await submit("Найди время входа в музей", search: .museum, continuations: 1, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 4)
+        let original = try XCTUnwrap(requests.dropFirst().first?.results.first)
+        let excerpt = try XCTUnwrap(requests.dropFirst(2).first?.results.first)
+        XCTAssertLessThan(excerpt.utf8.count, original.utf8.count)
+        XCTAssertEqual(chat.items[1].toolTurns.last?.text, excerpt)
+        let result = try XCTUnwrap(requests.last)
+        XCTAssertTrue(result.userMessages.contains { $0.contains(excerpt) })
+        XCTAssertFalse(result.messages.contains { $0.contains(original) })
+        XCTAssertEqual(chat.items.last?.text, "в 17 часов.")
+    }
+
+    @MainActor func testContinuationRejectsUnsolicitedWrite() async throws {
+        let call = ToolCall(id: "unexpected", name: "fact_add", arguments: ["text": "Лишняя запись"])
+        let engine = ToolRecoveryFixture([.limited("Начало"), .batch([call])])
+        let chat = try await submit("Вопрос", approve: true, continuations: 1, engine: engine)
+        XCTAssertEqual(chat.items.last?.problem, LocalEngineError.invalidToolCall.localizedDescription)
+        XCTAssertFalse(chat.hub.facts.contains { $0.text == "Лишняя запись" })
+        XCTAssertTrue(chat.items.last?.activities.isEmpty == true)
+    }
+
+    @MainActor func testContinuationKeepsHistoryAndSuccessfulReadWithoutCallingToolsAgain() async throws {
+        let previousQuestion = "Для кого составляем памятку?"
+        let previousAnswer = "Памятка для посетителей читального зала."
+        let query = "график работы городского архива"
+        let evidence = "Читальный зал закрывается в 19:45."
+        var searches = 0
+        let engine = ToolRecoveryFixture([
+            .text(previousAnswer), .call("web_search", ["query": query]),
+            .limited("График посещения архива"), .text("Читальный зал работает до вечера.")
+        ])
+        let chat = try await submit(previousQuestion, followUps: ["Найди график и дополни памятку"],
+                                    continuations: 1, makeHub: { store, archives in
+            ToolHub(defaults: store, kiwix: archives, hasSecret: { _ in false }, webSearch: { input, _, _ in
+                searches += 1
+                XCTAssertEqual(input, query)
+                return try toolJSON(["provider": "Test", "results": [
+                    ["title": "Городской архив", "url": "https://example.org/archive", "snippet": evidence]
+                ]])
+            })
+        }, engine: engine)
+
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 4)
+        let beforeLimit = try XCTUnwrap(requests.dropFirst(2).first)
+        XCTAssertTrue(beforeLimit.results.contains { $0.contains(evidence) })
+        let continuation = try XCTUnwrap(requests.last)
+        XCTAssertTrue(continuation.userMessages.contains { $0.contains(previousQuestion) })
+        XCTAssertTrue(continuation.messages.contains { $0.contains(previousAnswer) })
+        XCTAssertTrue(continuation.messages.contains { $0.contains(evidence) })
+        XCTAssertTrue(continuation.tools.isEmpty)
+        XCTAssertTrue(continuation.callBatches.isEmpty)
+        XCTAssertTrue(continuation.results.isEmpty)
+        XCTAssertEqual(searches, 1)
+        XCTAssertEqual(chat.items.last?.text, "Читальный зал работает до вечера.")
+    }
+
+    @MainActor func testSessionReleasesOriginalJPEGOnlyAfterSuccessfulSave() async throws {
+        let bytes = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).jpegData(withCompressionQuality: 0.8) {
+            $0.cgContext.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+        for fail in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = ChatStore(directory: directory)
+            let engine = ToolRecoveryFixture([.text("Итог")])
+            let photo = Attachment(name: "image", text: "123", jpeg: bytes, usedOCR: true)
+            let chat = try await submit("Прочитай", history: store, expectError: fail, configure: {
+                if fail { try Data([1]).write(to: directory) }
+                $0.addAttachments([photo])
+            }, engine: engine)
+            await chat.saveForBackground()
+            let file = try XCTUnwrap(chat.items.first?.attachments.first)
+            XCTAssertEqual(file.hasInlineJPEG, fail)
+            XCTAssertEqual(file.availableJPEG, bytes)
+            XCTAssertEqual(file.text, photo.text)
+            if !fail {
+                let saved = try XCTUnwrap(ChatStore(directory: directory).load())
+                XCTAssertEqual(saved.items.first?.attachments.first?.availableJPEG, bytes)
+            }
+        }
+    }
+
+    @MainActor func testContinuationKeepsLocalQRPhotoAndOCRPrivate() async throws {
+        let photo = Attachment(name: "private-qr.jpg", text: "PRIVATE-OCR", jpeg: Data("QR-PHOTO".utf8),
+                               labels: ["PRIVATE-LABEL"], usedOCR: true)
+        let document = Attachment(name: "note.txt", text: "Вход в архив через северное крыльцо.")
+        let engine = ToolRecoveryFixture([
+            .call("render_qr", ["kind": "scan"]), .limited("Как попасть в архив"), .text("Войдите с северной стороны.")
+        ])
+        let chat = try await submit("Открой сканер QR и объясни вход в архив", skill: "qr", continuations: 1,
+                                    configure: { $0.addAttachments([photo, document]) }, engine: engine)
+
+        XCTAssertEqual(chat.items.first?.localQR, true)
+        XCTAssertEqual(chat.items.first?.attachments.first?.availableJPEG, photo.jpeg)
+        XCTAssertEqual(chat.items.dropFirst().first?.artifacts.first?.qr?.kind, .scan)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 3)
+        for request in requests {
+            XCTAssertTrue(request.messages.contains { $0.contains(document.text) })
+            for privateText in [photo.name, photo.text] + photo.labels {
+                XCTAssertFalse(request.messages.contains { $0.contains(privateText) })
+            }
+        }
+        let continuation = try XCTUnwrap(requests.last)
+        XCTAssertTrue(continuation.tools.isEmpty)
+        XCTAssertTrue(continuation.callBatches.isEmpty)
+        XCTAssertTrue(continuation.results.isEmpty)
+        XCTAssertEqual(chat.items.last?.text, "Войдите с северной стороны.")
     }
 
     @MainActor func testNoContinuationForEmptyOutputOrDifferentContext() async throws {
@@ -1042,6 +1328,10 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(requests[5].resultIDs, requests[5].callBatches.flatMap { $0 })
         XCTAssertEqual(chat.memory.compressions, 0)
         XCTAssertEqual(chat.memory.briefSearchBefore, 2)
+        XCTAssertNil(chat.items[1].generationByStep?.last?.briefSearchBeforeDepth)
+        XCTAssertEqual(chat.items[3].generationByStep?.last?.briefSearchBeforeDepth, 0)
+        XCTAssertEqual(chat.items[5].generationByStep?.last?.briefSearchBeforeDepth, 1)
+        XCTAssertNil(chat.items[3].generationByStep?.last?.briefBeforeDepth)
         XCTAssertEqual(chat.items[1].sources.count, 3)
         XCTAssertEqual(chat.items[1].activities[0].search?.pages.count, 3)
         XCTAssertEqual(chat.items[1].toolTurns[1].text, full)
@@ -1293,52 +1583,98 @@ final class ToolRecoveryTests: XCTestCase {
             let engine = ToolRecoveryFixture([
                 .call("activate_skill", ["name": "Рецепты"]), .text("Какое блюдо?"),
                 .call("render_recipes", ["dish": "Борщ"]), .text("Готово."),
-                .text("Четыре."), .text("О настройке проекта.")
+                .text("Четыре."), .text("О настройке проекта."),
+                .failure(.promptTooLong), .text("В инструкции.")
             ], capture: family)
             let chat = try await submit("Покажи карточку с рецептами",
-                followUps: ["Борщ", "Дважды два?", "Прочитай https://example.org/guide"],
+                followUps: ["Борщ", "Дважды два?", "Прочитай https://example.org/guide", "Где это написано?"],
                 makeHub: { store, archives in
                     ToolHub(defaults: store, kiwix: archives, webRead: { url in
-                        WebArticle(url: url, title: "Guide", text: "Project setup.")
+                        WebArticle(url: url, title: "Guide", text: String(repeating: "Project setup. ", count: 210))
                     })
                 }, family: family, engine: engine)
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: folder) }
-            let store = ChatStore(directory: folder)
-            let snapshot = ChatSnapshot(items: chat.items, contextStart: 0, currentScope: "",
-                                        memory: .init(), usage: 0, generating: false)
-            try await withCheckedThrowingContinuation { continuation in
-                store.save(snapshot, changedFrom: 0) { continuation.resume(with: $0) }
-            }
-            let saved = try XCTUnwrap(try store.load())
-            let steps = saved.items.flatMap { $0.generationByStep ?? [] }
-            let requests = await engine.requests
-            XCTAssertEqual(requests.count, 6)
-            XCTAssertEqual(steps.map(\.source), [.model, .model, .model, .model, .model, .automatic, .model])
+            var requests = await engine.requests
+            guard requests.count == 8 else { return XCTFail("Expected one retry after compacting the article") }
+            let rejected = requests.remove(at: 6)
+            let full = try XCTUnwrap(rejected.results.last)
+            let compact = try XCTUnwrap(requests.last?.results.last)
+            XCTAssertLessThan(compact.utf8.count, full.utf8.count)
+            let steps = try await attachReplay(chat, family: family, requests: requests)
+            XCTAssertEqual(steps.last?.briefSearchBeforeDepth, 0)
+            XCTAssertEqual(steps.map(\.source), [.model, .model, .model, .model, .model, .automatic, .model, .model])
             XCTAssertEqual(steps.filter { $0.source == .model }.map(\.fingerprint), requests.map(\.fingerprint))
             XCTAssertEqual(steps[2].liveCardDepth, 1)
-            let index = try Data(contentsOf: folder.appendingPathComponent("Index.plist"))
-            let manifest = try PropertyListSerialization.propertyList(from: index, format: nil) as? [String: Any]
-            let ids = try XCTUnwrap(manifest?["rows"] as? [String])
-            let rows = try ids.map { try Data(contentsOf: folder.appendingPathComponent($0 + ".plist")) }
-            let fixture: [String: Any] = ["family": family.rawValue, "index": index, "rows": rows,
-                                         "prompts": requests.compactMap(\.formatted)]
-            let data = try PropertyListSerialization.data(fromPropertyList: fixture, format: .binary, options: 0)
-            let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "com.apple.property-list")
-            attachment.name = "studio-parity-" + family.rawValue + ".plist"
-            attachment.lifetime = .keepAlways
-            add(attachment)
+            XCTAssertEqual(steps[2].liveActivationIndex, 0)
         }
+    }
+
+    @MainActor func testStudioReplayOfMCPReport() async throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://report.example/mcp"))
+        let report = try toolJSON(["content": [["type": "text", "text": String(repeating: "a", count: 5700)]],
+                                   "structuredContent": ["number": 1701]])
+        for family in [ModelFamily.lfm3, .qwen35] {
+            for names in [["test"], ["test", "unrelated"]] {
+                let servers = try JSONEncoder().encode(names.map { ManualMCPServer(name: $0, url: endpoint) })
+                let engine = ToolRecoveryFixture([
+                    .call("mcp_call", ["server": "test", "tool": "report", "arguments": [:]]),
+                    .text("Готово."), .text("1701.")
+                ], capture: family)
+                let chat = try await submit("Запроси отчёт", group: .mcp, followUps: ["Какой номер?"],
+                    approve: true, makeHub: { store, archives in
+                        store.set(servers, forKey: "tools.mcp.servers")
+                        return ToolHub(defaults: store, kiwix: archives, hasSecret: { _ in false },
+                                       skillMCPCall: { _, _, _, _ in report })
+                    }, family: family, engine: engine)
+                let requests = await engine.requests
+                guard requests.count == 3 else { return XCTFail("Expected three report steps") }
+                XCTAssertEqual(requests[1].results, [report])
+                XCTAssertEqual(requests[2].results, [#"{"structuredContent":{"number":1701},"truncated":true}"#])
+                let steps = try XCTUnwrap(chat.items[1].generationByStep)
+                if names.count == 1 {
+                    XCTAssertEqual(steps.map(\.mcpListingFromCalls), [true, true])
+                    _ = try await attachReplay(chat, family: family, requests: requests, mcp: true)
+                } else {
+                    XCTAssertTrue(steps.allSatisfy { $0.mcpListingFromCalls == nil })
+                    XCTAssertFalse(String(decoding: try JSONEncoder().encode(steps), as: UTF8.self).contains("unrelated"))
+                }
+            }
+        }
+    }
+
+    @MainActor private func attachReplay(_ chat: ChatSession, family: ModelFamily,
+                                         requests: [ToolRecoveryFixture.Request], mcp: Bool = false) async throws -> [ChatGeneration] {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ChatStore(directory: folder)
+        let snapshot = ChatSnapshot(items: chat.items, contextStart: 0, currentScope: "",
+                                    memory: .init(), usage: 0, generating: false)
+        try await withCheckedThrowingContinuation { continuation in
+            store.save(snapshot, changedFrom: 0) { continuation.resume(with: $0) }
+        }
+        let saved = try XCTUnwrap(try store.load())
+        let steps = saved.items.flatMap { $0.generationByStep ?? [] }
+        let index = try Data(contentsOf: folder.appendingPathComponent("Index.plist"))
+        let manifest = try PropertyListSerialization.propertyList(from: index, format: nil) as? [String: Any]
+        let ids = try XCTUnwrap(manifest?["rows"] as? [String])
+        let rows = try ids.map { try Data(contentsOf: folder.appendingPathComponent($0 + ".plist")) }
+        let fixture: [String: Any] = ["family": family.rawValue, "index": index, "rows": rows,
+                                     "mcp": mcp, "prompts": requests.compactMap(\.formatted)]
+        let data = try PropertyListSerialization.data(fromPropertyList: fixture, format: .binary, options: 0)
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "com.apple.property-list")
+        attachment.name = "studio-parity-" + (mcp ? "mcp-" : "") + family.rawValue + ".plist"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        return steps
     }
     #endif
 
     private enum SearchFixture { case offline, empty, museum }
 
-    @MainActor private func submit(_ question: String, skill: String? = nil, group: ToolGroup? = nil,
+    @MainActor private func submit(_ question: String?, skill: String? = nil, group: ToolGroup? = nil,
                                    followUps: [String] = [], approve: Bool? = nil, approvals: [Bool] = [], factsEnabled: Bool = true,
                                    search: SearchFixture? = nil, disableAfterFirst: String? = nil,
                                    stopAfterRequests: Int? = nil,
-                                   history: ChatStore? = nil, continuations: Int = 0, expectSaveFailure: Bool = false,
+                                   history: ChatStore? = nil, continuations: Int = 0, expectError: Bool = false,
                                    makeHub: ((UserDefaults, KiwixStore) -> ToolHub)? = nil,
                                    configure: ((ChatSession) throws -> Void)? = nil,
                                    family: ModelFamily = .gemma4,
@@ -1362,11 +1698,14 @@ final class ToolRecoveryTests: XCTestCase {
         store.set(factsEnabled, forKey: "tools.facts.enabled")
         store.set(try JSONEncoder().encode([PersonalFact(text: "Смета указывает раздел ТР-2"), PersonalFact(text: "Доставка ТР-2 включает транспорт")]), forKey: "tools.facts")
         let catalog = ModelCatalog(defaults: store, directory: models, temporaryDirectory: folder)
+        let archives = folder.appendingPathComponent("Archives")
         if search != nil {
             let archive = KiwixArchive(id: UUID(), book: nil, title: "Test", size: 1, indexed: true, enabled: true)
+            try FileManager.default.createDirectory(at: archives, withIntermediateDirectories: true)
+            try Data([0]).write(to: archives.appendingPathComponent(archive.id.uuidString + ".zim"))
             store.set(try JSONEncoder().encode([archive]), forKey: "kiwix.archives")
         }
-        let kiwix = KiwixStore(directory: folder.appendingPathComponent("Archives"), defaults: store)
+        let kiwix = KiwixStore(directory: archives, defaults: store)
         let hub = makeHub?(store, kiwix) ?? ToolHub(defaults: store, kiwix: kiwix, webSearch: { _, _, _ in
             if search == .offline { throw URLError(.notConnectedToInternet) }
             if search == .museum {
@@ -1389,7 +1728,8 @@ final class ToolRecoveryTests: XCTestCase {
         chat.selectedGroup = group
         try configure?(chat)
         var decisions = approvals.makeIterator()
-        for message in [question] + followUps + Array(repeating: "", count: continuations) {
+        let questions = (question.map { [$0] } ?? []) + followUps
+        for message in questions + Array(repeating: "", count: continuations) {
             if chat.items.count == 2, let disableAfterFirst {
                 chat.skills.setEnabled(false, for: disableAfterFirst)
             }
@@ -1412,7 +1752,7 @@ final class ToolRecoveryTests: XCTestCase {
                 XCTFail("Chat did not finish")
                 break
             }
-            if !expectSaveFailure { XCTAssertNil(chat.error) }
+            if !expectError { XCTAssertNil(chat.error) }
         }
         return chat
     }

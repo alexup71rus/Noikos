@@ -3,6 +3,7 @@ import Foundation
 enum TextImportTests {
     static func run() throws {
         try manualForms()
+        try timestampOffsets()
         let token = UUID().uuidString
         let next = UUID().uuidString
         let tool = StudioTool(name: UUID().uuidString, summary: "", parameters: #"{"type":"object"}"#)
@@ -42,7 +43,8 @@ enum TextImportTests {
         try expect(dialogue.origin == "0.txt" && dialogue.tools == [other, tool], "origin and registered tools")
         try expect(dialogue.messages.map(\.role) == [.system, .user, .assistant, .tool, .assistant, .tool, .assistant, .user, .assistant],
                    "multi-turn roles")
-        try expect(dialogue.messages[1].sentAt == Date(timeIntervalSince1970: 0.125), "fractional timestamp")
+        try expect(dialogue.messages[1].sentAt == Date(timeIntervalSince1970: 0.125) && dialogue.messages[1].utcOffset == 0,
+                   "fractional UTC timestamp")
         try expect(dialogue.messages[2].calls.first?.name == tool.name && dialogue.messages[4].calls.first?.name == other.name,
                    "inferred and explicit function")
         try expect(dialogue.messages[2].calls.first?.arguments == #"{"0":1}"#, "fenced arguments")
@@ -76,6 +78,53 @@ enum TextImportTests {
         let json = TextImport.parse("```jsonl\n\(wire)\n0\n\(wire)\n```", focus: tool)
         try expect(json.count == 3 && json.first?.title == token && json.first?.tools == [tool] &&
                    json[1].rawDraft == "0" && json.last?.suitable == true, "fenced JSONL delegates to the exchange parser")
+    }
+
+    private static func timestampOffsets() throws {
+        let request = "Напомни сегодня в 9:00"
+        let stamp = "2026-12-30T00:05:00+03:00"
+        let txt = """
+        Время: \(stamp)
+        Запрос: \(request)
+        Ответ: 30 декабря
+        ---
+        Запрос: \(request)
+        Время: \(stamp)
+        Ответ: 30 декабря
+        """
+        let jsonl = """
+        {"messages":[{"role":"user","content":"\(request)","sent_at":"\(stamp)"},{"role":"assistant","content":"30 декабря"}]}
+        {"messages":[{"role":"user","content":"\(request)","sent_at":"2026-12-29T21:05:00Z","utc_offset_seconds":10800},{"role":"assistant","content":"30 декабря"}]}
+        """
+        let txtRows = StudioExchange.imported(txt, catalog: [], origin: "time.txt")
+        let jsonRows = StudioExchange.imported(jsonl, catalog: [], origin: "time.jsonl")
+        try expect(txtRows.count == 2 && jsonRows.count == 2, "dated TXT and JSONL examples")
+        let rows = txtRows + jsonRows
+        let exported = try String(decoding: WireFormat.jsonl(rows), as: UTF8.self)
+        let importedAgain = StudioExchange.imported(exported, catalog: [], origin: "export.jsonl")
+        try expect(importedAgain.count == rows.count, "dated JSONL round trip")
+        for row in rows + importedAgain {
+            let stored = try JSONDecoder().decode(StudioRecord.self, from: JSONEncoder().encode(row))
+            try expect(stored.suitable && stored.messages.first?.sentAt == Date(timeIntervalSince1970: 1_798_578_300)
+                       && stored.messages.first?.utcOffset == 10_800, "stored instant and original UTC offset")
+            let turns = try stored.promptMessages(before: 1, visible: []).map { try $0.turn() }
+            let day = Turn.withTimeContext(turns, preciseForLatest: false)
+            let time = Turn.withTimeContext(turns, preciseForLatest: true)
+            try expect(day.first?.text == "[30 декабря 2026, ночь]\n\(request)", "original calendar day in context")
+            try expect(time.first?.text == "[\(stamp)]\n\(request)", "original time for relative reminders")
+        }
+
+        let negative = StudioExchange.imported("""
+        {"messages":[{"role":"user","content":"Сегодня","sent_at":"2026-12-29T23:55:00.125-0330"},
+        {"role":"assistant","content":"29 декабря"}]}
+        """, catalog: [], origin: "time.jsonl")
+        let user = negative.first?.messages.first
+        try expect(user?.sentAt == Date(timeIntervalSince1970: 1_798_601_100.125) && user?.utcOffset == -12_600,
+                   "fractional time with a compact negative offset")
+        let encoded = try String(decoding: WireFormat.jsonl(negative), as: UTF8.self)
+        let restored = StudioExchange.imported(encoded, catalog: [], origin: "negative.jsonl").first?.messages.first
+        try expect(restored?.sentAt == user?.sentAt && restored?.utcOffset == user?.utcOffset,
+                   "fractional time and negative UTC offset after export")
     }
 
     private static func manualForms() throws {

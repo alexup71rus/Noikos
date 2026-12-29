@@ -262,7 +262,7 @@ final class SuperGemTests: XCTestCase {
             Turn(role: "assistant", text: "", calls: [call], reasoning: "Choose an exact match."),
             Turn(role: "tool", text: "one match", callID: call.id),
         ]
-        let cached = try LiteRTEngine.Message.history(from: turns, includeTimes: false)
+        let cached = try LiteRTEngine.Message.history(from: turns, includeTimes: false).map(\.cacheEntry)
         func matches(_ incoming: [Turn], latestUser: Int = 0) throws -> Bool {
             let prefix = try LiteRTEngine.Message.history(from: incoming, includeTimes: false)
             return LiteRTEngine.Message.matches(prefix[...], cached: cached, latestUser: latestUser)
@@ -284,6 +284,20 @@ final class SuperGemTests: XCTestCase {
         edited[1].calls[0].id = "second"
         edited[2].callID = "second"
         XCTAssertFalse(try matches(edited))
+    }
+
+    func testLiteRTSessionKeepsImageIdentityWithoutRetainingJPEGs() throws {
+        let left = Data(repeating: 1, count: 8192), right = Data(repeating: 2, count: 8192)
+        let message = LiteRTEngine.Message(role: "user", text: "Сравни", images: [left, right])
+        let cached = [message.cacheEntry]
+        XCTAssertTrue(cached[0].message.images.isEmpty)
+        XCTAssertEqual(cached[0].images.count, 2)
+        XCTAssertTrue(LiteRTEngine.Message.matches([message][...], cached: cached, latestUser: 0))
+        var changed = message
+        for images in [[right, left], [left], [right, right], []] {
+            changed.images = images
+            XCTAssertFalse(LiteRTEngine.Message.matches([changed][...], cached: cached, latestUser: 0))
+        }
     }
 
     func testOrganicResultsKeepSnippetsAndUnwrapOnlySearchRedirects() throws {
@@ -360,6 +374,20 @@ final class SuperGemTests: XCTestCase {
         let reply = try await RemoteEngine.send(request, configuration: config, onText: { _ in })
         XCTAssertEqual(reply.text, "Проверяю")
         XCTAssertEqual(reply.calls.first?.arguments["city"] as? String, "Тула")
+    }
+
+    func testRemoteRejectsUnterminatedOversizedEvent() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TestChatProtocol.self]
+        let url = try XCTUnwrap(URL(string: "https://supergem.invalid/oversized"))
+        do {
+            _ = try await RemoteEngine.send(URLRequest(url: url), configuration: config) { _ in
+                XCTFail("An incomplete event must not publish text")
+            }
+            XCTFail("An oversized event must fail before JSON decoding")
+        } catch let error as SuperGemError {
+            XCTAssertEqual(error.message, "Слишком большой ответ.")
+        }
     }
 
     func testRemoteFragmentsAndToolRoundTrip() throws {
@@ -1076,6 +1104,108 @@ final class SuperGemTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: weight.path))
     }
 
+    func testFreshCatalogPathsKeepBuiltInModelIdentityAndVerifiedAssets() async throws {
+        let known = try XCTUnwrap(ModelFile.featured.first(where: \.isGemmaE2BQuality))
+        let session = URLSession(configuration: RenamedModelDownloadProtocol.configuration)
+        defer { session.invalidateAndCancel() }
+        let entries = try await HuggingFace.files(known.repo, session: session)
+        let moved = try XCTUnwrap(entries.first(where: { $0.id == known.id }))
+        XCTAssertEqual(moved.file, "new/model.gguf")
+        XCTAssertEqual(moved.projector?.file, "new/mmproj.gguf")
+        XCTAssertEqual(moved.localURL, known.localURL)
+        XCTAssertTrue(moved.isGemmaE2BQuality)
+        XCTAssertEqual(moved.displayName, known.displayName)
+        XCTAssertEqual(known.refreshingPaths(from: moved), moved)
+        let mismatch = ModelFile(title: known.title, repo: known.repo, file: "wrong.gguf", size: known.size + 1,
+                                 sha256: known.sha256, family: known.family, projector: moved.projector)
+        XCTAssertEqual(known.refreshingPaths(from: mismatch), known)
+    }
+
+    @MainActor func testModelDownloadResumesRenamedWeightAndProjectorAfterRelaunch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("Models")
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let model = RenamedModelDownloadProtocol.model("matching")
+        let projector = try XCTUnwrap(model.projector)
+        let staging = ModelDownloadStaging(root: directory.appendingPathComponent(".staging"), modelDirectory: directory)
+        try staging.prepare(model)
+        let offset = RenamedModelDownloadProtocol.offset
+        try RenamedModelDownloadProtocol.weight.prefix(offset).write(to: staging.partialURL(for: model, sha256: model.sha256))
+        try RenamedModelDownloadProtocol.projector.prefix(offset).write(to: staging.partialURL(for: model, sha256: projector.sha256))
+
+        let credential = ProviderCredential(read: { _ in nil }, write: { _, _ in XCTFail("Unrequested key change") })
+        let catalog = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: root, cachesDirectory: root,
+                                   credential: credential, downloadConfiguration: RenamedModelDownloadProtocol.configuration)
+        let paused = try XCTUnwrap(catalog.paused.first)
+        XCTAssertEqual(paused.model, model)
+        XCTAssertEqual(paused.bytes, Int64(offset * 2))
+        catalog.download(paused.model)
+        for _ in 0..<500 where catalog.downloading != nil { try await Task.sleep(for: .milliseconds(10)) }
+
+        XCTAssertNil(catalog.downloading)
+        XCTAssertNil(catalog.error)
+        XCTAssertTrue(catalog.paused.isEmpty)
+        let installed = try XCTUnwrap(catalog.installed.first)
+        XCTAssertEqual(installed.file, RenamedModelDownloadProtocol.weightPath)
+        XCTAssertEqual(installed.projector?.file, RenamedModelDownloadProtocol.projectorPath)
+        XCTAssertEqual(installed.id, model.id)
+        XCTAssertEqual(try Data(contentsOf: catalog.installedWeightURL(installed)), RenamedModelDownloadProtocol.weight)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(catalog.installedProjectorURL(installed))), RenamedModelDownloadProtocol.projector)
+        let index = try XCTUnwrap(defaults.data(forKey: "modelIndex"))
+        XCTAssertEqual(try JSONDecoder().decode([ModelFile].self, from: index), [installed])
+    }
+
+    func testModelDownloadRejectsRenameCandidatesWithDifferentSizeOrHash() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var model = RenamedModelDownloadProtocol.model("mismatched")
+        let original = model
+        let staging = ModelDownloadStaging(root: root, modelDirectory: root)
+        try staging.prepare(model)
+        let partial = staging.partialURL(for: model, sha256: model.sha256)
+        let prefix = RenamedModelDownloadProtocol.weight.prefix(RenamedModelDownloadProtocol.offset)
+        try prefix.write(to: partial)
+
+        do {
+            try await staging.fetch(original.weight, for: &model, offset: Int64(prefix.count),
+                                    configuration: RenamedModelDownloadProtocol.configuration) { _ in }
+            XCTFail("Only identical bytes may be resumed at a new path")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("404")) }
+
+        XCTAssertEqual(model, original)
+        XCTAssertEqual(try Data(contentsOf: partial), prefix)
+        XCTAssertEqual(staging.restore().first?.model, original)
+    }
+
+    func testModelDownloadPersistsNewPathWhenResumeIsInterrupted() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var model = RenamedModelDownloadProtocol.model("interrupted")
+        let asset = model.weight
+        let staging = ModelDownloadStaging(root: root, modelDirectory: root)
+        try staging.prepare(model)
+        let partial = staging.partialURL(for: model, sha256: model.sha256)
+        let prefix = RenamedModelDownloadProtocol.weight.prefix(RenamedModelDownloadProtocol.offset)
+        try prefix.write(to: partial)
+
+        do {
+            try await staging.fetch(asset, for: &model, offset: Int64(prefix.count),
+                                    configuration: RenamedModelDownloadProtocol.configuration) { _ in }
+            XCTFail("The new URL returns HTTP 403")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("403")) }
+
+        let restored = try XCTUnwrap(staging.restore().first)
+        XCTAssertEqual(restored.model, model)
+        XCTAssertEqual(restored.model.file, RenamedModelDownloadProtocol.weightPath)
+        XCTAssertEqual(restored.bytes, Int64(prefix.count))
+        XCTAssertEqual(try Data(contentsOf: partial), prefix)
+    }
+
     func testLegacyModelCleanupOnlyRemovesRecognizedCFNetworkGGUF() throws {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1365,6 +1495,92 @@ private final class TestModelDownloadProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class RenamedModelDownloadProtocol: URLProtocol {
+    static let weight = Data("GGUF fixture weight".utf8)
+    static let projector = Data("GGUF fixture projector".utf8)
+    static let weightPath = "new location/weight.gguf"
+    static let projectorPath = "new location/projector.gguf"
+    static let offset = 8
+
+    static var configuration: URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [Self.self]
+        return configuration
+    }
+
+    static func model(_ repository: String) -> ModelFile {
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        return ModelFile(title: "Fixture", repo: "fixture/\(repository)", file: "old-weight.gguf",
+                         size: Int64(weight.count), sha256: digest(weight), family: .gemma4,
+                         projector: .init(file: "old-projector.gguf", size: Int64(projector.count), sha256: digest(projector)))
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "huggingface.co" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let path = url.path
+        if let known = ModelFile.featured.first(where: \.isGemmaE2BQuality),
+           path == "/api/models/" + known.repo, let projector = known.projector {
+            let entries: [[String: Any]] = [
+                ["rfilename": "new/model.gguf", "lfs": ["size": known.size, "sha256": known.sha256] as [String: Any]],
+                ["rfilename": "new/mmproj.gguf", "lfs": ["size": projector.size, "sha256": projector.sha256] as [String: Any]]
+            ]
+            do { respond(200, data: try JSONSerialization.data(withJSONObject: ["siblings": entries])) }
+            catch { client?.urlProtocol(self, didFailWithError: error) }
+            return
+        }
+        if path.hasSuffix("/revision/main") {
+            XCTAssertEqual(url.query, "blobs=true")
+            let stored = Self.model("matching")
+            func entry(_ path: String, _ size: Int64, _ digest: String) -> [String: Any] {
+                ["rfilename": path, "lfs": ["size": size, "sha256": digest]]
+            }
+            var siblings = [entry("wrong-sha256.gguf", stored.size, String(repeating: "a", count: 64)),
+                            entry("wrong-size.gguf", stored.size + 1, stored.sha256),
+                            entry("wrong-format.litertlm", stored.size, stored.sha256),
+                            entry("../unsafe.gguf", stored.size, stored.sha256)]
+            if !path.contains("/mismatched/") {
+                siblings.append(entry(Self.weightPath, stored.size, stored.sha256.uppercased()))
+                if let projector = stored.projector {
+                    siblings.append(entry(Self.projectorPath, projector.size, projector.sha256))
+                }
+            }
+            do { respond(200, data: try JSONSerialization.data(withJSONObject: ["siblings": siblings])) }
+            catch { client?.urlProtocol(self, didFailWithError: error) }
+            return
+        }
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(Self.offset)-")
+        if url.lastPathComponent == "old-weight.gguf" { respond(404); return }
+        if url.lastPathComponent == "old-projector.gguf" { respond(410); return }
+        if path == "/fixture/interrupted/resolve/main/" + Self.weightPath { respond(403); return }
+        let data: Data
+        if path == "/fixture/matching/resolve/main/" + Self.weightPath { data = Self.weight }
+        else if path == "/fixture/matching/resolve/main/" + Self.projectorPath { data = Self.projector }
+        else {
+            XCTFail("Unexpected request \(path)")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        respond(206, data: data.dropFirst(Self.offset), contentRange: "bytes \(Self.offset)-\(data.count - 1)/\(data.count)")
+    }
+
+    private func respond(_ status: Int, data: Data = Data(), contentRange: String? = nil) {
+        var headers = ["Content-Length": String(data.count)]
+        headers["Content-Range"] = contentRange
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class TestChatProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "supergem.invalid" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1372,12 +1588,19 @@ private final class TestChatProtocol: URLProtocol {
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
                                        headerFields: ["Content-Type": "text/event-stream; charset=utf-8"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if request.url?.path == "/oversized" {
+            client?.urlProtocol(self, didLoad: Data("data: ".utf8))
+            client?.urlProtocol(self, didLoad: Data(repeating: 32, count: RemoteStream.maxResponseBytes))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let events = [
             #"data: {"choices":[{"delta":{"content":"Проверяю"}}]}"#,
             #"data: {"choices":[{"delta":{"tool_calls":[{"id":"id1","index":0,"function":{"name":"weather","arguments":"{\"city\":\"Тула\"}"}}]}}]}"#,
-            "data: [DONE]"
         ]
+        client?.urlProtocol(self, didLoad: Data(": ping\r\n\r\n".utf8))
         for event in events { client?.urlProtocol(self, didLoad: Data((event + "\n\n").utf8)) }
+        client?.urlProtocol(self, didLoad: Data("data: [DONE]".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}

@@ -31,7 +31,7 @@ struct KiwixView: View {
         }
     }
 
-    var body: some View {
+    private var archiveList: some View {
         List {
             Section {
                 Picker("Раздел", selection: $catalog) {
@@ -74,8 +74,13 @@ struct KiwixView: View {
         }
         .refreshable { if catalog && !loading { page = 0; await load() } }
         .onChange(of: language) { _, _ in category = ""; reload() }
-        .onChange(of: store.archives.first?.id) { old, new in
-            if !store.busy && old != new && new != nil { catalog = false }
+    }
+
+    var body: some View {
+        archiveList
+        .onAppear { store.refreshArchives() }
+        .onChange(of: store.archives.map(\.id)) { old, new in
+            if !store.busy, let first = new.first, !old.contains(first) { catalog = false }
         }
         .sheet(isPresented: $choosingLanguage) { KiwixLanguagePicker(languages: languages, selection: $language) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
@@ -165,7 +170,9 @@ struct KiwixView: View {
         let local = store.archives.first { $0.book?.series == book.series }
         let installed = local?.book?.id == book.id
         return Button {
-            if installed { catalog = false } else if !store.busy { selected = book }
+            store.refreshArchives()
+            if store.archives.contains(where: { $0.book?.id == book.id }) { catalog = false }
+            else if !store.busy { selected = book }
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {

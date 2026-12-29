@@ -1,5 +1,40 @@
 import SwiftUI
 
+extension ContextUsage {
+    var fraction: Double {
+        guard limit > 0 else { return 0 }
+        return min(1, max(0, Double(tokens) / Double(limit)))
+    }
+
+    func percentage(estimated: Bool) -> String {
+        let value: String
+        if fraction == 0 { value = "0" }
+        else if fraction < 0.01 { value = "<1" }
+        else if fraction < 1 { value = String(min(99, Int((fraction * 100).rounded()))) }
+        else { value = "100" }
+        return (estimated ? "≈" : "") + value + "%"
+    }
+}
+
+struct ContextGauge: View {
+    let usage: ContextUsage
+
+    var body: some View {
+        let nearLimit = usage.tokens >= usage.softInputLimit
+        Circle()
+            .stroke(Color.secondary.opacity(0.22), lineWidth: 2.25)
+            .overlay {
+                Circle()
+                    .trim(from: 0, to: usage.fraction)
+                    .stroke(nearLimit ? Color.orange : Color.indigo,
+                            style: StrokeStyle(lineWidth: 2.25, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 13, height: 13)
+            .accessibilityHidden(true)
+    }
+}
+
 struct ModelTuning: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
@@ -52,14 +87,15 @@ struct ModelTuning: View {
                         LabeledContent("В памяти после ответа", value: "до \(LocalOptions.idleMinutes(for: chat.contextLimit)) мин")
                     }
                     if !chat.isCaptioning { Toggle("Автосжатие", isOn: $chat.settings.autoCompact) }
-                    if chat.usage > 0 {
+                    if let usage = chat.contextUsage {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text(catalog.isRemote ? "Оценка запроса" : "Запрос и ответ")
+                                Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
                                 Spacer()
-                                Text((catalog.isRemote ? "≈ " : "") + "\(chat.usage) / \(chat.contextLimit)").monospacedDigit()
+                                Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage(estimated: chat.usageIsEstimate))")
+                                    .monospacedDigit()
                             }.font(.footnote).foregroundStyle(.secondary)
-                            ProgressView(value: min(Double(chat.usage) / Double(max(1, chat.contextLimit)), 1))
+                            ProgressView(value: usage.fraction)
                         }.padding(.vertical, 4)
                     }
                     if !chat.isCaptioning && !chat.memory.summary.isEmpty {
@@ -195,9 +231,7 @@ struct SkillPicker: View {
     @Environment(\.dismiss) private var dismiss
 
     private func focus(_ id: String? = nil, group: ToolGroup? = nil) {
-        chat.toolsEnabled = true
-        chat.selectedSkill = id
-        chat.selectedGroup = group
+        chat.chooseSkill(id, group: group)
         dismiss()
     }
 

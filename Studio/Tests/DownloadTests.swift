@@ -24,6 +24,7 @@ enum DownloadTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         try await resume(in: root.appendingPathComponent("resume"), configuration: configuration)
+        try await resumeRenamed(in: root.appendingPathComponent("renamed"), configuration: configuration)
         try await discard(in: root.appendingPathComponent("discard"), configuration: configuration)
         try await verify(in: root.appendingPathComponent("verify"), configuration: configuration)
     }
@@ -64,6 +65,28 @@ enum DownloadTests {
               saved.lastPathComponent == model.sha256 + ".gguf",
               try Data(contentsOf: saved) == DownloadFixture.gguf else {
             throw SuperGemError("Не удалось продолжить загрузку и установить GGUF без проектора.")
+        }
+    }
+
+    @MainActor private static func resumeRenamed(in root: URL, configuration: URLSessionConfiguration) async throws {
+        let model = fixture(DownloadFixture.oldWeights, data: DownloadFixture.gguf)
+        let staging = ModelDownloadStaging(root: root.appendingPathComponent("Downloads"),
+                                           modelDirectory: root.appendingPathComponent("Models"), removesOrphans: false)
+        try staging.prepare(model)
+        let part = staging.partialURL(for: model, sha256: model.sha256)
+        try DownloadFixture.gguf.prefix(DownloadFixture.prefixLength).write(to: part)
+
+        let reopened = StudioDownloads(root: root, configuration: configuration)
+        guard let paused = reopened.paused.first, paused.model == model,
+              paused.bytes == Int64(DownloadFixture.prefixLength) else {
+            throw SuperGemError("Studio не восстановила часть весов перед сменой имени файла.")
+        }
+        var saved: URL?
+        reopened.download(paused.model) { saved = $0 }
+        try await wait { reopened.current == nil }
+        guard let saved, reopened.paused.isEmpty, reopened.localFile(model) == saved,
+              try Data(contentsOf: saved) == DownloadFixture.gguf else {
+            throw SuperGemError(reopened.error ?? "Studio не докачала веса по новому пути.")
         }
     }
 
@@ -126,7 +149,7 @@ enum DownloadTests {
     private static func fixture(_ filename: String, data: Data, hash: String? = nil,
                                 projector: ModelProjector? = nil) -> ModelFile {
         let digest = hash ?? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return ModelFile(title: filename, repo: "x_01/x_02", file: filename, size: Int64(data.count),
+        return ModelFile(title: filename, repo: DownloadFixture.repository, file: filename, size: Int64(data.count),
                          sha256: digest, family: .lfm3, projector: projector)
     }
 
@@ -146,6 +169,9 @@ private final class DownloadFixture: URLProtocol, @unchecked Sendable {
     static let gguf = Data("GGUF".utf8) + Data(repeating: 0, count: 65_536)
     static let liteRT = Data("LITERTLM".utf8) + Data(repeating: 0, count: 32)
     static let prefixLength = 64_000
+    static let repository = "x_01/x_02"
+    static let oldWeights = "old-weights.gguf"
+    static let newWeights = "weights.gguf"
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -166,6 +192,13 @@ private final class DownloadFixture: URLProtocol, @unchecked Sendable {
             if let data = try? JSONSerialization.data(withJSONObject: ["siblings": entries]) { send(data, url: url) }
             return
         }
+        if url.path == "/api/models/" + Self.repository + "/revision/main", url.query == "blobs=true" {
+            let digest = SHA256.hash(data: Self.gguf).map { String(format: "%02x", $0) }.joined()
+            let entries: [[String: Any]] = [["rfilename": "versions/" + Self.newWeights,
+                                              "lfs": ["size": Self.gguf.count, "sha256": digest]]]
+            if let data = try? JSONSerialization.data(withJSONObject: ["siblings": entries]) { send(data, url: url) }
+            return
+        }
         switch url.lastPathComponent {
         case "test.litertlm": send(Self.liteRT, url: url)
         case "corrupt.gguf": send(Self.gguf, url: url)
@@ -178,14 +211,23 @@ private final class DownloadFixture: URLProtocol, @unchecked Sendable {
             } else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             }
+        case Self.oldWeights, Self.newWeights:
+            guard request.value(forHTTPHeaderField: "Range") == "bytes=\(Self.prefixLength)-" else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            let base = "/\(Self.repository)/resolve/main/"
+            if url.path == base + Self.oldWeights { send(Data(), url: url, status: 404) }
+            else if url.path == base + "versions/" + Self.newWeights { send(Self.gguf, url: url, offset: Self.prefixLength) }
+            else { client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL)) }
         default: client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
         }
     }
 
-    private func send(_ data: Data, url: URL, offset: Int = 0, hold: Bool = false) {
+    private func send(_ data: Data, url: URL, offset: Int = 0, hold: Bool = false, status: Int? = nil) {
         var headers = ["Content-Length": String(data.count - offset), "Content-Encoding": "identity"]
         if offset > 0 { headers["Content-Range"] = "bytes \(offset)-\(data.count - 1)/\(data.count)" }
-        guard let response = HTTPURLResponse(url: url, statusCode: offset > 0 ? 206 : 200,
+        guard let response = HTTPURLResponse(url: url, statusCode: status ?? (offset > 0 ? 206 : 200),
                                              httpVersion: nil, headerFields: headers) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: hold ? data.prefix(Self.prefixLength) : data.dropFirst(offset))

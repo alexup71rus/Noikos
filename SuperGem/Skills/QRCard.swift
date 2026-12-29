@@ -61,7 +61,7 @@ enum QRCodec {
 }
 
 struct QRCard: View {
-    private let photo: Data?
+    private let photo: Attachment?
     @State private var mode: QRSeed.Kind
     @State private var fields: [QRSeed.Kind: String]
     @State private var password = ""
@@ -77,7 +77,7 @@ struct QRCard: View {
     @State private var reading = false
     @Environment(\.colorScheme) private var scheme
 
-    init(seed: QRSeed, photo: Data?) {
+    init(seed: QRSeed, photo: Attachment?) {
         self.photo = photo
         _mode = State(initialValue: seed.kind)
         _fields = State(initialValue: [seed.kind: seed.value])
@@ -151,7 +151,7 @@ struct QRCard: View {
             Task { await recognize { value } }
         }
         .task {
-            if mode == .scan, let photo { await recognize { photo } }
+            if mode == .scan, let photo { await recognize { await photo.loadJPEG() } }
         }
     }
 
@@ -220,7 +220,7 @@ struct QRCard: View {
                 }
             }.buttonStyle(.borderedProminent).disabled(reading)
             if let photo {
-                Button("Снимок из сообщения") { Task { await recognize { photo } } }.disabled(reading)
+                Button("Снимок из сообщения") { Task { await recognize { await photo.loadJPEG() } } }.disabled(reading)
             }
             if reading { ProgressView() }
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }

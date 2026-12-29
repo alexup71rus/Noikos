@@ -9,6 +9,7 @@ private final class ChatLibraryFixture {
     let root: URL
     let jpeg: Data
     var active: URL { root.appending(path: "ChatHistory", directoryHint: .isDirectory) }
+    var archive: URL { root.appending(path: "Conversations", directoryHint: .isDirectory) }
     var index: URL { active.appending(path: "Index.plist") }
     var backup: URL { active.appending(path: "Index.backup.plist") }
 
@@ -71,7 +72,18 @@ private final class ChatLibraryFixture {
     }
 
     func archiveSlots() throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: root.appending(path: "Conversations"), includingPropertiesForKeys: nil)
+        try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+    }
+
+    func archiveActive(slot: UUID, header: PhoneConversation? = nil) throws -> URL {
+        let manager = FileManager.default
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        let folder = archive.appending(path: slot.uuidString, directoryHint: .isDirectory)
+        if let header {
+            try PropertyListEncoder().encode(header).write(to: active.appending(path: "Title.plist"))
+        }
+        try manager.moveItem(at: active, to: folder)
+        return folder
     }
 
     func historyPayload(in folder: URL) throws -> [String: Data] {
@@ -82,6 +94,48 @@ private final class ChatLibraryFixture {
 }
 
 final class PhoneChatsTests: XCTestCase {
+    func testContextGaugeDoesNotReportFullBeforeTheLastToken() {
+        func label(_ tokens: Int, estimated: Bool = false) -> String {
+            ContextUsage(tokens: tokens, limit: 8192).percentage(estimated: estimated)
+        }
+        XCTAssertEqual(label(0), "0%")
+        XCTAssertEqual(label(1), "<1%")
+        XCTAssertEqual(label(4670), "57%")
+        XCTAssertEqual(label(2700, estimated: true), "≈33%")
+        XCTAssertEqual(label(8191), "99%")
+        XCTAssertEqual(label(8192), "100%")
+        XCTAssertEqual(label(8193), "100%")
+        XCTAssertEqual(ContextUsage(tokens: 1, limit: 0).fraction, 0)
+    }
+
+    @MainActor func testContextUsageFollowsWindowAndConversation() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let model = ModelFile(title: "Test", repo: "fixture/test", file: "test.litertlm",
+                              size: 8, sha256: String(repeating: "a", count: 64), family: .gemma4)
+        let folder = files.root.appending(path: "Models")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try model.weight.format.header.write(to: model.weight.localURL(in: folder))
+        files.defaults.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
+        files.defaults.set(model.id, forKey: "selectedModel")
+        try await files.seed("Обсуждение")
+        let chats = await files.load()
+        let id = chats.activeID
+        XCTAssertEqual(chats.chat.catalog.current?.id, model.id)
+        XCTAssertFalse(chats.chat.usageIsEstimate)
+        chats.chat.settings.contextLimit = 4096
+        XCTAssertEqual(chats.chat.contextUsage?.percentage(estimated: false), "7%")
+        chats.chat.settings.contextLimit = 8192
+        XCTAssertEqual(chats.chat.contextUsage?.percentage(estimated: false), "3%")
+        await chats.newChat()
+        XCTAssertNil(chats.chat.contextUsage)
+        await chats.select(id)
+        XCTAssertEqual(chats.chat.contextUsage?.tokens, 277)
+        XCTAssertEqual(chats.chat.contextUsage?.limit, 8192)
+        chats.chat.prepareContext(for: RemoteProfile())
+        XCTAssertNil(chats.chat.contextUsage)
+    }
+
     @MainActor func testColdStartDefersHistoryAndProtectsItUntilRestored() async throws {
         let files = try ChatLibraryFixture()
         defer { files.close() }
@@ -172,6 +226,55 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertTrue(restored.chat.items.isEmpty)
         let afterClear = await files.load()
         XCTAssertTrue(afterClear.conversations.isEmpty)
+    }
+
+    @MainActor func testStoredPhotoInDraftRebindsOnlyWhenItsOwnChatReturns() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        try await files.seed("Снимок")
+        let chats = await files.load()
+        let first = chats.activeID
+        let question = try XCTUnwrap(chats.chat.items.first)
+        let old = try XCTUnwrap(question.attachments.first)
+        XCTAssertFalse(old.hasInlineJPEG)
+        XCTAssertEqual(old.availableJPEG, files.jpeg)
+        chats.chat.restoreDraft(from: question)
+        chats.chat.chooseSkill("qr")
+        await chats.newChat()
+        XCTAssertNil(old.availableJPEG)
+        XCTAssertTrue(chats.chat.attachments.isEmpty)
+        await chats.select(first)
+        let restored = try XCTUnwrap(chats.chat.attachments.first)
+        XCTAssertEqual(restored.id, old.id)
+        XCTAssertEqual(restored.qrOnly, true)
+        XCTAssertFalse(restored.hasInlineJPEG)
+        XCTAssertEqual(restored.availableJPEG, files.jpeg)
+        XCTAssertNil(old.availableJPEG)
+        XCTAssertTrue(restored.photos === chats.chat.items.first?.attachments.first?.photos)
+        XCTAssertTrue(ChatItem(user: true, text: "", attachments: [restored]).turn(vision: true).images.isEmpty)
+    }
+
+    @MainActor func testScanDraftSurvivesChatSwitchWhenQRIsUnavailable() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let first = chats.activeID
+        let photo = Attachment(name: "scan.jpg", text: "", jpeg: files.jpeg)
+        let note = Attachment(name: "note.txt", text: "Текст заметки")
+        chats.chat.chooseSkill("qr")
+        chats.chat.addAttachments([photo, note])
+        await chats.newChat()
+        chats.chat.addAttachments([photo])
+        XCTAssertNil(chats.chat.attachments.first?.qrOnly)
+
+        // The fixture has no bundled skills, so restoration cannot re-pin QR.
+        await chats.select(first)
+        XCTAssertNil(chats.chat.selectedSkill)
+        XCTAssertEqual(chats.chat.attachments.map(\.id), [photo.id, note.id])
+        XCTAssertEqual(chats.chat.attachments.first?.qrOnly, true)
+        XCTAssertNil(chats.chat.attachments.last?.qrOnly)
+        chats.chat.chooseSkill(nil)
+        XCTAssertNil(chats.chat.attachments.first?.qrOnly)
     }
 
     @MainActor func testClearAllAlsoClearsDraftsAndNeverReplaysDelayedSave() async throws {
@@ -335,6 +438,109 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(restarted.chat.items.map { $0.unavailable == true }, [false, false, false, true])
         XCTAssertEqual(restarted.chat.items.dropLast().map(\.text), ["Вопрос с фотографией", "Ответ", "Сохранившийся вопрос"])
         XCTAssertNil(restarted.chat.items.first?.attachments.first?.jpeg)
+    }
+
+    @MainActor func testArchiveConflictRestoresBothChatsAcrossSwitchesRestartAndRemoval() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let active = PhoneConversation(id: UUID(), title: "Текущий чат", modified: .now)
+        let duplicate = PhoneConversation(id: active.id, title: "Другой чат с тем же ID", modified: .now)
+        let healthy = PhoneConversation(id: UUID(), title: "Исправный архив", modified: .now)
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        try await files.seed("Содержимое дубликата")
+        let duplicateFolder = try files.archiveActive(slot: first, header: duplicate)
+        let duplicatePayload = try files.historyPayload(in: duplicateFolder)
+        try await files.seed("Содержимое архива")
+        _ = try files.archiveActive(slot: second, header: healthy)
+        try await files.seed("Содержимое текущего чата")
+        try PropertyListEncoder().encode(active).write(to: files.active.appending(path: "Title.plist"))
+
+        let chats = await files.load()
+        XCTAssertEqual(Set(chats.conversations.map(\.id)), [active.id, first, healthy.id])
+        XCTAssertTrue(chats.problem?.contains("показаны отдельными записями") == true)
+        let duplicateTitle = duplicateFolder.appending(path: "Title.plist")
+        XCTAssertEqual(try PropertyListDecoder().decode(PhoneConversation.self, from: Data(contentsOf: duplicateTitle)), duplicate)
+        XCTAssertEqual(try files.historyPayload(in: duplicateFolder), duplicatePayload)
+        await chats.select(first)
+        XCTAssertEqual(chats.activeID, first)
+        XCTAssertEqual(chats.chat.items.first?.text, "Содержимое дубликата")
+        XCTAssertEqual(chats.chat.items.first?.attachments.first?.jpeg, files.jpeg)
+        XCTAssertEqual(try files.historyPayload(in: files.active), duplicatePayload)
+
+        let restarted = await files.load()
+        XCTAssertEqual(restarted.activeID, first)
+        XCTAssertEqual(Set(restarted.conversations.map(\.id)), [active.id, first, healthy.id])
+        XCTAssertNil(restarted.problem)
+        await restarted.select(healthy.id)
+        XCTAssertEqual(restarted.chat.items.first?.text, "Содержимое архива")
+        let afterRemoval = await files.load()
+        XCTAssertEqual(afterRemoval.activeID, healthy.id)
+        await afterRemoval.remove(first)
+        XCTAssertEqual(Set(afterRemoval.conversations.map(\.id)), [active.id, healthy.id])
+        await afterRemoval.select(active.id)
+        XCTAssertEqual(afterRemoval.chat.items.first?.text, "Содержимое текущего чата")
+        XCTAssertEqual(try files.archiveSlots().count, 1)
+    }
+
+    @MainActor func testArchiveConflictDoesNotUseSlotIDBelongingToAnotherChat() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        let active = PhoneConversation(id: UUID(), title: "Текущий чат", modified: .now)
+        let duplicate = PhoneConversation(id: active.id, title: "Дубликат", modified: .now)
+        let healthy = PhoneConversation(id: first, title: "Исправный архив", modified: .now)
+        try await files.seed("Содержимое дубликата")
+        _ = try files.archiveActive(slot: first, header: duplicate)
+        try await files.seed("Содержимое архива")
+        _ = try files.archiveActive(slot: second, header: healthy)
+        try await files.seed("Содержимое текущего чата")
+        try PropertyListEncoder().encode(active).write(to: files.active.appending(path: "Title.plist"))
+
+        let chats = await files.load()
+        let recoveredID = try XCTUnwrap(chats.conversations.first { $0.title == duplicate.title }?.id)
+        XCTAssertEqual(Set(chats.conversations.map(\.id)).count, 3)
+        XCTAssertNotEqual(recoveredID, healthy.id)
+        await chats.select(healthy.id)
+        XCTAssertEqual(chats.chat.items.first?.text, "Содержимое архива")
+        await chats.select(recoveredID)
+        XCTAssertEqual(chats.chat.items.first?.text, "Содержимое дубликата")
+        let restarted = await files.load()
+        XCTAssertEqual(restarted.activeID, recoveredID)
+        XCTAssertEqual(Set(restarted.conversations.map(\.id)), [recoveredID, active.id, healthy.id])
+    }
+
+    @MainActor func testDamagedArchiveEntriesDoNotHideReadableHistory() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let damaged = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let untitled = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        let healthy = PhoneConversation(id: UUID(), title: "Исправный архив", modified: .now)
+        let last = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000003"))
+        try await files.seed("Чат с повреждённым названием")
+        let untitledFolder = try files.archiveActive(slot: untitled)
+        let titleFile = untitledFolder.appending(path: "Title.plist")
+        let damagedTitle = Data([1, 2, 3])
+        try damagedTitle.write(to: titleFile)
+        let damagedSlot = files.archive.appending(path: damaged.uuidString)
+        try Data([4, 5, 6]).write(to: damagedSlot)
+        try await files.seed("Исправная переписка")
+        _ = try files.archiveActive(slot: last, header: healthy)
+
+        let chats = await files.load()
+        XCTAssertEqual(Set(chats.conversations.map(\.id)), [untitled, healthy.id])
+        XCTAssertEqual(chats.conversations.first { $0.id == untitled }?.title, "Сохранённый чат")
+        XCTAssertTrue(chats.problem?.contains("недоступных папок") == true)
+        XCTAssertTrue(chats.problem?.contains("Не удалось прочитать названия") == true)
+        XCTAssertEqual(try Data(contentsOf: titleFile), damagedTitle)
+        await chats.select(healthy.id)
+        XCTAssertEqual(chats.chat.items.first?.text, "Исправная переписка")
+        await chats.select(untitled)
+        XCTAssertEqual(chats.chat.items.first?.text, "Чат с повреждённым названием")
+        XCTAssertEqual(chats.chat.items.first?.attachments.first?.jpeg, files.jpeg)
+        XCTAssertEqual(try Data(contentsOf: files.active.appending(path: "Title.plist")), damagedTitle)
+        XCTAssertEqual(try Data(contentsOf: damagedSlot), Data([4, 5, 6]))
     }
 
     @MainActor func testClearAllFindsUnlistedArchiveSlotsAndPreservesUnrelatedEntries() async throws {

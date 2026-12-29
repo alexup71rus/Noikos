@@ -167,6 +167,7 @@ struct ChatView: View {
         .onChange(of: phase) { _, value in
             if value == .active {
                 chat.skills.reload()
+                chat.hub.kiwix.refreshArchives()
                 chat.refreshServers()
                 chat.refreshStudioAdapters()
             }
@@ -201,25 +202,40 @@ struct ChatView: View {
             do {
                 let added = try await Task.detached(priority: .userInitiated, operation: operation).value
                 guard chat.attachments.count + added.count <= 5 else { throw SuperGemError("До пяти файлов в одном сообщении.") }
-                chat.attachments += added
+                chat.addAttachments(added)
             } catch { chat.error = error.localizedDescription }
         }
     }
 
     private var header: some View {
-        HStack {
-            Button { settings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
+        HStack(spacing: 0) {
+            Button { settings = true } label: { Image(systemName: "gearshape").frame(width: 44, height: 44) }
                 .accessibilityLabel("Настройки")
+                .disabled(chat.busy)
             Spacer(minLength: 4)
-            HStack(spacing: 5) {
+            HStack(spacing: 0) {
                 Button { models = true } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: catalog.isRemote ? "cloud" : "iphone")
+                    HStack(spacing: 5) {
+                        if catalog.isRemote || chat.studioAdapters.isEmpty {
+                            Image(systemName: catalog.isRemote ? "cloud" : "iphone")
+                        }
                         Text(modelName).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                         Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                    }.padding(.horizontal, 15).frame(height: 39).background(panel, in: Capsule())
-                }.accessibilityIdentifier("modelPicker")
-                if !chat.studioAdapters.isEmpty { studioAdapterPicker }
+                    }
+                    .padding(.leading, 12).padding(.trailing, ready ? 9 : 12)
+                    .frame(height: 44).contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("modelPicker")
+                .disabled(chat.busy)
+                if ready {
+                    Divider().frame(height: 18)
+                    contextButton
+                }
+            }
+            .background { Capsule().fill(panel).frame(height: 39) }
+            .layoutPriority(1)
+            if !chat.studioAdapters.isEmpty {
+                studioAdapterPicker.padding(.leading, 5)
             }
             Spacer(minLength: 4)
             Button {
@@ -227,10 +243,31 @@ struct ChatView: View {
                 showChats()
             } label: { Image(systemName: "bubble.left.and.bubble.right").frame(width: 44, height: 44) }
                 .accessibilityLabel("Чаты").accessibilityIdentifier("chatHistory")
-                .disabled(reading)
+                .disabled(reading || chat.busy)
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .font(.system(size: 19, weight: .medium)).buttonStyle(.plain)
-        .padding(.horizontal, 14).padding(.vertical, 6).disabled(chat.busy)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+
+    private var contextButton: some View {
+        let usage = chat.contextUsage
+        let value = usage.map {
+            "Контекст заполнен на \($0.percentage(estimated: chat.usageIsEstimate)), \($0.tokens) из \($0.limit) токенов"
+        } ?? "\(chat.contextLimit) токенов"
+        return Button { tuning = true } label: {
+            HStack(spacing: 5) {
+                if let usage { ContextGauge(usage: usage) }
+                Text("\(chat.contextLimit / 1024)K").font(.caption.weight(.semibold))
+                    .foregroundStyle(chat.isCaptioning || chat.memory.summary.isEmpty ? Color.secondary : Color.indigo)
+            }
+            .padding(.leading, 9).padding(.trailing, 12)
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("Параметры модели")
+        .accessibilityValue(value)
+        .accessibilityIdentifier("modelTuning")
     }
 
     private var studioAdapterPicker: some View {
@@ -245,7 +282,8 @@ struct ChatView: View {
             }.pickerStyle(.inline)
         } label: {
             HStack(spacing: 5) {
-                Text(title).font(.caption.weight(.semibold)).lineLimit(1).frame(maxWidth: 75)
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1)
+                    .minimumScaleFactor(0.85).frame(minWidth: 42, maxWidth: 75)
                 Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10).frame(height: 39).background(panel, in: Capsule())
@@ -341,11 +379,11 @@ struct ChatView: View {
         }.buttonStyle(.plain)
     }
 
-    private func qrPhoto(for reply: ChatItem) -> Data? {
+    private func qrPhoto(for reply: ChatItem) -> Attachment? {
         guard reply.artifacts.contains(where: { $0.qr != nil }),
               let index = chat.items.firstIndex(where: { $0.id == reply.id }),
               index > 0, chat.items[index - 1].user else { return nil }
-        return chat.items[index - 1].attachments.compactMap(\.availableJPEG).first
+        return chat.items[index - 1].attachments.first(where: \.hasPhoto)
     }
 
     private var conversation: some View {
@@ -362,8 +400,7 @@ struct ChatView: View {
                         .contextMenu {
                             Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
                             Button("В черновик", systemImage: "pencil") {
-                                chat.draft = item.text
-                                chat.attachments = item.attachments
+                                chat.restoreDraft(from: item)
                                 focused = true
                             }.disabled(!chat.draft.isEmpty || !chat.attachments.isEmpty || reading)
                         }
@@ -383,8 +420,7 @@ struct ChatView: View {
                            let prompt = chat.items.dropLast().last, !prompt.context.isEmpty,
                            chat.draft.isEmpty, chat.attachments.isEmpty {
                             Button("Вернуть запрос в черновик", systemImage: "arrow.uturn.backward") {
-                                chat.draft = prompt.text
-                                chat.attachments = prompt.attachments
+                                chat.restoreDraft(from: prompt)
                                 focused = true
                             }.font(.subheadline)
                         }
@@ -489,7 +525,7 @@ struct ChatView: View {
                         ForEach(chat.attachments) { item in
                             HStack(spacing: 0) {
                                 AttachmentButton(item: item, vision: chat.capabilities.vision,
-                                                 localQR: !chat.isCaptioning && chat.toolsEnabled && chat.selectedSkill == "qr",
+                                                 localQR: chat.usesQRScanner || item.qrOnly == true,
                                                  needsProjector: chat.isCaptioning && !chat.capabilities.vision,
                                                  preview: openAttachment)
                                     .frame(maxWidth: 212)
@@ -518,16 +554,7 @@ struct ChatView: View {
                         .background(.quaternary, in: Circle()).frame(height: 42)
                 }.disabled(reading).accessibilityLabel("Прикрепить")
                 if !chat.isCaptioning && (!catalog.isRemote || catalog.remoteProfile.tools) { skillMenu }
-                if ready {
-                    thinkingControl
-                    Button { tuning = true } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slider.horizontal.3")
-                            Text("\(chat.contextLimit / 1024)K").font(.caption.weight(.semibold))
-                        }.foregroundStyle(chat.isCaptioning || chat.memory.summary.isEmpty ? Color.secondary : Color.indigo)
-                            .frame(minWidth: 52, minHeight: 40)
-                    }.accessibilityLabel("Параметры модели").accessibilityValue("\(chat.contextLimit) токенов")
-                }
+                if ready { thinkingControl }
                 Spacer(minLength: 1)
                 Button {
                     if chat.busy { chat.stop() }

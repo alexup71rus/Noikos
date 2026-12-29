@@ -67,6 +67,16 @@ enum ChatReplay {
         count == 0 ? 0 : (brief ? 1024 : 4800) / count
     }
 
+    // Only names already present in this exchange are available during replay.
+    static func mcpListing(for calls: [ToolCall]) -> ToolSpec? {
+        let names = Set(calls.compactMap { call -> String? in
+            guard call.name == "mcp_list" || call.name == "mcp_call" else { return nil }
+            return call.arguments["server"] as? String
+        })
+        guard !names.isEmpty else { return nil }
+        return CoreToolSpecs.mcp(serverNames: names.sorted().joined(separator: ", ")).first { $0.name == "mcp_list" }
+    }
+
     static func excerpt(_ text: String, bytes: Int) -> String {
         guard text.utf8.count > bytes else { return text }
         let value = String(decoding: text.utf8.prefix(bytes), as: UTF8.self).drop(while: { $0.isWhitespace })
@@ -98,7 +108,11 @@ struct ChatGeneration: Codable, Equatable, Sendable {
     var source: Source
     var historyCount: Int?
     var liveCardDepth: Int?
+    var liveActivationIndex: Int?
+    var keepCardCatalog: Bool?
     var briefBeforeDepth: Int?
+    var briefSearchBeforeDepth: Int?
+    var mcpListingFromCalls: Bool?
     var categories: [String]?
     var wikiSearch: Bool?
     var systemSkills: [String]?
@@ -151,7 +165,7 @@ struct ContextMemory: Codable {
     static func estimatedTokens(_ messages: [Turn], tools: [ToolSpec] = []) -> Int {
         var total = 0
         for message in messages {
-            total += 8 + (message.text.utf8.count + message.reasoning.utf8.count) / 3 + message.images.count * 768
+            total += 8 + (message.text.utf8.count + message.reasoning.utf8.count) / 3 + message.imageCount * 768
             for call in message.calls {
                 total += 12 + ((try? JSONSerialization.data(withJSONObject: call.arguments).count) ?? 0) / 3
             }
@@ -257,7 +271,7 @@ struct ContextMemory: Codable {
     private static func transcriptLine(_ turn: Turn, search: Bool, limit: Int) -> String {
         switch turn.role {
         case "user":
-            return "Пользователь: " + turn.text + (turn.images.isEmpty ? "" : " [изображение]")
+            return "Пользователь: " + turn.text + (turn.imageCount == 0 ? "" : " [изображение]")
         case "tool":
             let text = search ? searchResultForHistory(turn.text, limit: limit) : Self.excerpt(turn.text, bytes: 1200)
             return "Результат инструмента [\(turn.callID ?? "")]: " + text

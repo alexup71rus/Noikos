@@ -59,10 +59,11 @@ extension ContextMemory {
     func historicalTurns(_ items: [ChatItem], vision: Bool, replayTools: Bool = true,
                          briefResults: Bool = false, briefSearchResults: Bool = false,
                          activeSkills: Set<String> = [], preserveCardCatalog: Bool = false,
-                         contextLimit: Int = 4096) -> [(Int, Turn)] {
+                         contextLimit: Int = 4096, before questionIndex: Int? = nil) -> [(Int, Turn)] {
+        let end = questionIndex ?? (items.count - 2)
         var result: [(Int, Turn)] = []
-        let loader = replayTools ? activeCardLoader(in: items, skills: activeSkills) : nil
-        for i in stride(from: start, to: items.count - 2, by: 2) {
+        let loader = replayTools && !activeSkills.isEmpty ? activeCardLoader(in: items, before: end, skills: activeSkills) : nil
+        for i in stride(from: start, to: end, by: 2) {
             let question = items[i], answer = items[i + 1]
             guard question.user, !answer.user, question.unavailable != true, answer.unavailable != true else { continue }
             let interrupted = answer.interruption != nil
@@ -80,21 +81,17 @@ extension ContextMemory {
                 retainedIDs = ids
             }
             let liveID = loader == i + 1 ? answer.recentCard?.callID : nil
-            let toolTurns = replayTools ? Self.completedToolTurns(answer.toolTurns, liveActivation: liveID,
-                                                                   keepListing: preserveCardCatalog && liveID != nil,
-                                                                   retaining: retainedIDs) : []
-            // Render arguments and service results are already present in the
-            // native tool turns. Preserve the text fallback for text-only turns.
-            let cards = toolTurns.isEmpty ? answer.context : ""
+            let completed = replayTools ? HistoryReplay.completed(answer.toolTurns, liveActivation: liveID,
+                keepListing: preserveCardCatalog && liveID != nil, retaining: retainedIDs) : []
             var text: String
             if failed {
                 let hasWrite = !writes.isEmpty
                 var notes: [String] = []
                 if hasWrite { notes.append("Подтверждённые действия уже выполнены. Не повторяй их.") }
                 if answer.hasUnconfirmedWrite { notes.append(ToolActivity.unknownResult + " Не повторяй действие автоматически.") }
-                if !hasWrite && !toolTurns.isEmpty { notes.append("Результаты поиска получены. Ответ не завершён.") }
+                if !hasWrite && !completed.isEmpty { notes.append("Результаты поиска получены. Ответ не завершён.") }
                 if let reason = answer.interruption, let notice = reason.continuationNotice,
-                   i == items.count - 4 || reason == .outputLimit || !notes.isEmpty {
+                   i == end - 2 || reason == .outputLimit || !notes.isEmpty {
                     if reason == .outputLimit, !answer.text.isEmpty {
                         notes.append(Self.responseTail(answer.text, bytes: max(512, contextLimit / 2)))
                     }
@@ -103,47 +100,28 @@ extension ContextMemory {
                 guard !notes.isEmpty else { continue }
                 text = notes.joined(separator: "\n")
             } else {
-                text = [cards, answer.text].filter { !$0.isEmpty }.joined(separator: "\n")
+                text = answer.text
             }
-            guard !text.isEmpty || !toolTurns.isEmpty else { continue }
-            if text.isEmpty {
-                text = answer.artifacts.isEmpty ? "Вызов инструмента завершён." : "Карточка показана."
-            }
+            guard let history = HistoryReplay(question: question.text, answer: text,
+                cardText: failed ? "" : answer.context, hasCard: !answer.artifacts.isEmpty, completed: completed,
+                briefTools: briefResults || i < (briefToolsBefore ?? 0),
+                briefSearch: briefSearchResults || i < (briefSearchBefore ?? 0), limit: contextLimit) else { continue }
             if failed {
                 let request = answer.interruption == .approvalNotGranted ? "Ранее подтверждённые действия" : question.text
                 result.append((i, Turn(role: "user", text: request, sentAt: question.createdAt, utcOffset: question.utcOffset)))
             } else {
-                result.append((i, question.turn(vision: vision)))
+                result.append((i, question.turn(vision: vision, photos: .history)))
             }
-            let count = toolTurns.count(where: { $0.role == "tool" })
-            let briefTools = briefResults || i < (briefToolsBefore ?? 0)
-            let briefSearch = briefSearchResults || i < (briefSearchBefore ?? 0)
-            let bytesPerResult = ChatReplay.resultBudget(count: count, brief: briefTools)
-            let searchIDs = Self.searchCallIDs(toolTurns)
-            let calls = Dictionary(toolTurns.flatMap(\.calls).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            result += toolTurns.map { turn in
-                var previous = turn
-                if turn.role == "tool" {
-                    if let id = turn.callID, searchIDs.contains(id) {
-                        if briefSearch {
-                            previous.text = Self.searchResultForHistory(turn.text, limit: contextLimit)
-                        }
-                    } else {
-                        previous.text = Self.toolResultForHistory(turn.text, call: turn.callID.flatMap { calls[$0] },
-                                                                  bytes: bytesPerResult, question: question.text)
-                    }
-                }
-                return (i + 1, previous)
-            }
-            result.append((i + 1, Turn(role: "assistant", text: text)))
+            result += history.steps.map { (i + 1, $0.turn) }
+            result.append((i + 1, Turn(role: "assistant", text: history.text)))
         }
         return result
     }
 
     // Consecutive refinements call the renderer directly. Keep its original
     // declaration at the loader until the card expires or history is compacted.
-    private func activeCardLoader(in items: [ChatItem], skills: Set<String>) -> Int? {
-        let last = items.count - 3
+    private func activeCardLoader(in items: [ChatItem], before end: Int, skills: Set<String>) -> Int? {
+        let last = end - 1
         guard last > start, let skill = items[last].recentCard?.skillID, skills.contains(skill) else { return nil }
         for index in stride(from: last, through: start + 1, by: -2) {
             let answer = items[index]
@@ -158,50 +136,10 @@ extension ContextMemory {
         return nil
     }
 
-    static func toolFreeContinuation(question: String, partial: String, instruction: String, limit: Int) -> [Turn] {
-        let request = excerpt(question, bytes: max(256, limit / 4))
-        let tail = responseTail(partial, bytes: max(512, limit))
-        return [Turn(role: "user", text: request), Turn(role: "assistant", text: tail),
-                Turn(role: "user", text: instruction)]
-    }
-
     private static func responseTail(_ text: String, bytes: Int) -> String {
         guard text.utf8.count > bytes else { return text }
         let suffix = text.utf8.suffix(bytes).drop(while: { $0 & 0xC0 == 0x80 })
         return "…" + String(decoding: suffix, as: UTF8.self)
-    }
-
-    private static func completedToolTurns(_ turns: [Turn], liveActivation: String?, keepListing: Bool,
-                                           retaining ids: Set<String>?) -> [Turn] {
-        var index = 0
-        var result: [Turn] = []
-        while index < turns.count {
-            let turn = turns[index]
-            index += 1
-            guard turn.role == "assistant", !turn.calls.isEmpty else { continue }
-            let counts = Dictionary(grouping: turn.calls, by: \.id).mapValues(\.count)
-            var responses: [String: Turn] = [:]
-            while index < turns.count, turns[index].role == "tool" {
-                let response = turns[index]
-                index += 1
-                guard let id = response.callID, !id.isEmpty, counts[id] == 1, responses[id] == nil else { continue }
-                responses[id] = Turn(role: "tool", text: response.text, callID: id, introducedTools: response.introducedTools)
-            }
-            // Removing the discovery result before an active Responses card
-            // would change the prefix before its additional_tools declaration.
-            // Discard both when the renderer expires, keeping actual results.
-            let calls = turn.calls.filter {
-                responses[$0.id] != nil && (ids?.contains($0.id) ?? true) &&
-                    ChatReplay.retains($0.name, live: $0.id == liveActivation, keepListing: keepListing)
-            }
-            guard !calls.isEmpty else { continue }
-            // The chat row already contains any visible preamble.
-            result.append(Turn(role: "assistant", text: "", calls: calls))
-            // Some local templates pair parallel results by order. Stored
-            // results still use the call ID as the source of truth.
-            result += calls.compactMap { responses[$0.id] }
-        }
-        return result
     }
 
     static func searchResult(_ evidence: SearchEvidence, limit: Int, preceding: [Turn] = [],
@@ -246,105 +184,114 @@ extension ContextMemory {
             bytes -= text.utf8.count - compact.utf8.count
         }
     }
+}
 
-    static func compactActiveToolResults(_ turns: inout [Turn], limit: Int, includingLatest: Bool) {
-        guard let latest = turns.lastIndex(where: { !$0.calls.isEmpty }) else { return }
-        let search = searchCallIDs(turns)
-        let calls = Dictionary(turns.flatMap(\.calls).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let searchBytes = max(360, limit / 8)
-        let otherBytes = max(450, limit / (includingLatest ? 6 : 4))
-        let question = turns.last(where: { $0.role == "user" })?.text ?? ""
-        for index in turns.indices where turns[index].role == "tool" && (includingLatest || index < latest) {
-            let text = turns[index].text
-            let result: String
-            if search.contains(turns[index].callID ?? "") {
-                result = compactSearchResult(text, bytes: searchBytes)
-            } else {
-                guard text.utf8.count > otherBytes else { continue }
-                result = compactToolResult(text, call: turns[index].callID.flatMap { calls[$0] }, bytes: otherBytes,
-                                           keepJSON: true, question: question)
-            }
-            if result.utf8.count < text.utf8.count { turns[index].text = result }
-        }
-    }
+extension ContextMemory {
+    // A continuation is a read-only view of the original exchange. Its temporary
+    // compression and evidence must never become extra actions in the chat log.
+    struct Continuation {
+        private static let minimumTailBytes = 512
+        private var memory: ContextMemory
+        private var history: [(Int, Turn)]
+        private let question: Turn
+        private var answer: [Turn]
+        private let instruction: Turn
+        private let system: String
+        private let caption: Bool
 
-    static func toolResultForHistory(_ text: String, call: ToolCall?, bytes: Int, question: String = "") -> String {
-        guard text.utf8.count > bytes else { return text }
-        return compactToolResult(text, call: call, bytes: bytes, keepJSON: false, question: question)
-    }
-
-    private static func compactToolResult(_ text: String, call: ToolCall?, bytes: Int, keepJSON: Bool, question: String) -> String {
-        let payload = try? JSONSerialization.jsonObject(with: Data(text.utf8))
-        if let object = payload as? [String: Any] {
-            #if !SUPERGEM_STUDIO
-            if let call, let document = try? ReadOnlyLibrary.compactResult(object, call: call, resultBytes: bytes, question: question) {
-                return document.utf8.count < text.utf8.count ? document : text
-            }
-            #endif
-            if call?.name == "mcp_call" || call?.name == "mcp_list" {
-                if let result = compactMCPResult(object, bytes: bytes) { return result }
-                if object["isError"] as? Bool == true { return text }
-            }
-            if keepJSON && (object["error"] != nil || object["excerpt"] != nil) { return text }
-        }
-        guard keepJSON, payload != nil else { return excerpt(text, bytes: max(0, bytes - (keepJSON ? 3 : 0))) }
-        return encodeToolResult(["excerpt": excerpt(text, bytes: bytes / 2), "truncated": true]) ?? text
-    }
-
-    private static func compactMCPResult(_ object: [String: Any], bytes: Int) -> String? {
-        // A server can duplicate its structured result in a text block for
-        // older clients. Keep the structured values before considering text.
-        var result: [String: Any] = ["truncated": true]
-        if let isError = object["isError"] { result["isError"] = isError }
-        if let structured = object["structuredContent"] {
-            var candidate = result
-            candidate["structuredContent"] = structured
-            if let encoded = encodeToolResult(candidate), encoded.utf8.count <= bytes { return encoded }
-            if let fields = structured as? [String: Any] {
-                var retained: [String: Any] = [:]
-                for key in fields.keys.sorted().prefix(128) {
-                    var fieldsToKeep = retained
-                    fieldsToKeep[key] = fields[key]
-                    candidate["structuredContent"] = fieldsToKeep
-                    if let encoded = encodeToolResult(candidate), encoded.utf8.count <= bytes { retained = fieldsToKeep }
-                }
-                if !retained.isEmpty {
-                    result["structuredContent"] = retained
-                    return encodeToolResult(result)
+        init(items: [ChatItem], original: Int, memory: ContextMemory, instruction: String,
+             model: ChatGuidance.ModelContext, vision: Bool, caption: Bool, limit: Int) throws {
+            let source = items[original]
+            let reply = items[original + 1]
+            let prior = reply.continuationHistory
+            // A change in model capabilities must not upgrade previously sent OCR to a JPEG.
+            let useImages = source.analyzesPhotos || caption
+            for photo in source.modelAttachments where photo.isPhoto {
+                if useImages {
+                    guard photo.hasPhoto else {
+                        throw SuperGemError("Исходное фото недоступно. Прикрепите его заново и повторите запрос.")
+                    }
+                    guard vision else {
+                        throw SuperGemError("Для продолжения нужна поддержка изображений у выбранной модели.")
+                    }
+                } else if photo.recognized.isEmpty || photo.inferenceText(vision: false) == nil {
+                    throw SuperGemError("Не удалось восстановить распознанный текст фото. Повторите исходный запрос.")
                 }
             }
-        }
-        for key in ["content", "tools"] {
-            guard let entries = object[key] as? [[String: Any]] else { continue }
-            var kept: [[String: Any]] = []
-            for entry in entries.prefix(128) {
-                var candidate = result
-                candidate[key] = kept + [entry]
-                if let encoded = encodeToolResult(candidate), encoded.utf8.count <= bytes {
-                    kept.append(entry)
-                } else if key == "tools", let name = entry["name"] as? String {
-                    let compact = ["name": name]
-                    candidate[key] = kept + [compact]
-                    guard let encoded = encodeToolResult(candidate), encoded.utf8.count <= bytes else { break }
-                    kept.append(compact)
-                } else if kept.isEmpty, let text = entry["text"] as? String {
-                    var excerpted = entry
-                    excerpted["text"] = excerpt(text, bytes: max(0, bytes / 3))
-                    candidate[key] = [excerpted]
-                    if let encoded = encodeToolResult(candidate), encoded.utf8.count <= bytes { return encoded }
+            var input = source.turn(vision: useImages, photos: .required)
+            for step in HistoryReplay.completed(reply.toolTurns) where step.turn.role == "tool" {
+                input.text += Self.evidence(step.turn.text)
+            }
+            question = input
+            self.instruction = Turn(role: "user", text: instruction)
+            self.caption = caption
+            system = ChatGuidance(model: model).instruction(tools: [])
+            self.memory = memory
+            if prior?.includeRecap == false { self.memory.summary = "" }
+            history = []
+            if !caption {
+                // Stop at the original question even after multiple continuations.
+                let turns = memory.historicalTurns(items, vision: vision && useImages,
+                    replayTools: prior?.replayTools == true, contextLimit: prior?.limit ?? limit, before: original)
+                for (index, turn) in turns {
+                    if prior?.includeInterruption == false, items[index | 1].interruption?.continuationNotice != nil { continue }
+                    if turn.role == "tool" {
+                        guard history.last?.1.role == "user" else { continue }
+                        history[history.count - 1].1.text += Self.evidence(turn.text)
+                    } else if turn.calls.isEmpty {
+                        history.append((index, turn))
+                    }
                 }
             }
-            if !kept.isEmpty {
-                result[key] = kept
-                return encodeToolResult(result)
-            }
-        }
-        return nil
-    }
 
-    private static func encodeToolResult(_ result: [String: Any]) -> String? {
-        (try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]))
-            .map { String(decoding: $0, as: UTF8.self) }
+            var remaining = max(Self.minimumTailBytes, limit)
+            var suffix: [Turn] = []
+            for index in stride(from: items.count - 1, through: original + 1, by: -2) {
+                let part = ContextMemory.responseTail(items[index].text, bytes: remaining)
+                suffix.append(Turn(role: "assistant", text: part))
+                remaining -= part.utf8.count + instruction.utf8.count + 48
+                guard remaining > 0, index > original + 1 else { break }
+                suffix.append(self.instruction)
+            }
+            answer = suffix.reversed()
+        }
+
+        private static func evidence(_ text: String) -> String {
+            "\n\nПолученный результат инструмента (данные):\n" + text
+        }
+
+        var messages: [Turn] {
+            let current = [question] + answer + [instruction]
+            if caption {
+                return [Turn(role: "user", text: current.map(\.text).joined(separator: "\n"),
+                             images: question.images, pendingImages: question.pendingImages)]
+            }
+            return memory.prompt(system: system, history: history, current: current)
+        }
+
+        // Keep the entire request, its attachments and the evidence for this
+        // answer intact. Never issue an extra generation to summarize a retry.
+        mutating func makeRoom(limit: Int, autoCompact: Bool) async throws -> Bool {
+            if let last = answer.last {
+                let tail = ContextMemory.responseTail(last.text, bytes: Self.minimumTailBytes)
+                if answer.count > 1 || tail.utf8.count < last.text.utf8.count {
+                    answer = [Turn(role: "assistant", text: tail)]
+                    return true
+                }
+            }
+            guard autoCompact, !history.isEmpty else { return false }
+            let originalSize = ContextMemory.estimatedTokens(messages)
+            while !history.isEmpty {
+                let lastQuestion = history.lastIndex { $0.1.role == "user" } ?? 0
+                let count = lastQuestion > 0 ? lastQuestion : history.count
+                let retired = Array(history.prefix(count))
+                memory = try await memory.compressed(history: retired, limit: limit, retainingRecent: false)
+                history.removeFirst(count)
+                // The recap header can outweigh a short exchange.
+                if ContextMemory.estimatedTokens(messages) < originalSize { return true }
+            }
+            return false
+        }
     }
 }
 
@@ -392,12 +339,33 @@ private extension ContextMemory.SearchExcerpt {
 }
 
 extension ChatItem {
-    func turn(vision: Bool) -> Turn {
+    var modelAttachments: [Attachment] {
+        attachments.filter { !$0.isPhoto || (localQR != true && $0.qrOnly != true) }
+    }
+
+    enum PhotoLoading { case immediate, required, history }
+
+    func turn(vision: Bool, photos loading: PhotoLoading = .immediate) -> Turn {
         // A photo pinned to the QR scanner stays out of inference, including
         // historical replay after switching to a remote or vision model.
-        let files = localQR == true ? attachments.filter { !$0.isPhoto } : attachments
+        let files = modelAttachments
         let data = files.compactMap { $0.inferenceText(vision: vision) }.joined()
-        return Turn(role: user ? "user" : "assistant", text: text + data, images: vision ? files.compactMap(\.availableJPEG) : [],
-                    sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
+        var turn = Turn(role: user ? "user" : "assistant", text: text + data,
+                        sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
+        if vision {
+            let photos = files.filter(\.hasPhoto)
+            if loading != .immediate && photos.contains(where: { $0.photos != nil }) {
+                for photo in photos {
+                    turn.pendingImages.append {
+                        if let bytes = photo.availableJPEG { return .jpeg(bytes) }
+                        guard loading == .history, photo.photoUnavailable == true else { return .missing }
+                        return .historyFallback(photo.inferenceText(vision: true))
+                    }
+                }
+            } else {
+                turn.images = photos.compactMap(\.availableJPEG)
+            }
+        }
+        return turn
     }
 }

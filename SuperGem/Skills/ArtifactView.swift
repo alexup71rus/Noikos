@@ -3,7 +3,7 @@ import WebKit
 
 struct ArtifactView: View {
     let artifact: Artifact
-    var photo: Data? = nil
+    var photo: Attachment? = nil
     let viewportHeight: CGFloat
     let expanded: Bool
     let toggleExpansion: (() -> Void)?

@@ -31,51 +31,61 @@ extension StudioRecord {
         // is empty. Previous exchanges have per-request discovery and budgets.
         let prior = users.dropLast()
         let count = min(prior.count, max(0, step?.historyCount ?? prior.count))
-        for i in prior.indices.suffix(count) {
-            let start = users[i], end = users[i + 1]
-            let depth = prior.count - i
-            let exchange = prefix[start..<end]
-            var retained = [String: String]()
-            var history = [StudioMessage]()
-            for var message in exchange {
-                if !message.calls.isEmpty {
-                    guard !visible.isEmpty else { continue }
-                    message.calls.removeAll { !ChatReplay.retains($0.name, live: depth == step?.liveCardDepth) }
-                    guard !message.calls.isEmpty else { continue }
-                    for call in message.calls { retained[call.id] = call.name }
-                    message.text = ""
-                } else if message.role == .tool, retained[message.resultFor ?? ""] == nil {
-                    continue
-                }
-                history.append(message)
-            }
-            if retained.isEmpty, let last = history.indices.last, history[last].role == .assistant {
-                let calls = exchange.flatMap(\.calls)
-                let cards = exchange.compactMap { result -> String? in
-                    guard let source = result.cardFallback,
-                          let call = calls.first(where: { $0.id == result.resultFor }) else { return nil }
-                    return source.text(call: call, result: result.text)
-                }
-                history[last].text = (cards + [history[last].text]).filter { !$0.isEmpty }.joined(separator: "\n")
-            }
-            // Match ContextMemory.historicalTurns. Without a retained tool or
-            // a textual card fallback there is no exchange to replay.
-            if let last = history.indices.last, history[last].role == .assistant,
-               history[last].generation?.source == .automatic, history[last].text.isEmpty {
-                guard !retained.isEmpty else { continue }
-                history[last].text = "Карточка показана."
-            }
-            let budget = ChatReplay.resultBudget(count: history.count(where: { $0.role == .tool }),
-                                                 brief: depth > (step?.briefBeforeDepth ?? Int.max))
-            for var message in history {
-                if message.role == .tool, let name = retained[message.resultFor ?? ""],
-                   !ToolGroup.web.toolNames.contains(name), name != "kiwix_search" {
-                    message.text = ChatReplay.excerpt(message.text, bytes: budget)
-                }
-                result.append(message)
+        var history = [[StudioMessage]]()
+        for i in prior.indices.reversed() {
+            guard history.count < count else { break }
+            let exchange = prefix[users[i]..<users[i + 1]]
+            if let replay = Self.replay(exchange, step: step, depth: prior.count - i, tools: !visible.isEmpty) {
+                history.append(replay)
             }
         }
+        result += history.reversed().joined()
         result += prefix[latest...]
         return result
+    }
+
+    private static func replay(_ exchange: ArraySlice<StudioMessage>, step: ChatGeneration?,
+                               depth: Int, tools: Bool) -> [StudioMessage]? {
+        guard let question = exchange.first, var answer = exchange.last,
+              answer.role == .assistant, answer.calls.isEmpty else { return Array(exchange) }
+        let source = Array(exchange.dropFirst().dropLast())
+        // Leave malformed edits visible to validation instead of dropping bad calls.
+        guard let turns = try? source.map({ try $0.turn() }) else { return Array(exchange) }
+        let calls = source.flatMap(\.calls)
+        var liveID: String?
+        if depth == step?.liveCardDepth {
+            let activations = calls.filter { $0.name == ToolSpec.activationName }
+            if let index = step?.liveActivationIndex {
+                if activations.indices.contains(index) { liveID = activations[index].id }
+            } else {
+                liveID = activations.last?.id
+            }
+        }
+        let completed = tools ? HistoryReplay.completed(turns, liveActivation: liveID,
+            keepListing: liveID != nil && step?.keepCardCatalog == true) : []
+        let cards = source.compactMap { result -> String? in
+            guard let fallback = result.cardFallback,
+                  let call = calls.first(where: { $0.id == result.resultFor }) else { return nil }
+            return fallback.text(call: call, result: result.text)
+        }
+        guard let history = HistoryReplay(question: question.text, answer: answer.text,
+            cardText: cards.joined(separator: "\n"), hasCard: answer.generation?.source == .automatic,
+            completed: completed, briefTools: depth > (step?.briefBeforeDepth ?? Int.max),
+            briefSearch: depth > (step?.briefSearchBeforeDepth ?? Int.max),
+            limit: step?.contextLimit ?? 4096) else { return nil }
+
+        var messages = [question]
+        for item in history.steps {
+            var message = source[item.index]
+            message.text = item.turn.text
+            if !message.calls.isEmpty {
+                let retained = Set(item.turn.calls.map(\.id))
+                message.calls.removeAll { !retained.contains($0.id) }
+            }
+            messages.append(message)
+        }
+        answer.text = history.text
+        messages.append(answer)
+        return messages
     }
 }

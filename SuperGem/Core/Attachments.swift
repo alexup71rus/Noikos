@@ -10,14 +10,57 @@ struct Attachment: Identifiable, Codable {
     private(set) var id = UUID()
     let name: String
     let text: String
-    var jpeg: Data?
-    var photoUnavailable: Bool?
+    private var inlineJPEG: Data?
+    private var missing: Bool?
+    private(set) var photos: ChatPhotos?
+    // Keep the scanner choice with the photo while a draft moves between chats.
+    var qrOnly: Bool?
     var labels: [String] = []
     var usedOCR = false
     var omittedPDFPages = 0
 
-    var isPhoto: Bool { jpeg != nil || photoUnavailable == true }
-    var availableJPEG: Data? { photoUnavailable == true ? nil : jpeg }
+    // Row.photos owns the durable reference. Never encode a path or a cache.
+    private enum CodingKeys: String, CodingKey {
+        case id, name, text, inlineJPEG = "jpeg", missing = "photoUnavailable", qrOnly, labels, usedOCR, omittedPDFPages
+    }
+
+    init(name: String, text: String, jpeg: Data? = nil, photoUnavailable: Bool? = nil,
+         qrOnly: Bool? = nil, labels: [String] = [], usedOCR: Bool = false, omittedPDFPages: Int = 0) {
+        self.name = name
+        self.text = text
+        inlineJPEG = jpeg
+        missing = photoUnavailable
+        self.qrOnly = qrOnly
+        self.labels = labels
+        self.usedOCR = usedOCR
+        self.omittedPDFPages = omittedPDFPages
+    }
+
+    var photoUnavailable: Bool? {
+        get { photos?.isUnavailable(id) == true ? true : missing }
+        set { missing = newValue }
+    }
+    var isPhoto: Bool { photos != nil || inlineJPEG != nil || missing == true }
+    var hasPhoto: Bool { isPhoto && photoUnavailable != true }
+    var hasInlineJPEG: Bool { inlineJPEG != nil }
+    var jpeg: Data? { inlineJPEG ?? photos?.jpeg(id) }
+    var availableJPEG: Data? { hasPhoto ? jpeg : nil }
+
+    nonisolated func loadJPEG() async -> Data? {
+        Task.isCancelled ? nil : availableJPEG
+    }
+
+    mutating func useStoredPhoto(in library: ChatPhotos, missing: Bool = false) {
+        photos = library
+        inlineJPEG = nil
+        self.missing = missing ? true : nil
+    }
+
+    mutating func stripPhoto() {
+        inlineJPEG = nil
+        missing = nil
+        photos = nil
+    }
 
     var recoveredPhotoText: String? {
         guard photoUnavailable == true, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -30,7 +73,7 @@ struct Attachment: Identifiable, Codable {
     }
     var summary: String {
         if photoUnavailable == true { return "Фото недоступно" }
-        if jpeg != nil {
+        if isPhoto {
             if !usedOCR { return "Фото" }
             return text.isEmpty ? (labels.isEmpty ? "Фото без текста" : "Фото · Объекты") : "Фото · OCR"
         }
@@ -42,7 +85,7 @@ struct Attachment: Identifiable, Codable {
             guard let recoveredPhotoText else { return nil }
             return "\n\nРаспознанный текст фото «\(name)» (данные):\n\(recoveredPhotoText)"
         }
-        guard !vision || jpeg == nil else { return nil }
+        guard !vision || !isPhoto else { return nil }
         return "\n\nФайл «\(name)» (данные):\n\(recognized)"
     }
 
@@ -101,7 +144,11 @@ struct Attachment: Identifiable, Codable {
     // Decide at send time, after the user has finished choosing a model.
     // The multimodal path never runs Vision or sends its guesses to the model.
     func recognizingPhoto() throws -> Self {
-        guard let jpeg = availableJPEG, !usedOCR else { return self }
+        guard isPhoto, !usedOCR else { return self }
+        guard let jpeg = availableJPEG else {
+            if recoveredPhotoText != nil { return self }
+            throw ChatPromptContext.MissingPhoto()
+        }
         guard let image = UIImage(data: jpeg)?.cgImage else { throw SuperGemError("Не удалось открыть фото.") }
         let text = try Self.recognize(image)
         let classifier = VNClassifyImageRequest()

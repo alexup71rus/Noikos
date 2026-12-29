@@ -213,8 +213,15 @@ struct StudioRecord: Codable, Equatable, Identifiable {
 
     func visibleTools(before index: Int, from specs: [ToolSpec]) -> [ToolSpec] {
         let byName = Dictionary(specs.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let generation = messages[index].generation
         return toolNames(before: index).compactMap { byName[$0] }.map {
-            StudioToolCatalog.declaration($0, for: messages[index].generation)
+            if $0.name == "mcp_list", generation?.mcpListingFromCalls == true,
+               let start = messages[..<index].lastIndex(where: { $0.role == .user }) {
+                let end = messages[index...].firstIndex { $0.role == .user } ?? messages.endIndex
+                let calls = messages[start..<end].flatMap(\.calls).compactMap { try? $0.toolCall() }
+                if let listing = ChatReplay.mcpListing(for: calls) { return listing }
+            }
+            return StudioToolCatalog.declaration($0, for: generation)
         }
     }
 

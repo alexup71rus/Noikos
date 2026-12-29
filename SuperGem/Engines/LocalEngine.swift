@@ -1286,7 +1286,7 @@ private final class VisionInput {
     init(prompt: String, images: [Data], projector: VisionProjector, cancellation: CancellationFlag) throws {
         self.projector = projector
         guard prompt.utf8.count <= 1024 * 1024 else { throw LocalEngineError.promptTooLong }
-        guard images.count <= 12 else { throw LocalEngineError.promptTooLong }
+        guard images.count <= LocalOptions.maxGGUFImages else { throw LocalEngineError.promptTooLong }
         var bitmaps: [OpaquePointer?] = []
         defer { bitmaps.forEach { mtmd_bitmap_free($0) } }
         for image in images {

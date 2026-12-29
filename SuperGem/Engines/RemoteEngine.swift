@@ -183,19 +183,13 @@ enum RemoteEngine {
         if response.mimeType == "application/json" {
             var data = Data()
             for try await byte in bytes {
-                guard data.count < 4_000_000 else { throw SuperGemError("Слишком большой ответ.") }
+                guard data.count < RemoteStream.maxResponseBytes else { throw SuperGemError("Слишком большой ответ.") }
                 data.append(byte)
             }
             try stream.accept(data, options: options, onText: onText)
             receivedEnd = true
         } else {
-            for try await line in bytes.lines {
-                try Task.checkCancellation()
-                guard line.hasPrefix("data:") else { continue }
-                let record = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if record == "[DONE]" { receivedEnd = true; break }
-                try stream.accept(Data(record.utf8), options: options, onText: onText)
-            }
+            receivedEnd = try await stream.readEvents(bytes, options: options, onText: onText)
         }
         try Task.checkCancellation()
         guard receivedEnd || stream.finished else { throw SuperGemError("Сервер прервал передачу ответа.") }
@@ -205,6 +199,7 @@ enum RemoteEngine {
 }
 
 struct RemoteStream {
+    static let maxResponseBytes = 4_000_000
     private struct PartialCall { var id = ""; var name = ""; var arguments = "" }
     private var calls: [Int: PartialCall] = [:]
     private var text = ""
@@ -214,13 +209,42 @@ struct RemoteStream {
     private var buffer = ""
     private var readingThought = false
     private var atStart = true
+    private var pendingOpeningTag = false
+
+    // Bound a single SSE line even if the server never sends a line break.
+    mutating func readEvents(_ bytes: URLSession.AsyncBytes, options: LocalOptions, onText: (String) -> Void) async throws -> Bool {
+        var line = [UInt8]()
+        func acceptLine() throws -> Bool {
+            try Task.checkCancellation()
+            guard line.starts(with: "data:".utf8) else { return false }
+            let record = String(decoding: line.dropFirst(5), as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            if record == "[DONE]" { return true }
+            try accept(Data(record.utf8), options: options, onText: onText)
+            return false
+        }
+        for try await byte in bytes {
+            if byte == 10 || byte == 13 {
+                if try acceptLine() { return true }
+                line.removeAll(keepingCapacity: true)
+            } else {
+                guard line.count < Self.maxResponseBytes else { throw SuperGemError("Слишком большой ответ.") }
+                line.append(byte)
+            }
+        }
+        return try acceptLine()
+    }
 
     // Only interpret a leading <think> block. Code examples in the answer are literal.
     private mutating func content(_ part: String, options: LocalOptions, onText: (String) -> Void) {
         buffer += part
         if atStart {
+            // Until a tag prefix arrives, only inspect the new whitespace.
+            if !pendingOpeningTag, part.allSatisfy(\.isWhitespace) { return }
             let beginning = buffer.drop(while: { $0.isWhitespace })
-            if beginning.count < 7, "<think>".hasPrefix(beginning) { return }
+            if beginning.count < 7, "<think>".hasPrefix(beginning) {
+                pendingOpeningTag = true
+                return
+            }
             atStart = false
             if beginning.hasPrefix("<think>") {
                 buffer = String(beginning.dropFirst(7))
@@ -251,7 +275,7 @@ struct RemoteStream {
     mutating func flush(options: LocalOptions, onText: (String) -> Void) {
         guard !buffer.isEmpty else { return }
         if readingThought { think(buffer, options) }
-        else { text += buffer; onText(buffer) }
+        else if !atStart || pendingOpeningTag { text += buffer; onText(buffer) }
         buffer = ""
     }
 
@@ -267,11 +291,18 @@ struct RemoteStream {
             finishReason = reason
         }
         guard let delta = (choice["delta"] ?? choice["message"]) as? Object else { return }
-        if let part = (delta["reasoning_content"] ?? delta["reasoning"]) as? String { think(part, options) }
-        if let fragment = delta["content"] as? String, !fragment.isEmpty {
+        let thought = (delta["reasoning_content"] ?? delta["reasoning"]) as? String ?? ""
+        let fragment = delta["content"] as? String ?? ""
+        // The leading tag parser can hold whitespace across many events.
+        // Count that buffer before accepting or publishing any part of this event.
+        guard text.utf8.count + reasoning.utf8.count + buffer.utf8.count
+                + thought.utf8.count + fragment.utf8.count < Self.maxResponseBytes else {
+            throw SuperGemError("Слишком большой ответ.")
+        }
+        think(thought, options)
+        if !fragment.isEmpty {
             content(fragment, options: options, onText: onText)
         }
-        guard text.utf8.count + reasoning.utf8.count < 4_000_000 else { throw SuperGemError("Слишком большой ответ.") }
         guard let rawCalls = delta["tool_calls"], !(rawCalls is NSNull) else { return }
         guard let toolCalls = rawCalls as? [Object] else { throw LocalEngineError.invalidToolCall }
         for (offset, record) in toolCalls.enumerated() {
@@ -304,7 +335,7 @@ struct RemoteStream {
             }
             return ToolCall(id: call.id, name: call.name, arguments: args)
         }
-        guard !text.isEmpty || !complete.isEmpty else { throw LocalEngineError.emptyReply }
+        guard !complete.isEmpty || text.contains(where: { !$0.isWhitespace }) else { throw LocalEngineError.emptyReply }
         return Reply(text: text, calls: complete, reasoning: reasoning)
     }
 }
