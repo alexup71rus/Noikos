@@ -160,6 +160,7 @@ enum RemoteEngine {
 
     static func send(_ request: URLRequest, configuration: URLSessionConfiguration, options: LocalOptions = .init(),
                      onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        try Task.checkCancellation()
         if request.url == OpenAIResponses.endpoint {
             return try await OpenAIResponses.send(request, configuration: configuration, options: options, onText: onText)
         }
@@ -168,15 +169,7 @@ enum RemoteEngine {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard 200..<300 ~= http.statusCode else {
-            if [400, 413, 422].contains(http.statusCode) {
-                var data = Data()
-                for try await byte in bytes.prefix(8192) { data.append(byte) }
-                let detail = String(decoding: data, as: UTF8.self).lowercased()
-                if http.statusCode == 413 || ["context_length_exceeded", "context length", "context window", "too many tokens", "prompt is too long"].contains(where: detail.contains) {
-                    throw LocalEngineError.promptTooLong
-                }
-            }
-            throw SuperGemError("Сервер вернул HTTP \(http.statusCode). Проверьте ключ, имя модели и поддержку включённых функций.")
+            throw try await RemoteFailure.http(http.statusCode, bytes: bytes)
         }
         var stream = RemoteStream()
         var receivedEnd = false
@@ -186,6 +179,7 @@ enum RemoteEngine {
                 guard data.count < RemoteStream.maxResponseBytes else { throw SuperGemError("Слишком большой ответ.") }
                 data.append(byte)
             }
+            try Task.checkCancellation()
             try stream.accept(data, options: options, onText: onText)
             receivedEnd = true
         } else {
@@ -194,7 +188,145 @@ enum RemoteEngine {
         try Task.checkCancellation()
         guard receivedEnd || stream.finished else { throw SuperGemError("Сервер прервал передачу ответа.") }
         stream.flush(options: options, onText: onText)
+        try Task.checkCancellation()
         return try stream.reply()
+    }
+}
+
+// Bound both the physical line and the aggregate data before appending either.
+struct RemoteEventReader {
+    static func isDone(_ event: Data) -> Bool {
+        let value = event.drop(while: { $0 == 32 || $0 == 9 })
+        return value.starts(with: "[DONE]".utf8) && value.dropFirst(6).allSatisfy { $0 == 32 || $0 == 9 }
+    }
+
+    private let limit: Int
+    private var line: [UInt8] = []
+    private var data = Data()
+    private var dataLines = 0
+    private var exhausted = false
+    private var firstLine = true
+    private var afterCR = false
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    mutating func next<Source: AsyncIteratorProtocol>(_ source: inout Source) async throws -> Data? where Source.Element == UInt8 {
+        try Task.checkCancellation()
+        if exhausted { return takeData() }
+        var byteCount = 0
+        while let byte = try await source.next() {
+            byteCount += 1
+            if byteCount.isMultiple(of: 4096) { try Task.checkCancellation() }
+            let skip = afterCR && byte == 10
+            afterCR = byte == 13
+            if skip { continue }
+            if byte == 10 || byte == 13 {
+                if let event = try finishLine() {
+                    try Task.checkCancellation()
+                    return event
+                }
+            } else {
+                guard line.count < limit else { throw SuperGemError("Слишком большой ответ.") }
+                line.append(byte)
+            }
+        }
+        try Task.checkCancellation()
+        // Some providers close immediately after their final data line.
+        exhausted = true
+        if !line.isEmpty, let previous = try finishLine() { return previous }
+        return takeData()
+    }
+
+    private mutating func finishLine() throws -> Data? {
+        let content = firstLine && line.starts(with: [0xEF, 0xBB, 0xBF]) ? line.dropFirst(3) : line[...]
+        firstLine = false
+        defer { line.removeAll(keepingCapacity: true) }
+        if content.isEmpty { return takeData() }
+        guard content.starts(with: "data:".utf8) || content.elementsEqual("data".utf8) else { return nil }
+        let field = content.dropFirst(5)
+        let value = field.first == 32 ? field.dropFirst() : field
+        // Some compatible servers omit the blank separator. Split only a
+        // complete single-line object. Never reparse a growing multiline event.
+        var previous: Data?
+        if dataLines == 1, let start = value.first(where: { $0 != 32 && $0 != 9 }),
+           start == 123 || start == 91, (try? JSONSerialization.jsonObject(with: data)) is RemoteEngine.Object {
+            previous = takeData()
+        }
+        guard data.count + (dataLines > 0 ? 1 : 0) + value.count <= limit else {
+            throw SuperGemError("Слишком большой ответ.")
+        }
+        if dataLines > 0 { data.append(10) }
+        data.append(contentsOf: value)
+        dataLines += 1
+        return previous
+    }
+
+    private mutating func takeData() -> Data? {
+        let event = data
+        data = Data()
+        dataLines = 0
+        return event.isEmpty ? nil : event
+    }
+}
+
+enum RemoteFailure {
+    static func http(_ status: Int, bytes: URLSession.AsyncBytes) async throws -> Error {
+        var data = Data()
+        if [400, 422, 429].contains(status) {
+            for try await byte in bytes.prefix(8192) { data.append(byte) }
+        }
+        try Task.checkCancellation()
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? RemoteEngine.Object
+        let error = body?["error"] as? RemoteEngine.Object ?? body ?? [:]
+        let message = (error["message"] as? String) ?? String(decoding: data, as: UTF8.self)
+        return response(error, status: status, message: message)
+    }
+
+    static func response(_ error: RemoteEngine.Object, status: Int? = nil, message: String? = nil) -> Error {
+        let codes = [error["code"], error["type"]].compactMap { ($0 as? String)?.lowercased() }
+        let detail = (message ?? error["message"] as? String ?? "").lowercased()
+
+        if let status, (500...599).contains(status) {
+            return SuperGemError("Сервер временно недоступен (HTTP \(status)). Повторите запрос позже.")
+        }
+        switch status {
+        case 401: return SuperGemError("Сервер отклонил ключ API. Проверьте ключ в настройках подключения.")
+        case 403: return SuperGemError("Сервер запретил доступ. Проверьте права ключа API и доступ к модели.")
+        case 404: return SuperGemError("Сервер не нашёл модель или метод API. Проверьте адрес сервера и название модели.")
+        default: break
+        }
+        if status == 413 || ((status == nil || status == 400 || status == 422) &&
+            (codes.contains("context_length_exceeded") || ["context_length_exceeded", "context length", "context window",
+                                                           "too many tokens", "prompt is too long"].contains(where: detail.contains))) {
+            return LocalEngineError.promptTooLong
+        }
+        let quotaCodes = ["insufficient_quota", "quota_exceeded", "billing_hard_limit_reached", "billing_not_active",
+                          "insufficient_balance", "credit_balance_too_low", "payment_required"]
+        let rateLimited = codes.contains("rate_limit_exceeded") || codes.contains("rate_limit_error")
+        if status == 402 || codes.contains(where: quotaCodes.contains) || (status == 429 && !rateLimited &&
+            ["exceeded your current quota", "insufficient quota", "billing hard limit", "insufficient balance"].contains(where: detail.contains)) {
+            return SuperGemError("Квота API исчерпана или требуется оплата. Проверьте баланс и лимиты в кабинете провайдера.")
+        }
+        if status == 429 || rateLimited {
+            return SuperGemError("Сервер ограничил частоту запросов. Подождите и повторите запрос.")
+        }
+        if let status {
+            if status == 400 || status == 422 {
+                return SuperGemError("Сервер отклонил запрос (HTTP \(status)). Проверьте, поддерживает ли модель выбранные функции и параметры.")
+            }
+            return SuperGemError("Сервер вернул HTTP \(status). Проверьте адрес подключения и повторите запрос.")
+        }
+        switch codes.first(where: { ["invalid_api_key", "authentication_error", "permission_denied", "model_not_found",
+                                     "server_error", "service_unavailable", "overloaded_error"].contains($0) }) {
+        case "invalid_api_key", "authentication_error": return response([:], status: 401)
+        case "permission_denied": return response([:], status: 403)
+        case "model_not_found": return response([:], status: 404)
+        case "server_error", "service_unavailable", "overloaded_error":
+            return SuperGemError("Сервер временно недоступен. Повторите запрос позже.")
+        default: return SuperGemError("Провайдер прервал ответ с ошибкой. Повторите запрос.")
+        }
     }
 }
 
@@ -211,27 +343,14 @@ struct RemoteStream {
     private var atStart = true
     private var pendingOpeningTag = false
 
-    // Bound a single SSE line even if the server never sends a line break.
     mutating func readEvents(_ bytes: URLSession.AsyncBytes, options: LocalOptions, onText: (String) -> Void) async throws -> Bool {
-        var line = [UInt8]()
-        func acceptLine() throws -> Bool {
-            try Task.checkCancellation()
-            guard line.starts(with: "data:".utf8) else { return false }
-            let record = String(decoding: line.dropFirst(5), as: UTF8.self).trimmingCharacters(in: .whitespaces)
-            if record == "[DONE]" { return true }
-            try accept(Data(record.utf8), options: options, onText: onText)
-            return false
+        var source = bytes.makeAsyncIterator()
+        var events = RemoteEventReader(limit: Self.maxResponseBytes)
+        while let record = try await events.next(&source) {
+            if RemoteEventReader.isDone(record) { return true }
+            try accept(record, options: options, onText: onText)
         }
-        for try await byte in bytes {
-            if byte == 10 || byte == 13 {
-                if try acceptLine() { return true }
-                line.removeAll(keepingCapacity: true)
-            } else {
-                guard line.count < Self.maxResponseBytes else { throw SuperGemError("Слишком большой ответ.") }
-                line.append(byte)
-            }
-        }
-        return try acceptLine()
+        return false
     }
 
     // Only interpret a leading <think> block. Code examples in the answer are literal.
@@ -281,8 +400,12 @@ struct RemoteStream {
 
     mutating func accept(_ data: Data, options: LocalOptions = .init(), onText: (String) -> Void) throws {
         typealias Object = RemoteEngine.Object
-        guard let event = try JSONSerialization.jsonObject(with: data) as? Object,
-              event["error"] == nil else { throw SuperGemError("Провайдер прервал ответ с ошибкой.") }
+        guard let event = (try? JSONSerialization.jsonObject(with: data)) as? Object else {
+            throw SuperGemError("Сервер вернул некорректное событие.")
+        }
+        if let error = event["error"], !(error is NSNull) {
+            throw RemoteFailure.response(error as? Object ?? event)
+        }
         if let usage = event["usage"] as? Object, let count = usage["total_tokens"] as? Int, count > 0 {
             options.onUsage(count)
         }
@@ -307,19 +430,24 @@ struct RemoteStream {
         guard let toolCalls = rawCalls as? [Object] else { throw LocalEngineError.invalidToolCall }
         for (offset, record) in toolCalls.enumerated() {
             let index = record["index"] as? Int ?? offset
+            let sizeError = SuperGemError("Слишком большой запрос инструмента.")
+            guard (0..<12).contains(index) else { throw sizeError }
             var call = calls[index] ?? PartialCall()
             if let id = record["id"] as? String, !id.isEmpty {
                 guard call.id.isEmpty || call.id == id else { throw LocalEngineError.invalidToolCall }
+                guard id.utf8.count < 300_000 else { throw sizeError }
                 call.id = id
             }
             if let function = record["function"] as? Object {
-                call.name += function["name"] as? String ?? ""
+                let name = function["name"] as? String ?? ""
+                guard call.name.utf8.count + name.utf8.count < 300_000 else { throw sizeError }
+                call.name += name
                 if let arguments = function["arguments"], !(arguments is NSNull) {
                     guard let fragment = arguments as? String else { throw LocalEngineError.invalidToolCall }
+                    guard call.arguments.utf8.count + fragment.utf8.count < 300_000 else { throw sizeError }
                     call.arguments += fragment
                 }
             }
-            guard call.arguments.utf8.count < 300_000, index >= 0, index < 12 else { throw SuperGemError("Слишком большой запрос инструмента.") }
             calls[index] = call
         }
     }

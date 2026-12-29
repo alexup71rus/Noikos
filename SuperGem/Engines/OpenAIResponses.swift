@@ -141,20 +141,13 @@ enum OpenAIResponses {
     static func send(_ request: URLRequest, configuration: URLSessionConfiguration, options: LocalOptions,
                      onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
         guard request.url == endpoint else { throw URLError(.unsupportedURL) }
+        try Task.checkCancellation()
         let session = URLSession(configuration: configuration, delegate: ToolNoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard 200..<300 ~= http.statusCode else {
-            if http.statusCode == 413 { throw LocalEngineError.promptTooLong }
-            if [400, 422].contains(http.statusCode) {
-                var data = Data()
-                for try await byte in bytes.prefix(8192) { data.append(byte) }
-                if let error = jsonObject(data)?["error"] as? Object, contextOverflow(error) {
-                    throw LocalEngineError.promptTooLong
-                }
-            }
-            throw SuperGemError("OpenAI вернул HTTP \(http.statusCode). Проверьте ключ, имя модели и настройки.")
+            throw try await RemoteFailure.http(http.statusCode, bytes: bytes)
         }
 
         if response.mimeType == "application/json" {
@@ -164,17 +157,18 @@ enum OpenAIResponses {
                 data.append(byte)
             }
             try Task.checkCancellation()
-            return try complete(data, options: options, onText: onText)
+            let reply = try complete(data, options: options, onText: onText)
+            try Task.checkCancellation()
+            return reply
         }
 
         var stream = Stream()
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            guard line.hasPrefix("data:") else { continue }
-            let record = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if record == "[DONE]" { break }
-            guard record.utf8.count < maxResponseBytes else { throw SuperGemError("Слишком большой ответ.") }
-            if let reply = try stream.accept(Data(record.utf8), options: options, onText: onText) {
+        var source = bytes.makeAsyncIterator()
+        var events = RemoteEventReader(limit: maxResponseBytes)
+        while let record = try await events.next(&source) {
+            if RemoteEventReader.isDone(record) { break }
+            if let reply = try stream.accept(record, options: options, onText: onText) {
+                try Task.checkCancellation()
                 return reply
             }
         }
@@ -206,7 +200,7 @@ enum OpenAIResponses {
                 }
                 return try decode(response, streamedText: streamedText, options: options, onText: onText)
             case "error":
-                throw providerFailure(event["error"] as? Object ?? event)
+                throw RemoteFailure.response(event["error"] as? Object ?? event)
             default:
                 // The terminal response contains the authoritative output items,
                 // including complete function arguments and encrypted reasoning.
@@ -228,7 +222,7 @@ enum OpenAIResponses {
            let count = value as? Int, count >= 0 {
             options.onOutputTokens(count)
         }
-        if let error = response["error"] as? Object { throw providerFailure(error) }
+        if let error = response["error"] as? Object { throw RemoteFailure.response(error) }
         if let total = usage?["total_tokens"] as? Int, total > 0 {
             options.onUsage(total)
         }
@@ -242,7 +236,7 @@ enum OpenAIResponses {
             if reason == "max_output_tokens" { throw LocalEngineError.outputLimitReached }
             throw SuperGemError("OpenAI вернул неполный ответ.")
         }
-        guard response["status"] as? String == "completed" else { throw providerFailure([:]) }
+        guard response["status"] as? String == "completed" else { throw RemoteFailure.response([:]) }
         let refused = contents(of: items).contains { $0["type"] as? String == "refusal" }
         let calls = refused ? [] : try functionCalls(in: items)
         guard !text.isEmpty || !calls.isEmpty else { throw LocalEngineError.emptyReply }
@@ -293,16 +287,5 @@ enum OpenAIResponses {
 
     private static func jsonObject(_ data: Data) -> Object? {
         (try? JSONSerialization.jsonObject(with: data)) as? Object
-    }
-
-    private static func contextOverflow(_ error: Object) -> Bool {
-        if error["code"] as? String == "context_length_exceeded" { return true }
-        let message = (error["message"] as? String)?.lowercased() ?? ""
-        return ["context length", "context window", "prompt is too long"].contains(where: message.contains)
-    }
-
-    private static func providerFailure(_ error: Object) -> Error {
-        if contextOverflow(error) { return LocalEngineError.promptTooLong }
-        return SuperGemError("OpenAI прервал ответ с ошибкой.")
     }
 }

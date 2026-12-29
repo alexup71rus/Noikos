@@ -49,6 +49,7 @@ struct ModelAsset: Sendable {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         return hasValidSHA256 && self.sha256 == sha256.lowercased() && self.size == size
             && path.lowercased().hasSuffix("." + format.rawValue) && !path.contains("\\")
+            && path.rangeOfCharacter(from: .controlCharacters) == nil
             && components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
@@ -510,20 +511,25 @@ enum HuggingFace {
     }
 
     fileprivate static func relocatedAsset(_ asset: ModelAsset, configuration: URLSessionConfiguration) async throws -> ModelAsset? {
-        let url = URL(string: "https://huggingface.co/api/models")!.appending(path: asset.repo)
-            .appending(path: "revision/main").appending(queryItems: [.init(name: "blobs", value: "true")])
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let metadata = try await fetch(Metadata.self, from: url, session: session)
-        guard let path = matchingPath(for: asset, in: metadata, excluding: asset.file) else { return nil }
+        let metadata = try await mainMetadata(asset.repo, session: session)
+        guard let path = matchingPath(for: asset, among: metadata.siblings, excluding: asset.file) else { return nil }
         return ModelAsset(repo: asset.repo, file: path, size: asset.size, sha256: asset.sha256)
     }
 
-    private static func matchingPath(for asset: ModelAsset, in metadata: Metadata, excluding: String? = nil) -> String? {
-        metadata.siblings.first { entry in
+    private static func matchingPath(for asset: ModelAsset, among entries: [Metadata.Entry], excluding: String? = nil) -> String? {
+        let paths = entries.lazy.filter { entry in
             guard entry.rfilename != excluding, let lfs = entry.lfs, lfs.isValid else { return false }
             return asset.matches(file: entry.rfilename, size: lfs.size, sha256: lfs.sha256)
-        }?.rfilename
+        }.map(\.rfilename)
+        return paths.first(where: { $0 == asset.file }) ?? paths.first
+    }
+
+    private static func mainMetadata(_ repository: String, session: URLSession) async throws -> Metadata {
+        let url = URL(string: "https://huggingface.co/api/models")!.appending(path: repository)
+            .appending(path: "revision/main").appending(queryItems: [.init(name: "blobs", value: "true")])
+        return try await fetch(Metadata.self, from: url, session: session)
     }
 
     static func search(_ query: String, session: URLSession = .shared) async throws -> [String] {
@@ -548,9 +554,7 @@ enum HuggingFace {
     }
 
     static func files(_ repository: String, session: URLSession = .shared) async throws -> [ModelFile] {
-        let url = URL(string: "https://huggingface.co/api/models")!.appending(path: repository)
-            .appending(queryItems: [.init(name: "blobs", value: "true")])
-        let metadata = try await fetch(Metadata.self, from: url, session: session)
+        let metadata = try await mainMetadata(repository, session: session)
         let candidates = metadata.siblings.filter { entry in
             let name = entry.rfilename.lowercased()
             return name.hasSuffix(".gguf") && !name.contains("-of-") && !name.contains("lora")
@@ -568,9 +572,9 @@ enum HuggingFace {
             if var known = ModelFile.knownModels.first(where: { $0.sha256 == lfs.sha256.lowercased() }) {
                 guard !known.isLiteRT else { return nil }
                 if known.repo.caseInsensitiveCompare(repository) == .orderedSame,
-                   known.weight.matches(file: entry.rfilename, size: lfs.size, sha256: lfs.sha256) {
-                    known.file = entry.rfilename
-                    if let asset = known.projection, let path = matchingPath(for: asset, in: metadata) {
+                   let path = matchingPath(for: known.weight, among: candidates) {
+                    known.file = path
+                    if let asset = known.projection, let path = matchingPath(for: asset, among: metadata.siblings) {
                         known.projector?.file = path
                     }
                 }
@@ -1325,10 +1329,14 @@ final class ModelCatalog: ObservableObject {
             var committing = false
             defer {
                 if isCancelling {
-                    do { try staging.discard(model) }
-                    catch { self.error = error.localizedDescription }
+                    do { try discardPartial(model, protecting: nil) }
+                    catch {
+                        updatePaused(model)
+                        self.error = error.localizedDescription
+                    }
+                } else {
+                    updatePaused(model)
                 }
-                updatePaused(model)
                 downloading = nil
                 transfer = nil
                 transferID = nil
@@ -1406,11 +1414,16 @@ final class ModelCatalog: ObservableObject {
     }
 
     func deletePartial(_ model: ModelFile) {
-        guard downloading?.id != model.id else { return }
+        guard downloading?.id != model.id, let item = paused.first(where: { $0.id == model.id }) else { return }
         do {
-            try staging.discard(model)
-            updatePaused(model)
+            try discardPartial(item.model, protecting: downloading)
         } catch { self.error = error.localizedDescription }
+    }
+
+    private func discardPartial(_ model: ModelFile, protecting activeDownload: ModelFile?) throws {
+        try staging.discard(model)
+        updatePaused(model)
+        try removeUnusedProjector(of: model, protecting: activeDownload)
     }
 
     private func updatePaused(_ model: ModelFile) {
@@ -1425,16 +1438,20 @@ final class ModelCatalog: ObservableObject {
         do {
             try FileManager.default.removeItem(at: model.weight.localURL(in: directory))
             installed.removeAll { $0.id == model.id }
-            if let projection = model.projection, projection.hasValidSHA256,
-               !installed.contains(where: { $0.projector?.sha256 == projection.sha256 }),
-               FileManager.default.fileExists(atPath: projection.localURL(in: directory).path) {
-                try FileManager.default.removeItem(at: projection.localURL(in: directory))
-            }
+            try removeUnusedProjector(of: model)
             if model.isLiteRT { try removeLiteRTCache(for: model) }
         } catch { self.error = error.localizedDescription }
         if selection == model.id && current == nil { selection = installed.first?.id ?? "" }
         save()
         refreshCapabilities()
+    }
+
+    private func removeUnusedProjector(of model: ModelFile, protecting activeDownload: ModelFile? = nil) throws {
+        guard let projection = model.projection, projection.isInstalled(in: directory) else { return }
+        let references = installed + paused.map(\.model) + [activeDownload].compactMap { $0 }
+        guard !references.flatMap(\.assets).contains(where: { $0.sha256 == projection.sha256 && $0.format == projection.format })
+        else { return }
+        try FileManager.default.removeItem(at: projection.localURL(in: directory))
     }
 
     func removeAllModels() {

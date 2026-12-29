@@ -3,6 +3,22 @@ import UIKit
 @testable import SuperGem
 
 final class ToolRecoveryTests: XCTestCase {
+    @MainActor func testSearchResultSurvivesOutputLimitForOrdinaryFollowUp() async throws {
+        let engine = ToolRecoveryFixture([
+            .call("fact_search", ["query": "музей"]), .call("web_search", ["query": "часы работы музея"]),
+            .limited("По расписанию"), .text("В 17 часов.")
+        ])
+        let chat = try await submit("Найди расписание музея", followUps: ["Во сколько вход?"], approve: true,
+                                    search: .museum, engine: engine)
+        let requests = await engine.requests
+        let followUp = try XCTUnwrap(requests.last)
+        XCTAssertEqual(chat.items[1].interruption, .outputLimit)
+        XCTAssertEqual(followUp.resultIDs, followUp.callBatches.flatMap { $0 })
+        XCTAssertEqual(followUp.results.count, 1)
+        XCTAssertTrue(followUp.results.first?.contains("Вход в зал в 17 часов.") == true)
+        XCTAssertTrue(followUp.messages.contains { $0.contains("По расписанию") })
+    }
+
     @MainActor func testKeylessWebSearchInChat() async throws {
         let query = "рецепт хлеба"
         let engine = ToolRecoveryFixture([.call("web_search", ["query": query]), .text("Готово.")])

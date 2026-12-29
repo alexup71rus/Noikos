@@ -72,10 +72,11 @@ extension ContextMemory {
             let writes = failed ? answer.completedWriteIDs : []
             var retainedIDs: Set<String>?
             if failed {
-                // Never re-send private lookups, attachments or an unapproved proposal
-                // from an interrupted request. Keep receipts for confirmed writes.
+                // A length limit cuts the answer short, but completed searches
+                // remain useful. Do not replay private reads or a cancelled lookup.
                 var ids = writes
-                if !interrupted && (!answer.sources.isEmpty || !answer.references.isEmpty) {
+                if !interrupted || answer.interruption == .outputLimit,
+                   !answer.hasUnconfirmedWrite, !answer.sources.isEmpty || !answer.references.isEmpty {
                     ids.formUnion(Self.searchCallIDs(answer.toolTurns))
                 }
                 retainedIDs = ids
