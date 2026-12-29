@@ -51,13 +51,42 @@ Scripts/quality.sh --compare .build/before.json .build/after.json
 - Для длинных диалогов отдельно считается успех после сжатия. Время измеряется от начала генерации до первого непустого фрагмента текста. Вызовы без текста исключены из медианы. Скорость равна суммарному числу выходных токенов, делённому на длительность запросов с известным числом токенов. Для облака учитывается сетевая задержка. Паузы между запросами исключены.
 - Пик RSS относится к процессу проверки на Mac за весь запуск. Память сервера и iPhone по нему оценить нельзя.
 
-### Остальные проверки
+### Тесты iOS
 
-Для проверки остановки на лимите и продолжения ответа на Mac запустите `Scripts/local-smoke.sh --output-limit /путь/к/модели.gguf`. Проверка также сверяет ответ при точном совпадении последнего токена с концом генерации.
+Обычный прогон в Xcode через **Product → Test** работает на чистом симуляторе. Устанавливать модели, адаптеры и архивы Kiwix для него не нужно.
 
-Тесты iOS запускаются через Product → Test. Тесты стартовых примеров обращаются к Банку России и Open-Meteo. Тесты с реальными весами пропускаются, если соответствующие модели не загружены на выбранное устройство. Для проверки пары файлов на Mac запустите `Scripts/local-smoke.sh /путь/к/модели.gguf /путь/к/mmproj.gguf`. Дополнительные проверки выполняют `Scripts/markdown-smoke.sh`, `Scripts/skills-smoke.sh`, `Scripts/local-smoke.sh` и `Scripts/local-smoke.sh /путь/к/LFM2.5-1.2B-Instruct-Q4_K_M.gguf`.
+Для отдельной проверки на устройстве выберите один метод из [IntegrationTests.swift](../Tests/IntegrationTests.swift). Укажите идентификатор устройства, включите `SUPERGEM_INTEGRATION` и передайте имя метода через `-only-testing`. Если нужных файлов нет, выбранный тест завершится с ошибкой.
 
-Проверка поиска на Mac — `Scripts/kiwix-smoke.sh`. Скрипт использует небольшие тестовые архивы openZIM. Путь к русскому `wikipedia_ru_top_mini_2026-10.zim` можно передать первым аргументом для дополнительных проверок. Этот выпуск нужен для интеграционных тестов чата Kiwix с LFM3-VL и Gemma 4 E2B и E4B.
+```sh
+xcodebuild test -project SuperGem.xcodeproj -scheme SuperGem -configuration Debug \
+  -destination "platform=iOS,id=$DEVICE_ID" \
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) SUPERGEM_INTEGRATION' \
+  -only-testing:SuperGemTests/IntegrationTests/testQwenReusesPrefixAfterToolExchange
+```
+
+| Сценарий | Что подготовить в тестовой установке |
+| --- | --- |
+| Кэш после вызова инструмента | Qwen 3.5 из каталога |
+| Автосжатие истории | LFM3-VL с модулем зрения |
+| Загрузка адаптера Studio | LFM3-VL и адаптер для этих весов в `Library/Caches/StudioCheck.gguf` |
+| Изображение или восстановление после переполнения контекста | Gemma 4 LiteRT |
+| Импорт, поиск и викторина Kiwix | Копия `.build/kiwix-smoke/climate.zim` в `Library/Caches/climate.zim` |
+
+Для Kiwix подходит и симулятор. Сначала установите приложение обычным прогоном и подготовьте тестовые архивы командой `Scripts/kiwix-smoke.sh`. На запущенном симуляторе скопируйте архив в контейнер тестовой установки. Подставьте её Bundle ID и идентификатор симулятора.
+
+```sh
+data=$(xcrun simctl get_app_container "$SIMULATOR_ID" "$BUNDLE_ID" data) &&
+  cp .build/kiwix-smoke/climate.zim "$data/Library/Caches/climate.zim"
+```
+
+В команде `xcodebuild` укажите `-destination "platform=iOS Simulator,id=$SIMULATOR_ID"` и `-only-testing:SuperGemTests/IntegrationTests/testKiwixImportSearchAndQuiz`.
+
+### Дополнительные проверки на Mac
+
+- `Scripts/local-smoke.sh --output-limit /путь/к/модели.gguf` проверяет остановку на лимите, продолжение ответа и случай, когда последний токен совпадает с концом генерации.
+- `Scripts/local-smoke.sh /путь/к/модели.gguf /путь/к/mmproj.gguf` проверяет пару весов и модуля зрения. Для одной текстовой модели укажите только путь к GGUF.
+- `Scripts/kiwix-smoke.sh` использует небольшие тестовые архивы openZIM. Путь к русскому `wikipedia_ru_top_mini_2026-10.zim` можно передать первым аргументом для дополнительных проверок поиска.
+- `Scripts/markdown-smoke.sh`, `Scripts/skills-smoke.sh` и `Scripts/local-smoke.sh` запускают проверки без установленных моделей.
 
 ## Лицензия
 

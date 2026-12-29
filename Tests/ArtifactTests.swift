@@ -387,16 +387,4 @@ final class ArtifactTests: XCTestCase {
         }
         XCTAssertNotNil(QuizDeck.make(articles: []).notice)
     }
-
-    @MainActor func testQuizFromInstalledWikipedia() async throws {
-        let store = KiwixStore.shared
-        guard store.archives.contains(where: { $0.enabled && $0.book?.language.hasPrefix("ru") == true }) else {
-            throw XCTSkip("Требуется установленная русская энциклопедия.")
-        }
-        let random = try await store.quiz(topic: "")
-        XCTAssertGreaterThanOrEqual(random.questions.count, 2, random.notice ?? "")
-        let deck = try await store.quiz(topic: "Байкал, Ладожское озеро, Каспийское море")
-        XCTAssertTrue(deck.questions.contains { $0.source.contains("Байкал") }, deck.notice ?? "")
-        XCTAssertTrue(deck.questions.allSatisfy { $0.options.indices.contains($0.correctIndex) && !$0.source.isEmpty })
-    }
 }

@@ -1,58 +1,10 @@
 import XCTest
-import UIKit
 import Combine
 import CryptoKit
 @testable import SuperGem
 
 final class GenerationTests: XCTestCase {
     #if canImport(llama)
-    // Optional local integration fixture. Do not fetch weights or read the user's chats for a test.
-    @MainActor func testStudioAdapterInstalledLFM3() async throws {
-        let incoming = URL.cachesDirectory.appendingPathComponent("StudioCheck.gguf")
-        guard FileManager.default.fileExists(atPath: incoming.path) else {
-            throw XCTSkip("Export a Studio test adapter for the featured LFM3 to Caches/StudioCheck.gguf.")
-        }
-        let name = UUID().uuidString
-        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
-        defer { settings.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: directory) }
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 })
-        settings.set(model.id, forKey: "selectedModel")
-        settings.set(false, forKey: "chat.tools")
-        let catalog = ModelCatalog(defaults: settings)
-        for _ in 0..<200 where catalog.checkingModel { try await Task.sleep(for: .milliseconds(50)) }
-        let fixture = ContextFixture()
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: directory.appendingPathComponent("Skills"),
-                                                                    defaults: settings),
-                               hub: ToolHub(defaults: settings), engine: fixture, defaults: settings,
-                               studioAdapterDirectory: directory)
-        let data = try Data(contentsOf: incoming)
-        let checksum = digest(data)
-        let filename = model.sha256 + "." + checksum + ".gguf"
-        let adapterURL = directory.appendingPathComponent(filename)
-        try data.write(to: adapterURL, options: .atomic)
-        try await waitForStudioAdapters(chat, ids: [filename])
-        XCTAssertNil(chat.selectedStudioAdapter)
-        chat.selectStudioAdapter(filename)
-        chat.updateStudioAdapter(filename, strength: 0.75)
-        chat.draft = name
-        chat.send()
-        for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(25)) }
-        let recorded = await fixture.requests.first?.adapter
-        let active = try XCTUnwrap(recorded)
-        XCTAssertEqual(active, .init(url: adapterURL, scale: 0.75, expectedSHA256: checksum))
-        let engine = LocalEngine()
-        do {
-            _ = try await engine.generate(file: model.localURL, family: .lfm3,
-                                          messages: [.init(role: "user", text: name)], tools: [], thinking: false,
-                                          options: .init(temperature: 0, maxOutputTokens: 16, adapter: active),
-                                          onText: { _ in })
-        } catch LocalEngineError.outputLimitReached {
-            // Generation exercised the installed adapter despite the short smoke-test budget.
-        }
-        await engine.unload()
-    }
-
     @MainActor func testStudioAdapterLibraryFollowsUSBWritesAndExactModelSelection() async throws {
         let suite = UUID().uuidString
         let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -823,10 +775,14 @@ final class GenerationTests: XCTestCase {
             (3, Turn(role: "assistant", text: answer))
         ]
         let memory = try await ContextMemory().compressed(history: history, limit: 4096) { turns in
-            XCTAssertFalse(turns.last!.text.contains("Source material"))
+            XCTAssertFalse(try XCTUnwrap(turns.last).text.contains("Source material"))
             return "Пользователь получил давний ответ."
         }
         XCTAssertEqual(memory.start, 2)
+        let next = Turn(role: "user", text: "Переведи свой ответ на русский")
+        let prompt = memory.prompt(system: "", history: history.filter { $0.0 >= memory.start }, current: [next])
+        XCTAssertEqual(prompt.suffix(2).map(\.text), [answer, next.text])
+        XCTAssertEqual(prompt.filter { $0.role == "user" }.map(\.text), ["Напиши статью", next.text])
         let fallback = try await memory.compressed(history: Array(history.suffix(2)), limit: 4096) { _ in
             "Пользователь получил статью."
         }
@@ -863,92 +819,6 @@ final class GenerationTests: XCTestCase {
         XCTAssertFalse(chat.availableTools.contains { $0.name == "exchange_rates" })
         XCTAssertEqual(chat.draft, ChatExample.game("Береговые огни"))
         XCTAssertTrue(chat.items.isEmpty)
-    }
-
-    private func visionModel(_ family: ModelFamily, variant: String?) throws -> ModelFile {
-        try XCTUnwrap(ModelFile.featured.first { model in
-            model.family == family && model.projector != nil && (variant.map { model.file.contains($0) } ?? true)
-        })
-    }
-
-    @MainActor func testLFM3Vision() async throws { try await verifyVision(.lfm3) }
-    @MainActor func testGemma4Vision() async throws { try await verifyVision(.gemma4, variant: "E2B") }
-
-    @MainActor func testGemma4E4BVision() async throws { try await verifyVision(.gemma4, variant: "E4B") }
-
-    private func liteRTModel(_ variant: String) throws -> ModelFile {
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.isLiteRT && $0.file.contains(variant) })
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title).") }
-        return model
-    }
-
-    @MainActor func testLiteRTE2BVision() async throws { try await verifyVision(liteRTModel("E2B")) }
-    @MainActor func testLiteRTE4BVision() async throws { try await verifyVision(liteRTModel("E4B")) }
-
-    @MainActor private func verifyVision(_ family: ModelFamily, variant: String? = nil) async throws {
-        try await verifyVision(visionModel(family, variant: variant))
-    }
-
-    @MainActor private func verifyVision(_ model: ModelFile) async throws {
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title) с модулем зрения.") }
-        let family = model.family
-        let projector = model.projectorURL
-        if let projector {
-            let features = try ModelMetadata.capabilities(weight: model.localURL, projector: projector)
-            XCTAssertEqual(features.thinking, .toggle)
-            XCTAssertTrue(features.vision)
-            XCTAssertEqual(features.defaultTemperature, family == .lfm3 ? 0.1 : 1)
-        } else {
-            XCTAssertTrue(model.isLiteRT)
-        }
-        print("Memory budget (MiB)", os_proc_available_memory() / 1048576, "RAM", ProcessInfo.processInfo.physicalMemory / 1048576)
-        let engine = OnDeviceEngine()
-        let size = CGSize(width: 336, height: 336)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        for (color, expected) in [(UIColor.red, "red"), (.blue, "blue")] {
-            let image = renderer.image { c in
-                UIColor.white.setFill()
-                c.fill(CGRect(origin: .zero, size: size))
-                color.setFill()
-                c.cgContext.fillEllipse(in: CGRect(x: 24, y: 24, width: 288, height: 288))
-            }
-            let attachment = try Attachment.photo(try XCTUnwrap(image.jpegData(compressionQuality: 0.9)), name: "test.jpg")
-            XCTAssertTrue(attachment.recognized.isEmpty)
-            let prompt = "What color is the circle? Answer in one English word."
-            let request = ChatItem(user: true, text: prompt, attachments: [attachment]).turn(vision: true)
-            XCTAssertEqual(request.images.count, 1)
-            XCTAssertEqual(request.text, prompt)
-            let answer = try await engine.generate(file: model.localURL, family: family, messages: [request], tools: [],
-                thinking: false, forceTool: false, options: .init(temperature: 0, projector: projector, maxOutputTokens: 64), onText: { _ in })
-            print("Circle", model.title, expected, answer.text.prefix(50))
-            XCTAssertTrue(answer.text.localizedCaseInsensitiveContains(expected), answer.text)
-            XCTAssertTrue(answer.reasoning.isEmpty)
-        }
-        let math = try await engine.generate(file: model.localURL, family: family,
-            messages: [Turn(role: "user", text: "What is 27 multiplied by 14? Answer with the number.")], tools: [],
-            thinking: true, forceTool: false, options: .init(temperature: 0, maxOutputTokens: 1400), onText: { _ in })
-        print("Math", model.title, math.reasoning.count, math.text.prefix(60))
-        XCTAssertFalse(math.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        XCTAssertTrue(math.text.contains("378"), math.text)
-        XCTAssertFalse(math.text.contains("<think>") || math.text.contains("<|channel>"))
-        let weather = ToolSpec(name: "weather", summary: "Get current weather for a city.", schema: [
-            "type": "object", "required": ["city"], "properties": ["city": ["type": "string"]]
-        ])
-        let result = try await engine.generate(file: model.localURL, family: family,
-            messages: [Turn(role: "user", text: "What's the current temperature in Paris?")], tools: [weather],
-            thinking: false, forceTool: !model.isLiteRT, options: .init(temperature: 0, maxOutputTokens: 160), onText: { _ in })
-        XCTAssertEqual(result.calls.first?.name, "weather")
-        XCTAssertTrue((result.calls.first?.arguments["city"] as? String ?? "").contains("Paris"))
-        if let call = result.calls.first, model.isLiteRT {
-            let answer = try await engine.generate(file: model.localURL, family: family, messages: [
-                Turn(role: "user", text: "What's the current temperature in Paris?"),
-                Turn(role: "assistant", text: result.text, calls: result.calls),
-                Turn(role: "tool", text: #"{"city":"Paris","temperature_c":17}"#, callID: call.id)
-            ], tools: [weather], thinking: false, forceTool: false,
-                options: .init(temperature: 0, maxOutputTokens: 160), onText: { _ in })
-            XCTAssertTrue(answer.text.contains("17"), answer.text)
-        }
-        await engine.unload()
     }
 }
 
@@ -991,27 +861,48 @@ private actor ContextFixture: ChatInference {
 }
 
 extension GenerationTests {
-    @MainActor func testAuthoredSkillRestrictsToolsAndRespectsSourceToggle() async throws {
+    @MainActor private func contextChat(engine: ContextFixture) throws -> ChatSession {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 && $0.projector != nil })
-        guard !model.requiresDownload else { throw XCTSkip("Установите LFM3-VL для проверки всего цикла чата.") }
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        addTeardownBlock {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        // The catalog gets vision and thinking capabilities from the format, without loading weights.
+        let model = ModelFile(title: "Test", repo: "fixture/test", file: "test.litertlm",
+                              size: 8, sha256: String(repeating: "a", count: 64), family: .gemma4)
+        let models = root.appending(path: "Models")
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        try model.weight.format.header.write(to: model.weight.localURL(in: models))
+        store.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
         store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let library = SkillLibrary(directory: folder, defaults: store)
-        let hub = ToolHub(defaults: store)
+        let catalog = ModelCatalog(defaults: store, directory: models, temporaryDirectory: root, cachesDirectory: root,
+                                   credential: .init(read: { _ in nil }, write: { _, _ in XCTFail("Unexpected key write") }))
+        XCTAssertEqual(catalog.current?.id, model.id)
+        let skills = SkillLibrary(directory: root.appending(path: "Skills"), defaults: store)
+        let archives = KiwixStore(directory: root.appending(path: "Kiwix"), defaults: store)
+        let hub = ToolHub(defaults: store, kiwix: archives, hasSecret: { _ in false })
+        return ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: store,
+                           studioAdapterDirectory: root.appending(path: "Adapters"))
+    }
+
+    @MainActor private func waitForReply(_ chat: ChatSession) async throws {
+        for _ in 0..<500 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
+        guard !chat.busy else { throw SuperGemError("Чат не завершил ответ за 5 секунд.") }
+    }
+
+    @MainActor func testAuthoredSkillRestrictsToolsAndRespectsSourceToggle() async throws {
         let engine = ContextFixture()
-        let chat = ChatSession(catalog: catalog, skills: library, hub: hub, engine: engine, defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
+        let chat = try contextChat(engine: engine)
+        let library = chat.skills
         let id = try library.save(SkillDraft.from(request: "Смета: Собери цены в таблицу."))
         func submit() async throws {
             chat.reset()
             chat.selectedSkill = id
             chat.draft = "Стоимость доставки"
             chat.send()
-            while chat.busy { try await Task.sleep(for: .milliseconds(5)) }
+            try await waitForReply(chat)
         }
         try await submit()
         let first = await engine.requests
@@ -1024,7 +915,7 @@ extension GenerationTests {
         try await submit()
         let next = await engine.requests
         XCTAssertEqual(next.last?.toolNames.sorted(), ["library_list", "library_read", "library_search", "render_chart"])
-        hub.libraryEnabled = false
+        chat.hub.libraryEnabled = false
         try await submit()
         XCTAssertTrue(chat.items.last?.problem?.contains("недоступен") == true)
         let end = await engine.requests
@@ -1117,18 +1008,9 @@ extension GenerationTests {
     }
 
     @MainActor func testLiveSettingsImageSkillAndAutomaticSummary() async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 && $0.projector != nil })
-        guard !model.requiresDownload else { throw XCTSkip("Установите LFM3-VL для проверки всего цикла чата.") }
-        store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let library = SkillLibrary(directory: folder, defaults: store)
         let engine = ContextFixture()
-        let chat = ChatSession(catalog: catalog, skills: library, hub: ToolHub(), engine: engine, defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
+        let chat = try contextChat(engine: engine)
+        let library = chat.skills
         XCTAssertTrue(chat.capabilities.vision)
         chat.settings.contextLimit = 4096
         chat.settings.thinking = true
@@ -1138,14 +1020,14 @@ extension GenerationTests {
         chat.send()
         chat.settings.thinking = false
         chat.settings.temperature = 0
-        while chat.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitForReply(chat)
         XCTAssertEqual(chat.items.last?.reasoning, "План")
         XCTAssertEqual(chat.items.last?.text, "Готово")
         XCTAssertNil(chat.items.last?.problem)
         library.setEnabled(false, for: "beacons")
         chat.draft = "Второе"
         chat.send()
-        while chat.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitForReply(chat)
         XCTAssertEqual(chat.usage, 240)
         XCTAssertEqual(chat.memory.summary, "Сжатое сообщение")
         XCTAssertEqual(chat.items.last?.reasoning, "")
@@ -1176,7 +1058,7 @@ extension GenerationTests {
         chat.settings.autoCompact = false
         chat.draft = "Третье"
         chat.send()
-        while chat.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitForReply(chat)
         let final = await engine.requests
         XCTAssertEqual(final.count, 5)
         XCTAssertTrue(final.last?.toolNames.contains(SkillLibrary.activationName) == true)
@@ -1185,94 +1067,6 @@ extension GenerationTests {
         chat.reset()
         XCTAssertTrue(chat.memory.summary.isEmpty)
         XCTAssertTrue(chat.items.isEmpty)
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testLFM3ChartInChat() async throws { try await verifyChartInChat(.lfm3) }
-    @MainActor func testGemma4ChartInChat() async throws { try await verifyChartInChat(.gemma4, variant: "E2B") }
-
-    @MainActor func testGemma4E4BChartInChat() async throws { try await verifyChartInChat(.gemma4, variant: "E4B") }
-
-    @MainActor private func verifyChartInChat(_ family: ModelFamily, variant: String? = nil) async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try visionModel(family, variant: variant)
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title) с модулем зрения.") }
-        store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: ToolHub(), defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        chat.settings.temperature = 0
-        chat.draft = "Построй график продаж. Понедельник — 5, вторник — 8, среда — 6."
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        await chat.engine.unload()
-        let reply = try XCTUnwrap(chat.items.last)
-        XCTAssertNil(reply.problem)
-        print("Chart trace", reply.activities.map { ($0.name, $0.detail.prefix(220), $0.result.prefix(160)) }, reply.text.prefix(250))
-        XCTAssertEqual(reply.artifacts.first?.title, "График")
-        XCTAssertFalse(reply.activities.isEmpty)
-        let detail = try XCTUnwrap(reply.activities.last { !$0.failed && $0.name == "График" }?.detail)
-        let payload = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(detail.utf8)) as? [String: Any])
-        let points = try XCTUnwrap(payload["points"] as? [[String: Any]], detail)
-        XCTAssertEqual(points.compactMap { $0["value"] as? Int }, [5, 8, 6])
-        XCTAssertGreaterThan(chat.usage, 0)
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testLFM3AutomaticSummaryOnDevice() async throws {
-        #if targetEnvironment(simulator)
-        throw XCTSkip("Длинный запрос проверяется на устройстве с Metal.")
-        #else
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 && $0.projector != nil })
-        guard !model.requiresDownload else { throw XCTSkip("Установите LFM3-VL для проверки сжатия.") }
-        store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: ToolHub(), defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        chat.toolsEnabled = false
-        chat.settings.contextLimit = 4096
-        chat.settings.temperature = 0
-        chat.draft = "Меня зовут Антон. Мой любимый цвет — синий. Скажи только «Привет, Антон»."
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertNil(chat.items.last?.problem)
-        chat.draft = "Сколько будет два плюс два? Ответь цифрой."
-        chat.send()
-        while chat.busy { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertNil(chat.items.last?.problem)
-        let padding = String(repeating: " blue", count: 3280)
-        chat.draft = "Тест длинного текста. Данные для пропуска:\n" + padding + "\nКонец данных. Как меня зовут? Ответь одним словом."
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertNil(chat.items.last?.problem)
-        XCTAssertEqual(chat.items.count, 6)
-        XCTAssertEqual(chat.memory.compressions, 1)
-        XCTAssertTrue(chat.memory.summary.localizedCaseInsensitiveContains("Антон"), chat.memory.summary)
-        XCTAssertTrue(chat.items.last?.text.localizedCaseInsensitiveContains("Антон") == true, chat.items.last?.text ?? "")
-        XCTAssertGreaterThan(chat.usage, 3200)
-        XCTAssertLessThanOrEqual(chat.usage, 4096)
-        await chat.engine.unload()
-        #endif
     }
 }
 
@@ -1865,166 +1659,6 @@ extension GenerationTests {
 }
 
 extension GenerationTests {
-    func testCompactKeepsLastLongAnswerForTranslation() async throws {
-        let answer = String(repeating: "Source material. ", count: 340)
-        let history: [(Int, Turn)] = [
-            (0, Turn(role: "user", text: "Старый вопрос")),
-            (1, Turn(role: "assistant", text: "Давний ответ")),
-            (2, Turn(role: "user", text: "Напиши статью")),
-            (3, Turn(role: "assistant", text: answer))
-        ]
-        let memory = try await ContextMemory().compressed(history: history, limit: 4096) { turns in
-            XCTAssertFalse(turns.last!.text.contains("Source material"))
-            return "Пользователь получил ответ на первый вопрос."
-        }
-        XCTAssertEqual(memory.start, 2)
-        let next = Turn(role: "user", text: "Переведи свой ответ на русский")
-        let prompt = memory.prompt(system: "", history: history.filter { $0.0 >= memory.start }, current: [next])
-        XCTAssertEqual(prompt.suffix(2).map(\.text), [answer, next.text])
-        XCTAssertEqual(prompt.filter { $0.role == "user" }.map(\.text), ["Напиши статью", next.text])
-    }
-
-    @MainActor func testGemmaE2BChainedKiwix() async throws {
-        let model = try XCTUnwrap(ModelFile.featured.first(where: \.isGemmaE2BQuality))
-        guard !model.requiresDownload, KiwixStore.shared.archives.contains(where: { $0.enabled && $0.size == 231556461 }) else {
-            throw XCTSkip("Нужны Gemma 4 E2B Q4 и wikipedia_ru_top_mini_2026-10.")
-        }
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: ToolHub(defaults: store), defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        chat.draft = "Сначала найди в Kiwix статью «Байкал», затем найди в Kiwix статью «Эйфелева башня». В какой стране находится каждый объект?"
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        let item = try XCTUnwrap(chat.items.last)
-        XCTAssertNil(item.problem)
-        print("Chain trace", item.activities.map { ($0.name, $0.detail) },item.text.prefix(180))
-        XCTAssertEqual(item.activities.filter { !$0.failed }.count, 2)
-        XCTAssertTrue(item.references.contains { $0.title == "Байкал" })
-        XCTAssertTrue(item.references.contains { $0.title == "Эйфелева башня" })
-        XCTAssertTrue(item.text.contains("Росс") && item.text.contains("Франц"), item.text)
-        await chat.engine.unload()
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testGemmaQualityConversation() async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first(where: \.isGemmaE2BQuality))
-        guard !model.requiresDownload else { throw XCTSkip("Установите Gemma 4 E2B Q4.") }
-        store.set(model.id, forKey: "selectedModel")
-        store.set(false, forKey: "tools.library.enabled")
-        let catalog = ModelCatalog(defaults: store)
-        let gguf = LocalEngine()
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: ToolHub(defaults: store), engine: OnDeviceEngine(gguf: gguf), defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        func ask(_ question: String) async throws -> ChatItem {
-            chat.draft = question
-            chat.send()
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let item = try XCTUnwrap(chat.items.last)
-            print("Chat check", chat.usage, item.activities.map(\.name), item.text.prefix(160), chat.memory.compressions)
-            XCTAssertNil(item.problem)
-            XCTAssertTrue(item.activities.isEmpty)
-            return item
-        }
-        _ = try await ask("Напиши по-русски одну короткую фразу про рыжего кота по имени Персик, который спит на окне.")
-        let translation = try await ask("Переведи свой ответ на английский.")
-        XCTAssertTrue(translation.text.localizedCaseInsensitiveContains("cat"), translation.text)
-        let name = try await ask("Как звали кота?")
-        XCTAssertTrue(name.text.localizedCaseInsensitiveContains("Персик"), name.text)
-        chat.settings.contextLimit = 4096
-        _ = try await ask("Пропусти данные в скобках (" + String(repeating: " blue", count: 2400) + "). Как звали кота? Одно слово.")
-        XCTAssertGreaterThan(chat.memory.compressions, 0)
-        XCTAssertTrue(chat.memory.summary.localizedCaseInsensitiveContains("Персик"), chat.memory.summary)
-        await gguf.resetConversation()
-        let after = try await ask("Назови имя кота из нашей переписки по-русски.")
-        print("Chat recap", chat.memory.summary.prefix(500))
-        XCTAssertTrue(after.text.localizedCaseInsensitiveContains("Персик"), after.text)
-        let reusedAfterReset = await gguf.reusedTokenCount
-        let loadsAfterReset = await gguf.weightLoadCount
-        XCTAssertEqual(reusedAfterReset, 0)
-        XCTAssertEqual(loadsAfterReset, 1)
-        await chat.engine.unload()
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testGemmaExamples() async throws {
-        try await checkExamples(model: XCTUnwrap(ModelFile.featured.first(where: \.isGemmaE2BQuality)))
-    }
-
-    @MainActor func testLFMExamples() async throws {
-        try await checkExamples(model: XCTUnwrap(ModelFile.featured.first { $0.family == .lfm3 && $0.projector != nil }))
-    }
-
-    @MainActor private func checkExamples(model: ModelFile) async throws {
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title).") }
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        store.set(false, forKey: "tools.library.enabled")
-        let catalog = ModelCatalog(defaults: store)
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: ToolHub(defaults: store), defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        func ask(_ prompt: String) async throws -> ChatItem {
-            chat.reset()
-            chat.draft = prompt
-            XCTAssertTrue(chat.items.isEmpty)
-            XCTAssertNil(chat.selectedGroup)
-            XCTAssertNil(chat.selectedSkill)
-            chat.send()
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let answer = try XCTUnwrap(chat.items.last)
-            print("Example", model.title, prompt, answer.activities.map { ($0.name, $0.detail.prefix(85), $0.result.prefix(80)) }, answer.text.prefix(140))
-            XCTAssertEqual(chat.items.first?.text, prompt)
-            XCTAssertNil(answer.problem)
-            XCTAssertEqual(answer.artifacts.count, 1, prompt)
-            return answer
-        }
-        let currencyPrompt = try XCTUnwrap(chat.availableSkills.first { $0.id == "currency" }?.example?.prompt)
-        let currency = try await ask(currencyPrompt)
-        XCTAssertEqual(currency.toolTurns.first?.calls.first?.name, "exchange_rates")
-        XCTAssertEqual(currency.toolTurns.first?.calls.first?.arguments["currency"] as? String, "USD")
-        XCTAssertEqual(currency.sources.first?.url.host, "www.cbr.ru")
-        let games = chat.availableSkills.filter(\.instant)
-        XCTAssertGreaterThanOrEqual(games.count, 3)
-        for skill in games {
-            let item = try await ask(ChatExample.game(skill.title))
-            XCTAssertEqual(item.toolTurns.first?.calls.first?.name, SkillLibrary.activationName)
-            XCTAssertEqual(item.toolTurns.first?.calls.first?.arguments["name"] as? String, skill.title)
-            XCTAssertEqual(item.artifacts.first?.title, skill.title)
-        }
-        let weatherPrompt = try XCTUnwrap(chat.availableSkills.first { $0.id == "weather" }?.example?.prompt)
-        let weather = try await ask(weatherPrompt)
-        XCTAssertEqual(weather.toolTurns.first?.calls.first?.name, "weather")
-        XCTAssertTrue(weather.activities.first?.resolvedPlace?.contains("Тула") == true)
-        await chat.engine.unload()
-    }
-}
-
-extension GenerationTests {
     @MainActor func testSettingsSurviveRelaunchAndSwitch() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -2154,304 +1788,6 @@ extension GenerationTests {
         XCTAssertTrue(updated.summary.contains("Срок перенесён на пятницу."))
         XCTAssertEqual(updated.earlierRequests, ["Обнови срок до пятницы."])
         XCTAssertLessThanOrEqual(updated.summary.utf8.count, ContextMemory.recapBytes(limit: 3072))
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testLiteRTE2BChat() async throws { try await verifyLiteRTChat(liteRTModel("E2B")) }
-    @MainActor func testLiteRTE4BChat() async throws { try await verifyLiteRTChat(liteRTModel("E4B")) }
-
-    @MainActor func testLiteRTE2BSkills() async throws { try await verifyCards(liteRTModel("E2B")) }
-    @MainActor func testLiteRTE4BSkills() async throws { try await verifyCards(liteRTModel("E4B")) }
-
-    @MainActor func testLiteRTE4BToolDialogue() async throws {
-        try await verifyToolDialogue(liteRTModel("E4B"))
-    }
-
-    @MainActor func testLFM3ToolDialogue() async throws {
-        #if targetEnvironment(simulator)
-        throw XCTSkip("Проверка многоходового чата llama.cpp требует Metal.")
-        #else
-        try await verifyToolDialogue(visionModel(.lfm3, variant: nil))
-        #endif
-    }
-
-    // Exercise the same unpinned dialogue on both engines. Inspect the trace
-    // for answer quality independently of the transport/turn invariants.
-    @MainActor private func verifyToolDialogue(_ model: ModelFile) async throws {
-        guard !model.requiresDownload else { throw XCTSkip("Установите \(model.title).") }
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        store.set(false, forKey: "tools.library.enabled")
-        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
-        let gguf = LocalEngine()
-        let google = LiteRTEngine()
-        let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, engine: OnDeviceEngine(gguf: gguf, liteRT: google), defaults: store)
-        while chat.catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        chat.settings.contextLimit = 3072
-        chat.toolsEnabled = true
-        let prompts = [
-            "Покажи карточку с рецептами.",
-            "Борщ",
-            "А теперь открой рандомайзер, хочу бросить три восьмигранных кубика.",
-            "Открой расходы и раздели счёт 3600 рублей на троих.",
-            "Какое блюдо я просил показать? Ответь одним словом."
-        ]
-        for (i, prompt) in prompts.enumerated() {
-            chat.draft = prompt
-            chat.send()
-            let start = ContinuousClock.now
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                if ContinuousClock.now - start > .seconds(150) { chat.stop() }
-                try await Task.sleep(for: .milliseconds(40))
-            }
-            let item = try XCTUnwrap(chat.items.last)
-            print("Tool dialogue", model.title, i + 1, chat.usage, chat.memory.compressions,
-                  item.toolTurns.flatMap(\.calls).map(\.name), item.activities.map(\.detail),
-                  item.text.prefix(140).replacingOccurrences(of: "\n", with: " "))
-            XCTAssertNil(item.problem, item.problem ?? "")
-            XCTAssertEqual(chat.items.count, 2 * (i + 1))
-            XCTAssertEqual(item.toolTurns.flatMap(\.calls).map(\.id), item.toolTurns.compactMap(\.callID))
-            XCTAssertLessThanOrEqual(chat.usage, chat.contextLimit)
-        }
-        let ggufLoads = await gguf.weightLoadCount
-        let liteRTLoads = await google.weightLoadCount
-        XCTAssertEqual(ggufLoads + liteRTLoads, 1)
-        await chat.engine.unload()
-    }
-
-    @MainActor private func verifyCards(_ model: ModelFile) async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        store.set(false, forKey: "tools.library.enabled")
-        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
-        let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, engine: OnDeviceEngine(liteRT: LiteRTEngine()), defaults: store)
-        while chat.catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        func exercise(_ prompt: String, _ id: String, pin: Bool = false) async throws {
-            chat.reset()
-            if pin { chat.selectedSkill = id }
-            chat.draft = prompt
-            chat.send()
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            let item = try XCTUnwrap(chat.items.last)
-            print("Card test", model.title, id, item.toolTurns.flatMap(\.calls).map(\.name), item.activities.map(\.detail), item.problem ?? "ok",
-                  item.text.prefix(120).replacingOccurrences(of: "\n", with: " "))
-            let calls = item.toolTurns.flatMap(\.calls)
-            XCTAssertNil(item.problem)
-            if !pin { XCTAssertTrue(calls.contains { $0.name == "activate_skill" }) }
-            XCTAssertTrue(calls.contains { $0.name == "render_" + id })
-            XCTAssertEqual(item.artifacts.count, 1)
-            if id == "quiz", hub.kiwix.archives.contains(where: { $0.enabled && $0.book?.language.hasPrefix("ru") == true }) {
-                XCTAssertTrue(item.toolTurns.contains { $0.role == "tool" && $0.text.contains("Вопросов из Kiwix") })
-            }
-        }
-        try await exercise("Открой навык «Рандомайзер», хочу бросить два кубика.", "randomizer")
-        try await exercise("Открой викторину для двоих с вопросами из Kiwix.", "quiz")
-        try await exercise("Сделай QR-код для https://example.org", "qr", pin: true)
-    }
-
-    @MainActor private func verifyLiteRTChat(_ model: ModelFile) async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        store.set(false, forKey: "tools.library.enabled")
-        let google = LiteRTEngine()
-        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in throw URLError(.notConnectedToInternet) })
-        let chat = ChatSession(catalog: ModelCatalog(defaults: store),
-                               skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, engine: OnDeviceEngine(liteRT: google), defaults: store)
-        XCTAssertTrue(chat.capabilities.vision)
-        XCTAssertEqual(chat.capabilities.thinking, .toggle)
-        XCTAssertEqual(chat.contextLimit, 4096)
-        func ask(_ prompt: String) async throws -> ChatItem {
-            chat.draft = prompt
-            chat.send()
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let item = try XCTUnwrap(chat.items.last)
-            print("LiteRT chat", model.title, await google.backend ?? "—", "reuse", await google.reusedTokenCount,
-                  chat.usage, item.problem ?? "ok", item.activities.map(\.detail), item.references.map(\.title),
-                  item.text.prefix(600).replacingOccurrences(of: "\n", with: " "))
-            XCTAssertFalse(item.user)
-            XCTAssertNil(item.problem)
-            XCTAssertFalse(item.text.isEmpty)
-            return item
-        }
-        let first = try await ask("Напиши одно короткое предложение про кота по имени Персик, который спит на окне.")
-        XCTAssertTrue(first.reasoning.isEmpty)
-        let translation = try await ask("Переведи свой ответ на английский.")
-        // A faithful translation can name Persik without repeating "the cat".
-        let translated = translation.text.lowercased()
-        XCTAssertTrue(["cat", "persik", "peach", "kitten", "персик"].contains(where: translated.contains) &&
-                      ["sleep", "nap", "window", "doz", "asleep"].contains(where: translated.contains), translation.text)
-        let reused = await google.reusedTokenCount
-        XCTAssertGreaterThan(reused, 0)
-        let name = try await ask("Как звали кота? Ответь по-русски.")
-        XCTAssertTrue(name.text.localizedCaseInsensitiveContains("Персик"), name.text)
-        if chat.hub.kiwix.archives.contains(where: { $0.enabled && $0.book?.language.hasPrefix("ru") == true }) {
-            chat.reset()
-            let cast = try await ask("Найди в Kiwix статью о российском сериале «Счастливы вместе». Кто играл Гену и Дашу Букиных?")
-            XCTAssertEqual(cast.toolTurns.flatMap(\.calls).first?.name, "kiwix_search")
-            XCTAssertTrue(cast.activities.contains { !$0.failed })
-            if chat.hub.kiwix.archives.contains(where: { $0.enabled && $0.size == 1_324_258_846 }) {
-                let excerpt = try XCTUnwrap(cast.references.first { $0.title == "Счастливы вместе (телесериал)" })
-                XCTAssertTrue(excerpt.text.contains("Виктор Логинов — Гена Букин"))
-                XCTAssertTrue(excerpt.text.contains("Наталья Бочкарёва — Даша Букина"))
-            }
-            chat.reset()
-            let offline = try await ask("Проверь в интернете максимальную глубину озера Байкал. Ответь кратко.")
-            let calls = offline.toolTurns.flatMap(\.calls).map(\.name)
-            XCTAssertEqual(calls.first, "web_search")
-            XCTAssertTrue(calls.dropFirst().contains("kiwix_search"), offline.text)
-            XCTAssertTrue(offline.references.contains { $0.title == "Байкал" })
-            chat.reset()
-            let general = try await ask("Проверь по источникам, в каком городе и в каком году построили Эйфелеву башню. Ответь кратко.")
-            let search = general.toolTurns.flatMap(\.calls).map(\.name)
-            XCTAssertEqual(search.first, "web_search")
-            XCTAssertTrue(search.dropFirst().contains("kiwix_search"), general.text)
-            XCTAssertTrue(general.references.contains { $0.title == "Эйфелева башня" })
-        }
-        await chat.engine.unload()
-        let backend = await google.backend
-        XCTAssertNil(backend)
-    }
-}
-
-extension GenerationTests {
-    func testLiteRTLongContextAndRecovery() async throws {
-        let model = try liteRTModel("E2B")
-        let engine = LiteRTEngine()
-        let rows = (1...320).map { "Entry \($0) was checked and verified." }.joined(separator: "\n")
-        var history = [Turn(role: "user", text: "The project is called Violet. Reply with OK.\n" + rows)]
-        func ask(_ messages: [Turn], limit: Int) async throws -> Reply {
-            try await engine.generate(file: model.localURL, family: model.family, messages: messages,
-                                      tools: [], thinking: false, options: .init(contextLimit: limit, temperature: 0,
-                                                                                autoCompact: true, maxOutputTokens: 48),
-                                      onText: { _ in })
-        }
-        let first = try await ask(history, limit: 8192)
-        history.append(Turn(role: "assistant", text: first.text))
-        history.append(Turn(role: "user", text: "What's the project called? Reply with the name only."))
-        let answer = try await ask(history, limit: 8192)
-        let reused = await engine.reusedTokenCount
-        print("LiteRT chat 8K", await engine.backend ?? "—", "reuse", reused, answer.text.prefix(80))
-        XCTAssertTrue(answer.text.localizedCaseInsensitiveContains("Violet"))
-        XCTAssertGreaterThan(reused, 2000)
-        let warmLoads = await engine.weightLoadCount
-        XCTAssertEqual(warmLoads, 1)
-        var full = history
-        full[2] = Turn(role: "user", text: String(repeating: " blue", count: 7000))
-        do {
-            _ = try await ask(full, limit: 8192)
-            XCTFail("Expected a context limit error")
-        } catch LocalEngineError.promptTooLong {}
-        let restored = try await ask(history, limit: 16384)
-        let afterSwitch = await engine.reusedTokenCount
-        print("LiteRT chat 16K", await engine.backend ?? "—", "reuse", afterSwitch, restored.text.prefix(80))
-        XCTAssertEqual(afterSwitch, 0)
-        XCTAssertTrue(restored.text.localizedCaseInsensitiveContains("Violet"))
-        let expandedLoads = await engine.weightLoadCount
-        XCTAssertEqual(expandedLoads, 2)
-        await engine.resetConversation()
-        _ = try await ask(history, limit: 16384)
-        let reusedAfterReset = await engine.reusedTokenCount
-        let loadsAfterReset = await engine.weightLoadCount
-        XCTAssertEqual(reusedAfterReset, 0)
-        XCTAssertEqual(loadsAfterReset, 2)
-        await engine.unload()
-    }
-}
-
-extension GenerationTests {
-    @MainActor func testLiteRTSearchAndWarmFollowUp() async throws {
-        try await verifySearchAndWarmFollowUp(liteRTModel("E4B"))
-    }
-
-    @MainActor func testGGUFSearchAndWarmFollowUp() async throws {
-        let model = try visionModel(.lfm3, variant: nil)
-        guard !model.requiresDownload else { throw XCTSkip("Установите LFM 3 VL.") }
-        try await verifySearchAndWarmFollowUp(model)
-    }
-
-    // Exercise the real chat and engine against a fixed, offline web response.
-    // No API key, search network or personal documents are used in this dialogue.
-    @MainActor private func verifySearchAndWarmFollowUp(_ model: ModelFile) async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        store.set(model.id, forKey: "selectedModel")
-        for key in ["tools.library.enabled", "tools.mcp.enabled", "tools.kiwix.enabled", "tools.weather", "tools.currency"] {
-            store.set(false, forKey: key)
-        }
-        let pages = (1...5).map { number in
-            let extra = (1...7).map { "Экспозиция №\($0) посвящена истории транспорта и городской среды." }
-            return ["title": "Музей «Северный мост», зал \(number)", "url": "https://museum.example/\(number)",
-                    "snippet": "В декабре музей «Северный мост» закрывается в 17:30. " + extra.joined(separator: " ")]
-        }
-        let payload = try toolJSON(["provider": "Test", "results": pages])
-        let hub = ToolHub(defaults: store, webSearch: { _, _, _ in payload })
-        let gguf = LocalEngine(), google = LiteRTEngine()
-        let engine = OnDeviceEngine(gguf: gguf, liteRT: google)
-        let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, engine: engine, defaults: store)
-        while chat.catalog.checkingModel { try await Task.sleep(for: .milliseconds(10)) }
-        chat.settings.contextLimit = 3072
-        chat.toolsEnabled = true
-        chat.settings.temperature = 0
-        #if targetEnvironment(simulator)
-        // The CPU-only simulator can spend several minutes prefilling the tool results.
-        let timeout = Duration.seconds(480)
-        #else
-        let timeout = Duration.seconds(120)
-        #endif
-        func ask(_ prompt: String) async throws -> ChatItem {
-            chat.draft = prompt
-            chat.send()
-            let start = ContinuousClock.now
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                if ContinuousClock.now - start > timeout { chat.stop() }
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            let answer = try XCTUnwrap(chat.items.last)
-            print("Offline search", model.title, chat.usage, answer.toolTurns.flatMap(\.calls).map(\.name),
-                  answer.problem ?? "ok", answer.text.prefix(140))
-            XCTAssertNil(answer.problem)
-            XCTAssertLessThanOrEqual(chat.usage, chat.contextLimit)
-            return answer
-        }
-        let result = try await ask("Проверь через веб-поиск, во сколько в декабре закрывается музей «Северный мост». Ответь кратко.")
-        XCTAssertEqual(result.sources.count, 5)
-        XCTAssertTrue(result.toolTurns.contains { $0.role == "tool" && $0.text.contains("17:30") })
-        let followUp = try await ask("Напомни, какое время закрытия было указано в твоём прошлом ответе? Только время.")
-        let reused = model.isLiteRT ? await google.reusedTokenCount : await gguf.reusedTokenCount
-        print("Warm search", model.title, "reused", reused)
-        XCTAssertGreaterThan(reused, 0)
-        XCTAssertTrue(followUp.text.contains("17:30") || followUp.text.contains("17.30"), followUp.text)
-        await engine.resetConversation()
-        _ = try await ask("Сколько будет два плюс два? Только число.")
-        let loads = model.isLiteRT ? await google.weightLoadCount : await gguf.weightLoadCount
-        let afterReset = model.isLiteRT ? await google.reusedTokenCount : await gguf.reusedTokenCount
-        XCTAssertEqual(loads, 1)
-        XCTAssertEqual(afterReset, 0)
-        await engine.unload()
     }
 }
 

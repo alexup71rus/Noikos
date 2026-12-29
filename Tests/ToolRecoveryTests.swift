@@ -1179,15 +1179,22 @@ final class ToolRecoveryTests: XCTestCase {
     }
 
     @MainActor func testSelectedSkillMakesItsRenderToolAvailableImmediately() async throws {
+        let points = [["label": "Понедельник", "value": 5], ["label": "Вторник", "value": 8],
+                      ["label": "Среда", "value": 6]] as [[String: Any]]
         let engine = ToolRecoveryFixture([
-            .call("render_chart", ["title": "Смета", "points": [["label": "Понедельник", "value": 5]]]),
+            .call("render_chart", ["title": "Смета", "points": points]),
             .text("Вот график.")
         ])
-        let chat = try await submit("Смета за понедельник — 5.", skill: "chart", engine: engine)
+        let chat = try await submit("Смета с понедельника по среду — 5, 8, 6.", skill: "chart", engine: engine)
         let requests = await engine.requests
         XCTAssertTrue(requests.first?.tools.contains("render_chart") == true)
         XCTAssertTrue(requests.allSatisfy { !$0.forced })
-        XCTAssertEqual(chat.items.last?.artifacts.count, 1)
+        let reply = try XCTUnwrap(chat.items.last)
+        XCTAssertEqual(reply.artifacts.map(\.title), ["График"])
+        let detail = try XCTUnwrap(reply.activities.first { $0.name == "График" && !$0.failed }?.detail)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(detail.utf8)) as? [String: Any])
+        let recorded = try XCTUnwrap(payload["points"] as? [[String: Any]])
+        XCTAssertEqual(recorded.compactMap { $0["value"] as? Int }, [5, 8, 6])
     }
 
     @MainActor func testWebOutageOnlyChangesCurrentAutomaticSearch() async throws {

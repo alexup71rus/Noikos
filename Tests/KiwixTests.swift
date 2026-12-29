@@ -13,88 +13,6 @@ final class KiwixTests: XCTestCase {
         XCTAssertFalse(matches("Байкал (автодорога)", "Байкал"))
         XCTAssertFalse(matches("Всемирная выставка (1889)", "Эйфелеву башня"))
     }
-
-    @MainActor func testRussianSearchInChat() async throws { try await checkRussianSource(.lfm3) }
-    @MainActor func testRussianSearchWithGemmaE4B() async throws { try await checkRussianSource(.gemma4, variant: "E4B") }
-
-    @MainActor func testGemmaQualitySearchAndFollowUp() async throws {
-        try await checkRussianSource(.gemma4, variant: "E2B")
-    }
-
-    @MainActor private func checkRussianSource(_ family: ModelFamily, variant: String? = nil) async throws {
-        let suite = UUID().uuidString
-        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
-        let model = try XCTUnwrap(ModelFile.featured.first { model in
-            model.family == family && !model.isLiteRT && model.projector != nil && (variant.map { model.file.contains($0) } ?? true)
-        })
-        guard !model.requiresDownload else { throw XCTSkip("Установите модель с модулем зрения.") }
-        let hub = ToolHub(defaults: store)
-        guard hub.kiwix.archives.contains(where: { $0.enabled && $0.size == 231556461 }) else {
-            throw XCTSkip("Требуется выпуск wikipedia_ru_top_mini_2026-10.")
-        }
-        let wiki = try await hub.kiwix.search("Какая глубина Байкала?")
-        let hit = try XCTUnwrap(wiki.results.first { $0.title == "Байкал" })
-        XCTAssertTrue(hit.text.contains("1642"), hit.text)
-        XCTAssertTrue(hit.text.contains("Сибири"), hit.text)
-        XCTAssertFalse(hit.text.contains("Скрытые категории"))
-        let eiffel = try await hub.kiwix.search("Эйфелева башня")
-        XCTAssertTrue(eiffel.results.first?.text.contains("Париж") == true)
-        store.set(model.id, forKey: "selectedModel")
-        let catalog = ModelCatalog(defaults: store)
-        let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, defaults: store)
-        while catalog.checkingModel { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertNil(chat.settings.temperature)
-        chat.settings.thinking = false
-        chat.draft = "Найди в Kiwix статью «Байкал». Где расположено озеро и какова его максимальная глубина в метрах? Ответь кратко."
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        let item = try XCTUnwrap(chat.items.last)
-        print("Offline response", item.activities.map { $0.name + " " + $0.detail }, item.references.map(\.title), item.text.prefix(500))
-        XCTAssertNil(item.problem)
-        XCTAssertEqual(item.activities.first?.name, "Поиск в Kiwix")
-        XCTAssertTrue(item.references.contains { $0.title.localizedCaseInsensitiveContains("Байкал") })
-        XCTAssertTrue(item.text.filter { $0.isNumber }.contains("1642"), item.text)
-        XCTAssertTrue(item.text.localizedCaseInsensitiveContains("Сибир"), item.text)
-        let lookup = try XCTUnwrap(item.toolTurns.first?.calls.first)
-        XCTAssertEqual(lookup.name, "kiwix_search")
-        XCTAssertTrue(item.toolTurns.contains { $0.role == "tool" && $0.callID == lookup.id && $0.text.contains("1642") })
-        if model.isGemmaE2BQuality {
-            chat.draft = "Каким инструментом ты только что воспользовался? Назови его, без повторного поиска."
-            chat.send()
-            while chat.busy {
-                if chat.approval != nil { chat.answer(false) }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            let followUp = try XCTUnwrap(chat.items.last)
-            print("Offline followup", followUp.activities.map(\.detail), followUp.text.prefix(250))
-            XCTAssertNil(followUp.problem)
-            XCTAssertTrue(followUp.activities.isEmpty)
-            XCTAssertTrue(followUp.text.localizedCaseInsensitiveContains("kiwix"), followUp.text)
-        }
-        chat.reset()
-        chat.selectedGroup = .kiwix
-        chat.draft = "В каком городе и в каком году построили Эйфелеву башню?"
-        chat.send()
-        while chat.busy {
-            if chat.approval != nil { chat.answer(false) }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        let dates = try XCTUnwrap(chat.items.last)
-        print("Offline dates", dates.activities.map(\.detail), dates.references.map(\.title), dates.text.prefix(500))
-        XCTAssertNil(dates.problem)
-        XCTAssertEqual(dates.activities.first?.name, "Поиск в Kiwix")
-        XCTAssertEqual(dates.references.first?.title, "Эйфелева башня")
-        XCTAssertTrue(dates.text.localizedCaseInsensitiveContains("Париж"), dates.text)
-        XCTAssertTrue(dates.text.contains("1887") && dates.text.contains("1889"), dates.text)
-        XCTAssertNil(chat.settings.temperature)
-        await chat.engine.unload()
-    }
 }
 
 extension KiwixTests {
@@ -177,6 +95,17 @@ extension KiwixTests {
         let persisted = try XCTUnwrap(defaults.data(forKey: "kiwix.archives"))
         XCTAssertEqual(try JSONDecoder().decode([KiwixArchive].self, from: persisted).map(\.id), [neighbor.id])
         XCTAssertEqual(try Data(contentsOf: file), Data([0]))
+
+        let hub = ToolHub(defaults: defaults, kiwix: store, hasSecret: { _ in false })
+        store.setEnabled(true, for: neighbor.id)
+        XCTAssertTrue(hub.specs().contains(where: ToolGroup.kiwix.includes))
+        store.setEnabled(false, for: neighbor.id)
+        XCTAssertFalse(hub.specs().contains(where: ToolGroup.kiwix.includes))
+        let reopened = KiwixStore(directory: folder, defaults: defaults)
+        XCTAssertEqual(reopened.archives.first?.enabled, false)
+        reopened.remove(neighbor)
+        XCTAssertTrue(reopened.archives.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     @MainActor func testArchiveLookupFailureKeepsMetadataUntilStorageReturns() throws {
@@ -344,60 +273,21 @@ extension KiwixTests {
                       mirrors: [book.metalink.deletingPathExtension()])
     }
 
-    @MainActor func testImportSearchDisableAndRemoveCopy() async throws {
+    @MainActor func testImportRejectsCorruptArchive() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
         let store = KiwixStore(directory: folder, defaults: defaults)
-        let hub = ToolHub(defaults: defaults, kiwix: store)
-        XCTAssertFalse(hub.specs().contains(where: ToolGroup.kiwix.includes))
         let invalid = folder.appendingPathComponent("broken.zim")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("broken".utf8).write(to: invalid)
         store.importArchive(invalid)
-        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<500 where store.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(store.busy)
         XCTAssertNotNil(store.error)
         XCTAssertTrue(store.archives.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: invalid.path))
-        guard let known = KiwixStore.shared.archives.first(where: { $0.enabled && $0.book?.name == "wikipedia_ru_top" }) else {
-            throw XCTSkip("Установите подборку Википедии для проверки ручного импорта.")
-        }
-        let source = URL.applicationSupportDirectory.appending(path: "Kiwix/\(known.id.uuidString).zim")
-        store.error = nil
-        store.importArchive(source)
-        while store.busy { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertNil(store.error)
-        let copy = try XCTUnwrap(store.archives.first)
-        XCTAssertTrue(hub.specs().contains(where: ToolGroup.kiwix.includes))
-        let reply = try await hub.execute(.init(name: "kiwix_search", arguments: ["query": "Байкал"]))
-        XCTAssertTrue(reply.contains("Байкал"))
-        for query in ["озе Байкаль", "lake Байкял"] {
-            let corrected = try await store.search(query)
-            XCTAssertEqual(corrected.results.map(\.title), ["Байкал"])
-            XCTAssertTrue(corrected.results.first?.text.contains("1642") == true)
-            XCTAssertTrue(corrected.results.first?.text.contains("Восточной Сибири") == true)
-        }
-        let recovered = try await store.search("озе Байк", question: "Где находится озеро Байкал?")
-        XCTAssertEqual(recovered.results.map(\.title), ["Байкал"])
-        let unrelated = try await store.search("нннзыыы", question: "Где находится озеро Байкал?")
-        XCTAssertTrue(unrelated.results.isEmpty)
-        let translatedReply = try await hub.execute(
-            .init(name: "kiwix_search", arguments: ["query": "Eiffel Tower built city year"]),
-            question: "В каком городе и в каком году построили Эйфелеву башню?"
-        )
-        let translated = try JSONDecoder().decode(KiwixResults.self, from: Data(translatedReply.utf8))
-        XCTAssertEqual(translated.results.map(\.title), ["Эйфелева башня"])
-        XCTAssertTrue(translated.results.first?.text.contains("в центре Парижа") == true)
-        XCTAssertTrue(translated.results.first?.text.contains("1887 — 1889") == true)
-        let explicit = try await store.search("Eiffel", question: "Что такое язык программирования Eiffel?")
-        XCTAssertEqual(explicit.results.first?.title, "Eiffel")
-        store.setEnabled(false, for: copy.id)
-        XCTAssertFalse(hub.specs().contains(where: ToolGroup.kiwix.includes))
-        let reopened = KiwixStore(directory: folder, defaults: defaults)
-        XCTAssertEqual(reopened.enabledCount, 0)
-        reopened.remove(copy)
-        XCTAssertTrue(reopened.archives.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: invalid), Data("broken".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["broken.zim"])
     }
 }
