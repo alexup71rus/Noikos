@@ -301,7 +301,13 @@ actor LocalEngine {
         output.reviewToolCalls = options.reviewToolCalls
         #endif
         var generated = 0
-        defer { if generated > 0 { options.onUsage(promptTokens + generated) } }
+        var reachedOutputLimit = false
+        defer {
+            if generated > 0 {
+                options.onUsage(promptTokens + generated)
+                options.onOutputTokens(generated)
+            }
+        }
         if let prefix = prompt.forcedToolPrefix {
             try output.append(Array(prefix.utf8)) { _ in }
         }
@@ -327,12 +333,16 @@ actor LocalEngine {
                 break
             }
             try output.append(piece, emit: onText)
-            if output.stopped || offset + 1 == outputLimit { break }
+            if output.stopped { break }
+            if offset + 1 == outputLimit {
+                reachedOutputLimit = true
+                break
+            }
             try evaluate([token][...], start: promptLength + offset, logits: true)
             if media == nil { state.tokens.append(token) }
         }
         try cancellation.check()
-        return try output.finish(emit: onText)
+        return try output.finish(reachedOutputLimit: reachedOutputLimit, emit: onText)
     }
 
     private func load(_ file: URL, cancellation: CancellationFlag, onLoad: () -> Void) throws -> Model {

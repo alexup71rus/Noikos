@@ -29,6 +29,7 @@ private struct ChatWindow: View {
         ChatView(chat: chats.chat, catalog: chats.chat.catalog, showChats: { showChats = true })
             .id(ObjectIdentifier(chats.chat))
             .disabled(chats.changing)
+            .task { await chats.loadInitialHistory() }
             .sheet(isPresented: $showChats) { ConversationsView(chats: chats) }
             .tint(.indigo)
             .environment(\.locale, Locale(identifier: "ru_RU"))

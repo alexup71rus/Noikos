@@ -151,6 +151,14 @@ private struct ToolApprovalDenied: LocalizedError {
     var errorDescription: String? { "Действие отменено." }
 }
 
+private struct ActionCheckpointFailure: LocalizedError {
+    let completed: Bool
+    var errorDescription: String? {
+        completed ? "Действие выполнено, но сохранить его результат не удалось. Проверьте его перед повторной попыткой."
+                  : "Не удалось сохранить состояние чата. Действие не выполнялось."
+    }
+}
+
 struct ToolActivity: Identifiable, Codable {
     private(set) var id = UUID()
     let name: String
@@ -160,6 +168,32 @@ struct ToolActivity: Identifiable, Codable {
     var search: SearchEvidence?
     var result = ""
     var failed = false
+    // Older rows have neither field. Only a confirmed write can be replayed after an interruption.
+    enum WriteState: String, Codable {
+        case awaitingApproval, executing, completed, declined, failed, unknown
+    }
+    var writeState: WriteState?
+    var callID: String?
+
+    static let unknownResult = "Результат действия неизвестен. Проверьте его перед повторной попыткой."
+
+    mutating func markUnknown() {
+        writeState = .unknown
+        failed = true
+        result = Self.unknownResult
+    }
+
+    var statusLabel: String {
+        switch writeState {
+        case .awaitingApproval: return "Ждёт подтверждения"
+        case .declined: return "Отменено"
+        case .unknown: return "Результат неизвестен"
+        case .executing: return "Выполняется"
+        case .completed: return "Готово"
+        case .failed: return "Ошибка"
+        case nil: return failed ? "Ошибка" : result.isEmpty ? "Выполняется" : "Готово"
+        }
+    }
 
     static func label(_ name: String) -> String {
         switch name {
@@ -222,6 +256,8 @@ struct ChatItem: Identifiable, Codable {
     private(set) var id = UUID()
     let user: Bool
     var text = ""
+    // Missing messages keep their slot. The placeholder is UI-only.
+    var unavailable: Bool?
     var attachments: [Attachment] = []
     var activities: [ToolActivity] = []
     var artifacts: [Artifact] = []
@@ -244,17 +280,38 @@ struct ChatItem: Identifiable, Codable {
     var generationByStep: [ChatGeneration]?
     var utcOffset: Int?
     enum Interruption: String, Codable {
-        case stopped, closed, approvalNotGranted
+        case stopped, closed, approvalNotGranted, outputLimit
 
         var continuationNotice: String? {
             switch self {
             case .stopped: "Ответ остановлен"
             case .closed: "Ответ прерван при закрытии приложения."
             case .approvalNotGranted: nil
+            case .outputLimit: LocalEngineError.outputLimitReached.localizedDescription
             }
         }
     }
     var interruption: Interruption?
+    var continuesPrevious: Bool?
+
+    var hasUnconfirmedWrite: Bool {
+        activities.contains { $0.writeState == .unknown || $0.writeState == .executing }
+    }
+
+    var completedWriteIDs: Set<String> {
+        let writes = activities.filter { $0.writeState == .completed }
+        if activities.contains(where: { $0.writeState != nil }) { return Set(writes.compactMap(\.callID)) }
+        // Before per-action states were saved, only known write tools can be
+        // identified reliably. A proposal alone isn't evidence it was executed.
+        let names = ["fact_add", "fact_update", "fact_delete", "reminder_add", "reminder_edit", "mcp_call"]
+        let proposed = Set(toolTurns.flatMap(\.calls).filter { names.contains($0.name) }.map(\.id))
+        return Set(toolTurns.compactMap { turn in
+            guard turn.role == "tool", let id = turn.callID, proposed.contains(id), !turn.text.isEmpty else { return nil }
+            if let payload = try? JSONSerialization.jsonObject(with: Data(turn.text.utf8)) as? [String: Any],
+               payload["error"] != nil || payload["isError"] as? Bool == true { return nil }
+            return id
+        })
+    }
 
     var failedToolResponse: Bool {
         if let toolResponseFailed { return toolResponseFailed }
@@ -345,6 +402,8 @@ final class ChatSession: ObservableObject {
     @Published private(set) var items: [ChatItem] = []
     @Published private(set) var busy = false
     @Published private(set) var hasUnavailableHistory = false
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var historyRecoveryNotice: String?
     @Published private var studioAdapterSnapshot: (modelID: String, adapters: [ModelStudioAdapter])?
     @Published private var improvingSkill = false
     @Published var approval: ToolApproval?
@@ -449,7 +508,7 @@ final class ChatSession: ObservableObject {
     init(catalog: ModelCatalog, skills: SkillLibrary, hub: ToolHub,
          engine: any ChatInference = OnDeviceEngine(), defaults: UserDefaults = .standard, store: ChatStore? = nil,
          studioAdapterDirectory: URL = ModelStudioAdapter.directory,
-         loaded: Result<ChatSnapshot?, Error>? = nil) {
+         deferHistory: Bool = false) {
         self.engine = engine
         self.defaults = defaults
         self.store = store
@@ -459,34 +518,30 @@ final class ChatSession: ObservableObject {
         self.skills = skills
         self.hub = hub
         syncModel()
-        do {
-            let snapshot = try loaded.map { try $0.get() } ?? store?.load()
-            if let restored = snapshot {
-                items = restored.items
-                contextStart = restored.contextStart
-                currentScope = restored.currentScope
-                memory = restored.memory
-                usage = restored.usage
-            }
-        } catch {
-            hasUnavailableHistory = true
-            self.error = "Не удалось открыть сохранённую историю чата."
-        }
+        loadingHistory = deferHistory
+        if !deferHistory, let store { applyHistory(Result { try store.load() }) }
         refreshServers()
         skills.$disabledSkillIDs.dropFirst().sink { [weak self] disabled in
             guard let self else { return }
             if let selectedSkill, disabled.contains(selectedSkill) { self.selectedSkill = nil }
-            active = active.filter { !disabled.contains($0.key) }
-            updateActiveServers()
+            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled) }
+            if retained.count != active.count {
+                active = retained
+                updateActiveServers()
+            }
             self.hub.registerSkillServers(self.skills.skills.filter { !disabled.contains($0.id) }.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
         skills.$skills.dropFirst().sink { [weak self] updated in
             guard let self else { return }
-            // Reload invalidates previously approved bindings, even when the folder ID is unchanged.
-            active.removeAll()
-            updateActiveServers()
-            self.hub.registerSkillServers(updated.filter { !self.skills.disabledSkillIDs.contains($0.id) }.flatMap(\.servers))
+            let disabled = self.skills.disabledSkillIDs
+            if let selectedSkill, !self.skills.isEnabled(selectedSkill) { self.selectedSkill = nil }
+            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled) }
+            if retained.count != active.count {
+                active = retained
+                updateActiveServers()
+            }
+            self.hub.registerSkillServers(updated.filter { !disabled.contains($0.id) }.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
         catalog.$selection.combineLatest(catalog.$installed.map { $0.map(\.id) })
@@ -494,6 +549,41 @@ final class ChatSession: ObservableObject {
             .sink { [weak self] _ in self?.refreshStudioAdapters() }
             .store(in: &observers)
         monitorStudioAdapterDirectory()
+    }
+
+    func restoreHistory(directoryError: Error? = nil) async {
+        guard loadingHistory, let store else { return }
+        if let directoryError {
+            applyHistory(.failure(directoryError))
+            return
+        }
+        let preview: @Sendable ([ChatItem]) -> Void = { [weak self] recent in
+            Task { @MainActor in
+                guard let self, self.loadingHistory else { return }
+                self.items = recent
+            }
+        }
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try store.load(recent: preview) }
+        }.value
+        applyHistory(result)
+    }
+
+    private func applyHistory(_ result: Result<ChatSnapshot?, Error>) {
+        defer { loadingHistory = false }
+        switch result {
+        case .success(let restored?):
+            items = restored.items
+            historyRecoveryNotice = restored.recoveryNotice
+            contextStart = restored.contextStart
+            currentScope = restored.currentScope
+            memory = restored.memory
+            usage = restored.usage
+        case .success(nil): items = []
+        case .failure:
+            items = []
+            hasUnavailableHistory = true
+        }
     }
 
     func syncModel() {
@@ -695,7 +785,7 @@ final class ChatSession: ObservableObject {
     }
 
     func reset() {
-        guard !historyPaused, !busy, resetTask == nil else { return }
+        guard !loadingHistory, !historyPaused, !busy, resetTask == nil else { return }
         guard let store else { clearSession(); return }
         resetTask = Task { [weak self] in
             let result = await withCheckedContinuation { continuation in
@@ -716,6 +806,7 @@ final class ChatSession: ObservableObject {
         currentScope = ""
         if hasUnavailableHistory { error = nil }
         hasUnavailableHistory = false
+        historyRecoveryNotice = nil
         memory = ContextMemory()
         usage = 0
         draft = ""
@@ -727,7 +818,7 @@ final class ChatSession: ObservableObject {
 
     // A background notification can still reach the old session during a switch.
     func pauseHistory(discarding: Bool) async throws {
-        guard !historyPaused, !studioAdapterControlsDisabled, resetTask == nil, approval == nil,
+        guard !loadingHistory, !historyPaused, !studioAdapterControlsDisabled, resetTask == nil, approval == nil,
               skillDraft == nil else { throw SuperGemError("Дождитесь завершения текущего действия.") }
         historyPaused = true
         guard let store else { return }
@@ -757,7 +848,7 @@ final class ChatSession: ObservableObject {
     }
 
     private func saveChat(changedFrom row: Int, completion: (@Sendable () -> Void)? = nil) {
-        guard let store, !historyPaused, resetTask == nil, !items.isEmpty else { completion?(); return }
+        guard let store, !loadingHistory, !historyPaused, resetTask == nil, !items.isEmpty else { completion?(); return }
         store.save(historySnapshot, changedFrom: row) { [weak self] result in
             if case .failure = result {
                 Task { @MainActor in
@@ -766,6 +857,17 @@ final class ChatSession: ObservableObject {
             }
             completion?()
         }
+    }
+
+    // Both checkpoints share the store's serial queue with periodic saves. Never start a
+    // mutation if its durable state would still say it was waiting for permission.
+    private func checkpointWrite(row: Int, completed: Bool) async throws {
+        guard let store else { return }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                store.save(historySnapshot, changedFrom: row) { continuation.resume(with: $0) }
+            }
+        } catch { throw ActionCheckpointFailure(completed: completed) }
     }
 
     func stop() {
@@ -825,13 +927,49 @@ final class ChatSession: ObservableObject {
         refreshServers()
     }
 
-    func send() {
-        guard !historyPaused, !studioAdapterControlsDisabled, resetTask == nil else { return }
+    private func scope(for profile: RemoteProfile?) -> String {
+        profile.map { "remote." + GenerationSettings.key(fileID: "", remote: $0) } ?? "local"
+    }
+
+    func dismissHistoryNotice() { historyRecoveryNotice = nil }
+
+    private func originalQuestion(before answer: Int) -> ChatItem? {
+        var index = answer - 1
+        while index >= contextStart {
+            let question = items[index]
+            guard question.unavailable != true, items[index + 1].interruption == .outputLimit else { return nil }
+            if question.continuesPrevious != true { return question }
+            index -= 2
+        }
+        return nil
+    }
+
+    var canContinueReply: Bool {
+        guard !busy, !catalog.checkingModel, draft.isEmpty, attachments.isEmpty,
+              selectedSkill == nil, selectedGroup == nil, items.count - contextStart >= 2,
+              let last = items.last, last.interruption == .outputLimit,
+              !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              currentScope == scope(for: selectedRemote),
+              let original = originalQuestion(before: items.count - 1),
+              !isCaptioning || original.attachments.first?.availableJPEG != nil else { return false }
+        return catalog.isRemote || (catalog.current != nil && last.modelSHA256 == catalog.current?.sha256)
+    }
+
+    func continueReply() {
+        guard canContinueReply else { return }
+        send(continuing: true)
+    }
+
+    func send() { send(continuing: false) }
+
+    private func send(continuing: Bool) {
+        guard !loadingHistory, !historyPaused, !studioAdapterControlsDisabled, resetTask == nil else { return }
         guard !hasUnavailableHistory else {
             error = "История не открылась. В списке чатов можно начать новую переписку."
             return
         }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = continuing ? "Продолжи ответ с места остановки без повторов." :
+            draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         syncModel()
         var profile = selectedRemote
@@ -845,7 +983,12 @@ final class ChatSession: ObservableObject {
         guard profile != nil || model != nil else { error = "Сначала выберите модель."; return }
         guard !catalog.checkingModel else { error = "Подождите, проверяю возможности модели."; return }
         let caption = isCaptioning
-        if caption, attachments.count != 1 || attachments.first?.jpeg == nil {
+        let originals = continuing && caption ? items[items.count - 2].attachments : attachments
+        if originals.contains(where: { $0.photoUnavailable == true && (caption || $0.recoveredPhotoText == nil) }) {
+            error = "Фото недоступно. Прикрепите его заново или уберите из сообщения."
+            return
+        }
+        if caption, originals.count != 1 || originals.first?.availableJPEG == nil {
             error = LocalEngineError.captionRequiresImage.localizedDescription
             return
         }
@@ -861,13 +1004,13 @@ final class ChatSession: ObservableObject {
             error = "Для этой модели нужен модуль зрения. Проверьте его в списке моделей."
             return
         }
-        let originals = attachments
         var question = text
         if question.isEmpty {
             if caption { question = LocalPrompt.captionRequest }
             else { question = localQR ? "Распознай QR-код на фото." : "Разбери вложения." }
         }
         var item = ChatItem(user: true, text: question, attachments: originals)
+        if continuing { item.continuesPrevious = true }
         item.utcOffset = TimeZone.current.secondsFromGMT(for: item.createdAt)
         item.analyzesPhotos = features.vision && !localQR
         if localQR { item.localQR = true }
@@ -899,12 +1042,16 @@ final class ChatSession: ObservableObject {
         selectedSkill = nil
         selectedGroup = nil
         run { [self] in
+            if continuing {
+                try await continueText(request, caption: caption)
+                return
+            }
             if caption {
                 let turn = items[items.count - 2].turn(vision: true)
                 var measurement: ContextUsage?
                 do {
-                    _ = try await generate(request, messages: [turn], tools: [], forceTool: false,
-                                           streamText: true, canCompact: false, measurement: &measurement)
+                    _ = try await generate(request, messages: [turn], tools: [],
+                                           canCompact: false, measurement: &measurement)
                 } catch LocalEngineError.promptTooLong {
                     throw SuperGemError("Запрос не помещается в контекст. Сократите инструкцию или увеличьте окно в параметрах модели.")
                 }
@@ -931,12 +1078,38 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    // Keep the tail in the current request even when the previous generation filled the
+    // entire window. A continuation has no tools and cannot repeat earlier side effects.
+    private func continueText(_ request: GenerationRequest, caption: Bool) async throws {
+        let last = items.count - 3
+        guard let question = originalQuestion(before: last) else {
+            throw SuperGemError("Исходный вопрос недоступен. Отправьте новый запрос.")
+        }
+        let instruction = items[last + 1].text
+        let input = ContextMemory.toolFreeContinuation(question: question.text, partial: items[last].text,
+                                                       instruction: instruction, limit: request.limit)
+        var measurement: ContextUsage?
+        let messages: [Turn]
+        if caption {
+            messages = [Turn(role: "user", text: input.map(\.text).joined(separator: "\n"),
+                             images: question.attachments.compactMap(\.availableJPEG))]
+        } else {
+            messages = input
+        }
+        do {
+            let reply = try await generate(request, messages: messages, tools: [], canCompact: false, measurement: &measurement)
+            guard reply.calls.isEmpty else { throw LocalEngineError.invalidToolCall }
+        } catch LocalEngineError.promptTooLong {
+            throw SuperGemError("Для продолжения увеличьте окно контекста в параметрах модели.")
+        }
+    }
+
     func prepareContext(for profile: RemoteProfile?) {
-        let scope = profile.map { "remote." + GenerationSettings.key(fileID: "", remote: $0) } ?? "local"
-        guard scope != currentScope else { return }
-        contextStart = items.count
+        let scope = scope(for: profile)
+        guard let fresh = ContextMemory.forScopeChange(from: currentScope, to: scope, itemCount: items.count) else { return }
+        contextStart = fresh.start
         currentScope = scope
-        memory = ContextMemory(start: contextStart)
+        memory = fresh
         usage = 0
     }
 
@@ -973,6 +1146,10 @@ final class ChatSession: ObservableObject {
                 let row = items.count - 1
                 if Task.isCancelled || error is CancellationError {
                     items[row].markInterrupted(.stopped)
+                } else if case LocalEngineError.outputLimitReached = error {
+                    items[row].markInterrupted(.outputLimit)
+                } else if items[row].hasUnconfirmedWrite {
+                    items[row].problem = ToolActivity.unknownResult
                 } else {
                     items[row].problem = error.localizedDescription
                 }
@@ -1047,7 +1224,8 @@ final class ChatSession: ObservableObject {
         var previousRenderer: String?
         if let pinnedSkill {
             try activate(allowTools ? loadSkill(pinnedSkill) : skills.activateTextOnly(pinnedSkill))
-        } else if allowTools, toolsEnabled, pinnedGroup == nil, index - 2 >= contextStart,
+        } else if allowTools, toolsEnabled, pinnedGroup == nil, index - 3 >= contextStart,
+                  items[index - 3].unavailable != true, items[index - 2].unavailable != true,
                   items[index - 2].allowsCardContinuation, let recent = items[index - 2].recentCard,
                   let skill = try? loadSkill(recent.skillID), skill.id == recent.skillID,
                   skill.standaloneCard {
@@ -1057,6 +1235,8 @@ final class ChatSession: ObservableObject {
             if recent.rendered { previousRenderer = skill.id }
         }
         let deferTools = request.remote.map(OpenAIResponses.supportsAdditionalTools) ?? (request.model?.family == .lfm3)
+        let model = ChatGuidance.ModelContext(catalogName: request.remote == nil ? request.model?.builtInDisplayName : nil,
+                                              remote: request.remote != nil)
         var messages = [items[index - 1].turn(vision: request.capabilities.vision)]
         var previousCalls = Set<String>()
         var loadedCategories: [ChatToolCatalog.Category] = []
@@ -1098,7 +1278,8 @@ final class ChatSession: ObservableObject {
                 if !scoped.isEmpty { generation.systemSkills = skills.bundledIDs(in: scoped.map(\.id)) }
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
-                                        automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit)
+                                        automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
+                                        model: model)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
@@ -1145,7 +1326,8 @@ final class ChatSession: ObservableObject {
             }
             items[index].text = ""
 
-            var toolRound = [Turn(role: "assistant", text: answer.text, calls: answer.calls)]
+            let persistedRound = items[index].toolTurns.count
+            var toolRound = [Turn(role: "assistant", text: answer.text, calls: [])]
             for call in answer.calls {
                 try Task.checkCancellation()
                 previousCalls.insert(call.name + Self.json(call.arguments))
@@ -1188,8 +1370,9 @@ final class ChatSession: ObservableObject {
                         let added = updated.map(\.name).filter { !prior.contains($0) }
                         if !added.isEmpty { introducedTools = added }
                     }
-                } catch is ToolApprovalDenied {
-                    throw ToolApprovalDenied()
+                } catch let error where error is ToolApprovalDenied || error is ActionCheckpointFailure ||
+                    error is MCPHTTP.UnconfirmedResult {
+                    throw error
                 } catch let error as ToolHub.WebUnavailable {
                     // A provider failure affects only this answer. Never silently
                     // change the source selected by the user or a pinned skill.
@@ -1209,9 +1392,17 @@ final class ChatSession: ObservableObject {
                 }
                 // Finish with a text-only answer. Untrusted page text cannot trigger further actions.
                 if call.name == "web_read" { pageRead = true }
-                toolRound.append(Turn(role: "tool", text: result, callID: call.id, introducedTools: introducedTools))
+                let response = Turn(role: "tool", text: result, callID: call.id, introducedTools: introducedTools)
+                toolRound[0].calls.append(call)
+                toolRound.append(response)
+                // Persist each completed pair before the next tool can pause for
+                // approval or be interrupted.
+                items[index].toolTurns.replaceSubrange(persistedRound..., with: toolRound)
+                if let activity = items[index].activities.last,
+                   activity.callID == call.id, activity.writeState == .completed {
+                    try await checkpointWrite(row: index, completed: true)
+                }
             }
-            items[index].toolTurns.append(contentsOf: toolRound)
             toolRound[0].reasoning = answer.reasoning
             toolRound[0].responseItems = answer.responseItems
             messages.append(contentsOf: toolRound)
@@ -1276,54 +1467,26 @@ final class ChatSession: ObservableObject {
         let previousText = items[row].text
         var feedback = ""
         let initialCount = messages.count
-        let forecast: WeatherSkillTool.ForecastCheck?
-        if request.remote == nil, request.model?.family == .lfm3, active.isEmpty, completed.isEmpty,
-           tools.contains(where: { $0.name == WeatherSkillTool.definition.spec.name }),
-           items[row - 1].attachments.isEmpty {
-            var prior = row - 2
-            while prior > pendingMemory.start, items[prior].failedToolResponse { prior -= 2 }
-            let hasPrevious = prior > pendingMemory.start && items[prior].toolTurns.isEmpty && items[prior].problem == nil
-            forecast = .init(question: items[row - 1].text,
-                             lastQuestion: hasPrevious ? items[prior - 1].text : "",
-                             lastAnswer: hasPrevious ? items[prior].text : "")
-        } else {
-            forecast = nil
-        }
-        var retryForecast = false
         defer { messages.removeLast(messages.count - initialCount) }
         while true {
             try Task.checkCancellation()
             let issue: String
             var rejected: Reply?
             do {
-                let menu = retryForecast ? tools.filter { $0.name == WeatherSkillTool.definition.spec.name } : tools
-                let instruction = retryForecast ? ChatGuidance().instruction(tools: menu) : system
-                let answer = try await respond(request, system: instruction + feedback, current: &messages,
-                                               tools: menu, forceTool: retryForecast, streamText: forecast == nil,
+                let answer = try await respond(request, system: system + feedback, current: &messages,
+                                               tools: tools,
                                                candidate: &pendingMemory, generation: &generation)
-                // Never send a fabricated place to a service. Let a genuine
-                // clarification through, otherwise request the missing input here.
-                if forecast?.needsClarification(answer) == true ||
-                    (retryForecast && (answer.calls.count != 1 || !answer.calls.allSatisfy { forecast?.acceptsCity($0) == true })) {
-                    let question = "Для какого города показать прогноз?"
-                    items[row].text = previousText + question
-                    return (Reply(text: question), nil)
-                }
                 do {
-                    try Self.validateCalls(answer.calls, tools: menu, completed: completed, usedIDs: usedIDs)
+                    try Self.validateCalls(answer.calls, tools: tools, completed: completed, usedIDs: usedIDs)
                 } catch let failure as RejectedArguments {
                     rejected = answer
                     throw LocalEngineError.invalidToolArguments(failure.detail)
                 }
-                if answer.calls.isEmpty, forecast?.claimsForecast(answer.text) == true {
-                    issue = "У прогноза нет источника. Получи данные через weather, прежде чем называть значения."
-                } else if answer.calls.isEmpty, !tools.isEmpty, ChatGuidance.promisesToolAction(answer.text) {
+                if answer.calls.isEmpty, !tools.isEmpty, ChatGuidance.promisesToolAction(answer.text) {
                     issue = "Модель пообещала выполнить действие, но не вызвала инструмент."
                 } else {
-                    if forecast != nil, answer.calls.isEmpty { items[row].text = previousText + answer.text }
-                    return (answer, menu.map(\.name))
+                    return (answer, tools.map(\.name))
                 }
-                retryForecast = forecast?.canRetry == true
             } catch LocalEngineError.invalidToolCall {
                 issue = LocalEngineError.invalidToolCall.localizedDescription
             } catch LocalEngineError.invalidToolArguments(let reason) {
@@ -1350,9 +1513,7 @@ final class ChatSession: ObservableObject {
             // repair is context for subsequent rounds, not an unassisted choice.
             generation = ChatGeneration(.repair)
             let nextStep: String
-            if forecast != nil {
-                nextStep = "Если город известен, вызови weather прямо сейчас с параметром city. Страна необязательна. Если город неизвестен, спроси его."
-            } else if repairs == 1 {
+            if repairs == 1 {
                 nextStep = "Исправь вызов. Если не хватает данных, задай короткий вопрос пользователю и остановись."
             } else {
                 nextStep = "Не повторяй прошлую попытку. Если вызов невозможен, уточни недостающие данные или честно объясни ограничение."
@@ -1421,7 +1582,7 @@ final class ChatSession: ObservableObject {
     }
 
     private func respond(_ request: GenerationRequest, system: String, current: inout [Turn],
-                           tools: [ToolSpec], forceTool: Bool, streamText: Bool,
+                           tools: [ToolSpec],
                            candidate: inout ContextMemory, generation: inout ChatGeneration) async throws -> Reply {
         let currentRow = items.count - 2
         let autoCompact = request.settings.autoCompact
@@ -1455,13 +1616,13 @@ final class ChatSession: ObservableObject {
                         throw LocalEngineError.promptTooLong
                     }
                 }
-                let result = try await generate(request, messages: prompt, tools: tools, forceTool: forceTool,
-                                                streamText: streamText, canCompact: earlyLimit, measurement: &measurement)
+                let result = try await generate(request, messages: prompt, tools: tools,
+                                                canCompact: earlyLimit, measurement: &measurement)
                 // Capture the successful pass only, after any compaction. Studio
                 // checks the digest before edits and never imports the recap.
                 generation.recordMenu(tools)
                 generation.contextLimit = window
-                generation.thinking = request.thinking && !forceTool
+                generation.thinking = request.thinking
                 generation.historyCount = exchanges
                 generation.briefBeforeDepth = candidate.briefToolsBefore.map { (currentRow - $0) / 2 }
                 if let live = previous.last(where: { $0.1.calls.contains { $0.name == ToolSpec.activationName } }) {
@@ -1566,58 +1727,119 @@ final class ChatSession: ObservableObject {
         }
     }
 
-    private enum Event { case loading, text(String), reasoning(String), usage(Int), progress(Int, Int), context(ContextUsage) }
+    enum GenerationEvent: Sendable {
+        case loading, text(String), reasoning(String), usage(Int), progress(Int, Int), context(ContextUsage), publish
+    }
+
+    static func readGenerationEvents(_ stream: AsyncStream<GenerationEvent>,
+                                     sink: AsyncStream<GenerationEvent>.Continuation, hasPreviousReasoning: Bool,
+                                     updateItem: ((inout ChatItem) -> Void) -> Void,
+                                     onUsage: (Int) -> Void) async -> ContextUsage? {
+        var measuredContext: ContextUsage?
+        var pendingText = ""
+        var pendingReasoning = ""
+        var pendingDuration: TimeInterval = 0
+        var reasoningStart: ContinuousClock.Instant?
+        var reasoningState: Bool?
+        var receivedThought = false
+        var receivedText = false
+        var loading = false
+        var timer: Task<Void, Never>?
+
+        func finishThought() {
+            guard let since = reasoningStart else { return }
+            let elapsed = since.duration(to: .now).components
+            pendingDuration += Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            reasoningState = false
+            reasoningStart = nil
+        }
+
+        func publish() {
+            guard !pendingText.isEmpty || !pendingReasoning.isEmpty || reasoningState != nil else { return }
+            updateItem { item in
+                if !pendingText.isEmpty || !pendingReasoning.isEmpty { item.status = nil }
+                item.text += pendingText
+                item.reasoning += pendingReasoning
+                if let reasoningState { item.isReasoning = reasoningState }
+                if pendingDuration > 0 { item.reasoningDuration = (item.reasoningDuration ?? 0) + pendingDuration }
+            }
+            pendingText = ""
+            pendingReasoning = ""
+            pendingDuration = 0
+            reasoningState = nil
+        }
+
+        func schedulePublish() {
+            guard timer == nil else { return }
+            timer = Task {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                sink.yield(.publish)
+            }
+        }
+
+        // The producer finishes the stream on every exit. Drain everything
+        // before returning, even if the request itself was cancelled.
+        defer {
+            timer?.cancel()
+            finishThought()
+            publish()
+        }
+        for await event in stream {
+            switch event {
+            case .loading:
+                loading = true
+                publish()
+                updateItem { $0.status = "Загружаю модель…" }
+            case let .text(value):
+                guard !value.isEmpty else { continue }
+                finishThought()
+                pendingText += value
+                if receivedText {
+                    schedulePublish()
+                } else {
+                    receivedText = true
+                    publish()
+                }
+            case let .reasoning(value):
+                guard !value.isEmpty else { continue }
+                if !receivedThought && hasPreviousReasoning { pendingReasoning += "\n\n" }
+                receivedThought = true
+                if reasoningStart == nil { reasoningStart = .now }
+                reasoningState = true
+                pendingReasoning += value
+                schedulePublish()
+            case let .usage(tokens):
+                onUsage(tokens)
+                if loading {
+                    loading = false
+                    publish()
+                    updateItem { $0.status = "Готовлю ответ…" }
+                }
+            case let .progress(done, total):
+                publish()
+                updateItem { $0.status = prefillStatus(done: done, total: total, prompt: measuredContext?.tokens) }
+            case let .context(value):
+                measuredContext = value
+            case .publish:
+                timer = nil
+                publish()
+            }
+        }
+        return measuredContext
+    }
 
     private func generate(_ request: GenerationRequest, messages: [Turn], tools: [ToolSpec],
-                          forceTool: Bool, streamText: Bool, canCompact: Bool, measurement: inout ContextUsage?) async throws -> Reply {
+                          canCompact: Bool, measurement: inout ContextUsage?) async throws -> Reply {
         let row = items.count - 1
         items[row].status = request.remote == nil ? "Обрабатываю запрос…" : "Жду ответ сервера…"
         let initialText = items[row].text
-        let (stream, sink) = AsyncStream<Event>.makeStream()
-        var measuredContext: ContextUsage?
+        let (stream, sink) = AsyncStream<GenerationEvent>.makeStream()
         let reader = Task { @MainActor in
-            var start: Date?
-            var receivedThought = false
-            var loading = false
-            @MainActor func finishThought() {
-                if let since = start {
-                    items[row].reasoningDuration = (items[row].reasoningDuration ?? 0) + Date().timeIntervalSince(since)
-                    items[row].isReasoning = false
-                    start = nil
-                }
-            }
-            defer { finishThought() }
-            for await event in stream {
-                switch event {
-                case .loading:
-                    loading = true
-                    items[row].status = "Загружаю модель…"
-                case let .text(value):
-                    finishThought()
-                    items[row].status = nil
-                    items[row].text += value
-                case let .reasoning(value):
-                    guard !value.isEmpty else { continue }
-                    if !receivedThought && !items[row].reasoning.isEmpty { items[row].reasoning += "\n\n" }
-                    receivedThought = true
-                    if start == nil { start = Date() }
-                    items[row].status = nil
-                    items[row].isReasoning = true
-                    items[row].reasoning += value
-                case let .usage(tokens):
-                    usage = tokens
-                    if loading {
-                        loading = false
-                        items[row].status = "Готовлю ответ…"
-                    }
-                case let .progress(done, total):
-                    items[row].status = Self.prefillStatus(done: done, total: total, prompt: measuredContext?.tokens)
-                case let .context(value):
-                    measuredContext = value
-                }
-            }
+            await Self.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: !items[row].reasoning.isEmpty,
+                                            updateItem: { update in update(&items[row]) },
+                                            onUsage: { usage = $0 })
         }
-        let update: @Sendable (String) -> Void = { if streamText { sink.yield(.text($0)) } }
+        let update: @Sendable (String) -> Void = { sink.yield(.text($0)) }
         let options = LocalOptions(contextLimit: request.limit, temperature: request.settings.temperature,
                                    projector: request.projector, onReasoning: { sink.yield(.reasoning($0)) },
                                    onUsage: { sink.yield(.usage($0)) }, autoCompact: canCompact,
@@ -1630,18 +1852,21 @@ final class ChatSession: ObservableObject {
                 reply = try await RemoteEngine.generate(profile: profile, messages: messages, tools: tools, options: options, onText: update)
             } else if let model = request.model, let weight = request.weight {
                 reply = try await engine.generate(file: weight, family: model.family, messages: messages, tools: tools,
-                                                  thinking: request.thinking && !forceTool, forceTool: forceTool, options: options, onText: update)
+                                                  thinking: request.thinking, forceTool: false, options: options, onText: update)
             } else { throw SuperGemError("Выберите модель.") }
             sink.finish()
-            await reader.value
-            // A proposed forecast may be rejected before it has a source.
-            if streamText { items[row].text = initialText + reply.text }
-            items[row].status = nil
+            _ = await reader.value
+            let completeText = initialText + reply.text
+            if items[row].text != completeText || items[row].status != nil {
+                var item = items[row]
+                item.text = completeText
+                item.status = nil
+                items[row] = item
+            }
             return reply
         } catch {
             sink.finish()
-            await reader.value
-            measurement = measuredContext
+            measurement = await reader.value
             throw error
         }
     }
@@ -1661,9 +1886,10 @@ final class ChatSession: ObservableObject {
         let title = binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
         let readsPersonalData = binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name))
-        items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData))
+        let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
+        items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
+                                           writeState: mutates ? .awaitingApproval : nil, callID: call.id))
         do {
-            let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
             let privateRead = remote && readsPersonalData
             let outbound = (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
@@ -1685,11 +1911,20 @@ final class ChatSession: ObservableObject {
                     approval = .init(title: title, detail: explanation + detail)
                 }
                 try Task.checkCancellation()
+                // A declined follow-up must not reintroduce the proposal after
+                // a completed write. Ordinary lookups can still be discussed.
+                let keepLookups = items[row].completedWriteIDs.isEmpty && items[row].toolTurns.contains { turn in
+                    turn.calls.contains { ChatReplay.retains($0.name, live: false) }
+                }
+                if approved || keepLookups { items[row].interruption = nil }
                 guard approved else { throw ToolApprovalDenied() }
-                items[row].interruption = nil
                 if call.name == "web_search", searchProvider != hub.webSearchProvider {
                     throw SuperGemError("Поисковая система изменилась. Подтвердите новый запрос.")
                 }
+            }
+            if mutates {
+                items[row].activities[idx].writeState = .executing
+                try await checkpointWrite(row: row, completed: false)
             }
             try Task.checkCancellation()
             let result: String
@@ -1697,18 +1932,23 @@ final class ChatSession: ObservableObject {
             if let binding {
                 guard runtime.isCurrent(binding) else { throw SuperGemError("Инструмент навыка отключён.") }
                 let output = try await binding.invoke(call, hub: hub)
-                try Task.checkCancellation()
-                guard toolsEnabled, runtime.isCurrent(binding) else { throw SuperGemError("Инструмент навыка отключён.") }
-                let response = runtime.present(output, via: binding)
-                if let card = response.card {
-                    items[row].artifacts.append(card)
-                    items[row].recordCard(output.text)
+                // A cancellation after a successful write must not erase the receipt.
+                if !mutates { try Task.checkCancellation() }
+                if toolsEnabled, runtime.isCurrent(binding) {
+                    let response = runtime.present(output, via: binding)
+                    if let card = response.card {
+                        items[row].artifacts.append(card)
+                        items[row].recordCard(output.text)
+                    }
+                    if let source = output.source, !items[row].sources.contains(where: { $0.url == source }) {
+                        items[row].sources.append(SearchPage(title: binding.title, url: source))
+                    }
+                    items[row].activities[idx].resolvedPlace = output.detail
+                    result = response.text
+                } else {
+                    guard mutates else { throw SuperGemError("Инструмент навыка отключён.") }
+                    result = "Действие выполнено. Инструмент отключён, подробности скрыты."
                 }
-                if let source = output.source, !items[row].sources.contains(where: { $0.url == source }) {
-                    items[row].sources.append(SearchPage(title: binding.title, url: source))
-                }
-                items[row].activities[idx].resolvedPlace = output.detail
-                result = response.text
             } else if call.name == "create_skill" {
                 pendingSkillDraft = try SkillDraft.proposal(call)
                 result = "Черновик готов. Только пользователь может сохранить его в редакторе."
@@ -1754,8 +1994,14 @@ final class ChatSession: ObservableObject {
                 guard availableTools.contains(where: { $0.name == call.name }) else {
                     throw SuperGemError("Инструмент больше недоступен.")
                 }
-                let response = try await hub.execute(call, question: items[row - 1].text, contextLimit: limit)
-                try Task.checkCancellation()
+                // Reserve space for the reply, menu and call framing. The actual engine
+                // may need a smaller page later, in which case compaction also moves its offset.
+                let occupied = max(usage, ContextMemory.estimatedTokens(preceding))
+                let free = ContextUsage(tokens: occupied, limit: limit).hardInputLimit - occupied
+                let documentBudget = min(limit, max(225, free - 128)) * 2
+                let response = try await hub.execute(call, question: items[row - 1].text, contextLimit: limit,
+                                                     toolResultBytes: documentBudget)
+                if !mutates { try Task.checkCancellation() }
                 if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))
                     let evidence = SearchEvidence(provider: "Kiwix", articles: match.results, unavailable: match.unavailable)
@@ -1775,8 +2021,16 @@ final class ChatSession: ObservableObject {
                 }
             }
             items[row].activities[idx].result = result
+            if mutates { items[row].activities[idx].writeState = .completed }
             return result
         } catch {
+            if mutates {
+                if error is MCPHTTP.UnconfirmedResult {
+                    items[row].activities[idx].markUnknown()
+                    throw error
+                }
+                items[row].activities[idx].writeState = error is ToolApprovalDenied || error is CancellationError ? .declined : .failed
+            }
             items[row].activities[idx].failed = true
             items[row].activities[idx].result = error.localizedDescription
             throw error

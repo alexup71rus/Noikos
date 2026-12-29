@@ -89,7 +89,7 @@ enum QualityEvaluator {
                 } catch LocalEngineError.invalidToolArguments {
                     reply = nil
                     rejectedCall = true
-                } catch LocalEngineError.emptyReply {
+                } catch LocalEngineError.emptyReply, LocalEngineError.outputLimitReached {
                     reply = nil
                 } catch LocalEngineError.promptTooLong {
                     throw SuperGemError("Отложенный сценарий \(rowIndex + 1), сообщение \(index + 1), не помещается в контекст модели.")

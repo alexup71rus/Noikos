@@ -24,6 +24,65 @@ enum ReadOnlyLibrary {
         var unavailableSources: Set<String> = []
     }
 
+    final class PDFCache: @unchecked Sendable {
+        private struct Revision: Equatable {
+            let path: String
+            let device: dev_t
+            let inode: ino_t
+            let size: off_t
+            let modified: [Int]
+            let changed: [Int]
+
+            init?(_ url: URL) {
+                var info = stat()
+                guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+                path = url.path
+                device = info.st_dev
+                inode = info.st_ino
+                size = info.st_size
+                modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+                changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+            }
+        }
+
+        private let lock = NSLock()
+        private let extract: @Sendable (URL) throws -> String
+        private var entry: (revision: Revision, contents: String)?
+        private var generation = 0
+
+        init(extract: @escaping @Sendable (URL) throws -> String = { try Attachment.read($0).text }) {
+            self.extract = extract
+        }
+
+        // Called with active security-scoped access inside NSFileCoordinator.
+        func read(_ url: URL) throws -> String {
+            let revision = Revision(url)
+            let (cached, ticket) = lock.withLock { () -> (String?, Int) in
+                if let entry, entry.revision == revision { return (entry.contents, generation) }
+                entry = nil
+                return (nil, generation)
+            }
+            if let cached { return cached }
+            let contents = try extract(url)
+            try Task.checkCancellation()
+            // Hold only the most recent PDF's decoded text. Search results and
+            // downloaded or rendered pages never enter the cache.
+            if let revision, revision == Revision(url), contents.utf8.count <= 400_000 {
+                lock.withLock {
+                    if generation == ticket { entry = (revision, contents) }
+                }
+            }
+            return contents
+        }
+
+        func invalidate() {
+            lock.withLock {
+                generation &+= 1
+                entry = nil
+            }
+        }
+    }
+
     struct UnavailableSource: LocalizedError {
         let id: String
         let name: String
@@ -105,7 +164,8 @@ enum ReadOnlyLibrary {
     }
 
     static func execute(name: String, path: String, query: String, offset: Int, cursor: String,
-                        sources: [DocumentSource], localURL: URL) throws -> Result {
+                        sources: [DocumentSource], localURL: URL, resultBytes: Int = 16_384,
+                        pdfCache: PDFCache? = nil) throws -> Result {
         try Task.checkCancellation()
         guard offset >= 0 else { throw SuperGemError("offset должен быть неотрицательным.") }
         guard name == "library_list" || name == "library_read" || name == "library_search" else {
@@ -114,26 +174,34 @@ enum ReadOnlyLibrary {
         let target = try resolveTarget(path, sources: sources)
         if name == "library_search" {
             return try search(targets: target.map { [$0] } ?? sources.map { Target(source: $0, components: []) },
-                              query: query, cursor: cursor, localURL: localURL)
+                              query: query, cursor: cursor, localURL: localURL, resultBytes: resultBytes)
         }
         if name == "library_list", target == nil {
             return try Result(json: listPage(sources.map {
                 Target(source: $0, components: []).item(name: $0.name, kind: $0.kind)
-            }, offset: offset))
+            }, offset: offset, resultBytes: resultBytes))
         }
         guard let target else { throw SuperGemError("Укажите путь к файлу из списка источников.") }
+        var completed = false
+        defer { if name == "library_read" && !completed { pdfCache?.invalidate() } }
         do {
             let json = try withSource(target.source, localURL: localURL) { root in
                 let url = try selection(root, target: target)
-                if name == "library_read" { return try read(url, root: root, target: target, offset: offset) }
+                if name == "library_read" {
+                    let contents = try text(url, root: root, target: target, isSearch: false, pdfCache: pdfCache).contents
+                    let start = min(contents.count, offset)
+                    return try readPage(contents.dropFirst(start), path: target.path, source: target.source.name,
+                                        offset: start, resultBytes: resultBytes, question: query)
+                }
                 if try url.resourceValues(forKeys: itemKeys).isRegularFile == true {
                     let displayName = target.components.last ?? target.source.name
-                    return try listPage([target.item(name: displayName, kind: .file)], offset: offset)
+                    return try listPage([target.item(name: displayName, kind: .file)], offset: offset, resultBytes: resultBytes)
                 }
                 let directory = try children(url, root: root, target: target)
                 let entries = directory.entries.map { target.child($0.name).item(name: $0.name, kind: $0.kind) }
-                return try listPage(entries, offset: offset, unreadable: directory.unreadable)
+                return try listPage(entries, offset: offset, unreadable: directory.unreadable, resultBytes: resultBytes)
             }
+            completed = true
             return Result(json: json, openedSources: [target.source.id])
         } catch let error as UnavailableSource { throw error }
         catch is CancellationError { throw CancellationError() }
@@ -265,12 +333,19 @@ enum ReadOnlyLibrary {
         lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
     }
 
-    private static func listPage(_ entries: [[String: String]], offset: Int, unreadable: Int = 0) throws -> String {
+    private static func listPage(_ entries: [[String: String]], offset: Int, unreadable: Int = 0, resultBytes: Int) throws -> String {
         let start = min(entries.count, offset)
-        let page = Array(entries.dropFirst(start).prefix(listLimit))
-        let end = start + page.count
-        return try toolJSON(["entries": page, "next_offset": end < entries.count ? end as Any : NSNull(),
-                             "truncated": end < entries.count, "skipped_unreadable_items": unreadable])
+        return try boundedList(entries.dropFirst(start), offset: start, unreadable: unreadable, resultBytes: resultBytes)
+    }
+
+    private static func boundedList(_ entries: ArraySlice<[String: String]>, offset: Int, unreadable: Int,
+                                    hasMore: Bool = false, resultBytes: Int) throws -> String {
+        try boundedPage(count: min(listLimit, entries.count), resultBytes: resultBytes) { count in
+            let truncated = hasMore || count < entries.count
+            return try toolJSON(["entries": Array(entries.prefix(count)),
+                                 "next_offset": truncated ? offset + count as Any : NSNull(),
+                                 "truncated": truncated, "skipped_unreadable_items": unreadable])
+        }
     }
 
     private static func canRead(_ url: URL) -> Bool {
@@ -286,7 +361,8 @@ enum ReadOnlyLibrary {
         return metadata.st_flags & UInt32(SF_DATALESS) == 0
     }
 
-    private static func text(_ url: URL, root: Root, target: Target, isSearch: Bool) throws -> (contents: String, omittedPDFPages: Int) {
+    private static func text(_ url: URL, root: Root, target: Target, isSearch: Bool,
+                             pdfCache: PDFCache? = nil) throws -> (contents: String, omittedPDFPages: Int) {
         guard canRead(url) else { throw SuperGemError("Поддерживаются текстовые файлы, PDF и XLSX.") }
         let extensionType = url.pathExtension.lowercased()
         let isDocument = documentExtensions.contains(extensionType)
@@ -301,6 +377,7 @@ enum ReadOnlyLibrary {
                 throw SuperGemError(isDocument ? "Файл больше 32 МБ." : "Текстовый файл больше 2 МБ.")
             }
             if isDocument {
+                if extensionType == "pdf", !isSearch, let pdfCache { return (try pdfCache.read(file), 0) }
                 let attachment = try Attachment.read(file, recognizeScannedPDF: !isSearch)
                 return (attachment.text, attachment.omittedPDFPages)
             }
@@ -316,15 +393,120 @@ enum ReadOnlyLibrary {
         }
     }
 
-    private static func read(_ url: URL, root: Root, target: Target, offset: Int) throws -> String {
-        let contents = try text(url, root: root, target: target, isSearch: false).contents
-        let start = min(contents.count, offset)
-        let remaining = contents.dropFirst(start)
-        let page = remaining.prefix(6_000)
-        let end = start + page.count
-        let hasNext = page.endIndex < remaining.endIndex
-        return try toolJSON(["path": target.path, "source": target.source.name, "text": String(page),
-                             "next_offset": hasNext ? end as Any : NSNull(), "truncated": hasNext])
+    private static func readPage(_ contents: Substring, path: String, source: String, offset: Int,
+                                 hasMore: Bool = false, resultBytes: Int, question: String,
+                                 previousExcerpt: [String: Any]? = nil) throws -> String {
+        // The size limit applies to the serialized result, including escaping, while offsets are
+        // character positions in the original document.
+        let page = contents.prefix(6_000)
+        func encode(_ count: Int, excerpt: [String: Any]? = nil) throws -> String {
+            let text = page.prefix(count)
+            let truncated = hasMore || text.endIndex < contents.endIndex
+            var result: [String: Any] = ["path": path, "source": source, "text": String(text),
+                                        "next_offset": truncated ? offset + count as Any : NSNull(), "truncated": truncated]
+            result["relevant_excerpt"] = excerpt
+            return try toolJSON(result)
+        }
+        // A separate quote is never part of the continuous page. Moving next_offset
+        // past the quote would silently skip the intervening text.
+        let count = page.count
+        var quote = previousExcerpt
+        if quote == nil, !question.isEmpty {
+            let full = try encode(count)
+            if full.utf8.count <= resultBytes { return full }
+            if let match = relevantExcerpt(page, question: question, offset: offset),
+               let start = match["offset"] as? Int, let text = match["text"] as? String,
+               try encode(start - offset + text.count).utf8.count > resultBytes {
+                quote = match
+            }
+        }
+        if let quote, count > 1, try encode(1, excerpt: quote).utf8.count <= resultBytes * 3 / 4 {
+            return try boundedPage(count: count, resultBytes: resultBytes) { try encode($0, excerpt: quote) }
+        }
+        return try boundedPage(count: count, resultBytes: resultBytes) { try encode($0) }
+    }
+
+    private static func relevantExcerpt(_ page: Substring, question: String, offset: Int) -> [String: Any]? {
+        let words = question.prefix(512).split { !$0.isLetter && !$0.isNumber }
+        let terms = Set(words.filter { $0.count >= 4 || $0.allSatisfy(\.isNumber) }.map { $0.lowercased() })
+        guard !terms.isEmpty else { return nil }
+        var best: Substring?
+        var score = 0
+        for line in page.split(whereSeparator: \.isNewline) {
+            let matches = line.split { !$0.isLetter && !$0.isNumber }.filter { terms.contains($0.lowercased()) }
+            guard let first = matches.first else { continue }
+            let rank = Set(matches.map { $0.lowercased() }).count
+            if rank > score {
+                let begin = line[..<first.startIndex].suffix(16).startIndex
+                best = line[begin...].prefix(72)
+                score = rank
+                if rank == terms.count { break }
+            }
+        }
+        guard let best else { return nil }
+        return ["text": String(best), "offset": offset + page.distance(from: page.startIndex, to: best.startIndex)]
+    }
+
+    // Keep at least one indivisible item when the path or cursor alone requires more space.
+    // An empty page with the same continuation would leave the caller unable to advance.
+    private static func boundedPage(count: Int, resultBytes: Int, encode: (Int) throws -> String) throws -> String {
+        let full = try encode(count)
+        guard full.utf8.count > resultBytes, count > 1 else { return full }
+        var best = try encode(1)
+        var low = 2
+        var high = count - 1
+        while low <= high {
+            let middle = (low + high) / 2
+            let candidate = try encode(middle)
+            if candidate.utf8.count <= resultBytes {
+                best = candidate
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return best
+    }
+
+    static func compactResult(_ object: [String: Any], call: ToolCall, resultBytes: Int, question: String) throws -> String? {
+        let offset = call.arguments["offset"] as? Int ?? 0
+        guard offset >= 0 else { return nil }
+        switch call.name {
+        case "library_read":
+            guard let path = object["path"] as? String, let source = object["source"] as? String,
+                  let text = object["text"] as? String, offset <= Int.max - text.count,
+                  let next = object["next_offset"],
+                  next is NSNull || next as? Int == offset + text.count else { return nil }
+            return try readPage(text[...], path: path, source: source, offset: offset,
+                                hasMore: !(next is NSNull), resultBytes: resultBytes, question: question,
+                                previousExcerpt: object["relevant_excerpt"] as? [String: Any])
+        case "library_list":
+            guard let entries = object["entries"] as? [[String: String]], offset <= Int.max - entries.count,
+                  let next = object["next_offset"],
+                  next is NSNull || next as? Int == offset + entries.count else { return nil }
+            return try boundedList(entries[...], offset: offset, unreadable: object["skipped_unreadable_items"] as? Int ?? 0,
+                                   hasMore: !(next is NSNull), resultBytes: resultBytes)
+        case "library_search":
+            guard let matches = object["matches"] as? [[String: Any]], object["next_cursor"] != nil,
+                  let query = call.arguments["query"] as? String else { return nil }
+            // The cursor covers all rows on this page. Keep them even if the snippets
+            // need shortening, so an already reported match remains reachable.
+            var reduced = object
+            let width = max(40, resultBytes / max(1, matches.count) / 2)
+            reduced["matches"] = matches.map { row in
+                guard row["kind"] as? String == "content", let text = row["text"] as? String,
+                      text.utf8.count > width, let hit = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+                    return row
+                }
+                var match = row
+                match["text"] = String(text[..<hit.lowerBound].suffix(10)) +
+                    String(text[hit]) + String(text[hit.upperBound...].prefix(16))
+                return match
+            }
+            return try toolJSON(reduced)
+        default:
+            return nil
+        }
     }
 
     private struct Position: Codable {
@@ -344,7 +526,7 @@ enum ReadOnlyLibrary {
         let position: Position
     }
 
-    private static func search(targets: [Target], query: String, cursor: String, localURL: URL) throws -> Result {
+    private static func search(targets: [Target], query: String, cursor: String, localURL: URL, resultBytes: Int) throws -> Result {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, query.utf8.count <= 1024 else {
             throw SuperGemError("Укажите искомый текст длиной до 1024 байт.")
         }
@@ -387,18 +569,24 @@ enum ReadOnlyLibrary {
             search.resume = nil
         }
 
-        let next = try search.next.map {
-            try JSONEncoder().encode(Cursor(signature: signature, position: $0)).base64EncodedString()
-        }
         var response: [String: Any] = [
-            "matches": search.matches, "next_cursor": next.map { $0 as Any } ?? NSNull(), "truncated": next != nil,
             "skipped_cloud_files": search.skippedCloud, "skipped_unreadable_items": search.skippedUnreadable,
-            "skipped_pdf_scan_pages": search.skippedPDFPages,
-            "partial": next != nil || search.skippedCloud > 0 || search.skippedUnreadable > 0
-                || search.skippedPDFPages > 0 || !problems.isEmpty
+            "skipped_pdf_scan_pages": search.skippedPDFPages
         ]
         if !problems.isEmpty { response["unavailable"] = problems }
-        return try Result(json: toolJSON(response), openedSources: opened, unavailableSources: unavailable)
+        let partial = search.skippedCloud > 0 || search.skippedUnreadable > 0 || search.skippedPDFPages > 0 || !problems.isEmpty
+        let json = try boundedPage(count: search.matches.count, resultBytes: resultBytes) { count in
+            let continuation = count < search.matches.count ? search.matches[count].position : search.next
+            let next = try continuation.map {
+                try JSONEncoder().encode(Cursor(signature: signature, position: $0)).base64EncodedString()
+            }
+            response["matches"] = search.matches.prefix(count).map { $0.item }
+            response["next_cursor"] = next.map { $0 as Any } ?? NSNull()
+            response["truncated"] = next != nil
+            response["partial"] = partial || next != nil
+            return try toolJSON(response)
+        }
+        return Result(json: json, openedSources: opened, unavailableSources: unavailable)
     }
 
     private struct SearchPage {
@@ -406,7 +594,7 @@ enum ReadOnlyLibrary {
         var resume: Position?
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))
         var next: Position?
-        var matches: [[String: Any]] = []
+        var matches: [(item: [String: Any], position: Position)] = []
         var skippedCloud = 0
         var skippedUnreadable = 0
         var skippedPDFPages = 0
@@ -453,7 +641,7 @@ enum ReadOnlyLibrary {
         private mutating func visitFile(_ url: URL, root: Root, target: Target, firstLine: Int) throws {
             let name = target.components.last ?? target.source.name
             if firstLine == 0, name.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
-                matches.append(["path": target.path, "source": target.source.name, "kind": "name", "text": name])
+                matches.append((["path": target.path, "source": target.source.name, "kind": "name", "text": name], Position(target)))
                 if matches.count == matchLimit {
                     if canRead(url) { next = Position(target, line: 1) }
                     return
@@ -477,7 +665,7 @@ enum ReadOnlyLibrary {
                 let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
                 let query = query
                 let budget = matchLimit - matches.count
-                var fileMatches: [[String: Any]] = []
+                var fileMatches: [(item: [String: Any], position: Position)] = []
                 var nextLine: Int?
                 var line = 0
                 extraction.contents.enumerateLines { value, stop in
@@ -485,8 +673,8 @@ enum ReadOnlyLibrary {
                     if Task.isCancelled { stop = true; return }
                     guard line >= firstLine, let range = value.range(of: query, options: options) else { return }
                     let snippet = String(value[..<range.lowerBound].suffix(75)) + String(value[range.lowerBound...].prefix(175))
-                    fileMatches.append(["path": target.path, "source": target.source.name, "kind": "content",
-                                        "line": line, "text": snippet])
+                    fileMatches.append((["path": target.path, "source": target.source.name, "kind": "content",
+                                         "line": line, "text": snippet], Position(target, line: line)))
                     if fileMatches.count == budget {
                         nextLine = line + 1
                         stop = true

@@ -39,6 +39,7 @@
 		49523140A532439FC04F47E9 /* ModelCapabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 166D4A636DB9278F108EDEA9 /* ModelCapabilities.swift */; };
 		4B3C7F3F29CBFE9CBC15FEB2 /* ZIMReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5952B2048F2FB555E20C453E /* ZIMReader.swift */; };
 		4B7BC624AB692B6EC918C414 /* AttachmentPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60495A3F93AE4B9580A0203B /* AttachmentPreview.swift */; };
+		AD13B90D3227B61E261D8CF2 /* ChatDefaults.json in Resources */ = {isa = PBXBuildFile; fileRef = AD13B90D3227B61E261D8CF1 /* ChatDefaults.json */; };
 		4F8A1A598108D86AAED5D97C /* Bundled in Resources */ = {isa = PBXBuildFile; fileRef = 495D343B37EF2DA5CA0FBB4C /* Bundled */; };
 		BAAC08115DECCABB70130001 /* Gemma4Template in Resources */ = {isa = PBXBuildFile; fileRef = BAAC08115DECCABB70130002 /* Gemma4Template */; };
 		50DBB76729FE86AA3075CE51 /* ModelsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAE409E6BA2D0B17DB84C945 /* ModelsView.swift */; };
@@ -124,6 +125,7 @@
 		3C3B496CF0CC4075B0C2B187 /* ArticleText.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArticleText.swift; sourceTree = "<group>"; };
 		39499F9750F14029A2F9385B /* WebArticle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WebArticle.swift; sourceTree = "<group>"; };
 		11D126D3CEB200AB115731AE /* SkillsSettingsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillsSettingsView.swift; sourceTree = "<group>"; };
+		AD13B90D3227B61E261D8CF1 /* ChatDefaults.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = ChatDefaults.json; sourceTree = "<group>"; };
 		11E44EF196312979F5E93440 /* Contracts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Contracts.swift; sourceTree = "<group>"; };
 		166D4A636DB9278F108EDEA9 /* ModelCapabilities.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ModelCapabilities.swift; sourceTree = "<group>"; };
 		DD4A2DA79FBE4D178497FB7F /* AdapterImport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AdapterImport.swift; sourceTree = "<group>"; };
@@ -330,6 +332,7 @@
 				5AD67E81B4F62C4B95119BF4 /* ChatSession.swift */,
 				640E70BAF0654F96A666FE0D /* ChatStore.swift */,
 				7FA56459C2A37B62E2483E39 /* PhoneChats.swift */,
+				AD13B90D3227B61E261D8CF1 /* ChatDefaults.json */,
 				11E44EF196312979F5E93440 /* Contracts.swift */,
 				FBBB8C667EB189765693DE36 /* ModelCatalog.swift */,
 				DD4A2DA79FBE4D178497FB7F /* AdapterImport.swift */,
@@ -510,6 +513,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AD13B90D3227B61E261D8CF2 /* ChatDefaults.json in Resources */,
 				4F8A1A598108D86AAED5D97C /* Bundled in Resources */,
 				BAAC08115DECCABB70130001 /* Gemma4Template in Resources */,
 				6DE40BA101F29189A4357AAA /* Licenses in Resources */,

@@ -23,7 +23,7 @@ enum StudioInference {
                                                      thinking: false, options: options) { send(.token($0)) }
             } catch let error as LocalEngineError {
                 switch error {
-                case .invalidToolCall, .invalidToolArguments, .emptyReply:
+                case .invalidToolCall, .invalidToolArguments, .emptyReply, .outputLimitReached:
                     // An invalid base response is itself a useful comparison result.
                     send(.rejected(adapted, error.localizedDescription))
                     continue

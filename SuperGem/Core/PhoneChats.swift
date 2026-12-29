@@ -26,6 +26,7 @@ private struct PhoneHistoryFiles: Sendable {
     }
 
     func archived() throws -> [(PhoneConversation, URL)] {
+        guard try isDirectory(archive, allowOtherFileTypes: false) else { return [] }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let folders: [URL]
         do {
@@ -39,6 +40,30 @@ private struct PhoneHistoryFiles: Sendable {
                                                              modified: values.contentModificationDate ?? .distantPast)
             return (row, folder)
         }
+    }
+
+    func archiveSlots() throws -> [URL] {
+        guard try isDirectory(archive, allowOtherFileTypes: false) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+            .filter { UUID(uuidString: $0.lastPathComponent) != nil }
+    }
+
+    // lstat checks the entry itself, including a dangling symbolic link.
+    func isDirectory(_ path: URL, allowOtherFileTypes: Bool = true) throws -> Bool {
+        var attributes = stat()
+        guard lstat(path.path, &attributes) == 0 else {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if attributes.st_mode & S_IFMT == S_IFDIR { return true }
+        if allowOtherFileTypes { return false }
+        throw SuperGemError("Папка «\(path.lastPathComponent)» недоступна.")
+    }
+
+    func deleteDirectory(_ path: URL, allowOtherFileTypes: Bool) throws {
+        guard try isDirectory(path, allowOtherFileTypes: allowOtherFileTypes) else { return }
+        do { try FileManager.default.removeItem(at: path) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
     func exchange(outgoing: PhoneConversation?, incoming: URL?) throws -> URL? {
@@ -89,7 +114,8 @@ final class PhoneChats: ObservableObject {
 
     @Published private(set) var chat: ChatSession
     @Published private(set) var activeID: UUID
-    @Published private(set) var changing = false
+    @Published private(set) var changing = true
+    private var needsInitialLoad = true
     @Published private var history: [PhoneConversation] = []
     @Published private var title: String?
     @Published var problem: String?
@@ -106,13 +132,29 @@ final class PhoneChats: ObservableObject {
         self.files = files
         self.defaults = defaults
         self.adapters = adapters
-        let header = files.header(in: files.current)
-        self.activeID = header?.id ?? UUID()
-        self.title = header?.title
+        self.activeID = UUID()
         self.chat = ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: defaults,
-                                store: ChatStore(directory: files.current), studioAdapterDirectory: adapters)
+                                store: ChatStore(directory: files.current), studioAdapterDirectory: adapters, deferHistory: true)
+    }
+
+    func loadInitialHistory() async {
+        guard needsInitialLoad else { return }
+        needsInitialLoad = false
+        defer { changing = false }
+        let files = self.files
+        let current = await Task.detached(priority: .userInitiated) {
+            Result { try files.isDirectory(files.current, allowOtherFileTypes: false) ? files.header(in: files.current) : nil }
+        }.value
+        switch current {
+        case .success(let header):
+            if let header { activeID = header.id; title = header.title }
+            await chat.restoreHistory()
+        case .failure(let error):
+            await chat.restoreHistory(directoryError: error)
+        }
         do {
-            for (row, folder) in try files.archived() {
+            let archived = try await Task.detached(priority: .userInitiated) { try files.archived() }.value
+            for (row, folder) in archived {
                 guard row.id != activeID, folders[row.id] == nil else {
                     throw SuperGemError("Найдены две переписки с одинаковым идентификатором.")
                 }
@@ -122,7 +164,7 @@ final class PhoneChats: ObservableObject {
         } catch { problem = "Не удалось открыть список чатов. \(error.localizedDescription)" }
     }
 
-    private var hasTranscript: Bool { !chat.items.isEmpty || chat.hasUnavailableHistory }
+    private var hasTranscript: Bool { !chat.items.isEmpty || chat.hasUnavailableHistory || chat.historyRecoveryNotice != nil }
     private var hasDraft: Bool { !chat.draft.isEmpty || !chat.attachments.isEmpty }
     private var activeRow: PhoneConversation? {
         guard hasTranscript || hasDraft else { return nil }
@@ -135,6 +177,13 @@ final class PhoneChats: ObservableObject {
         var list = history
         if let activeRow { list.append(activeRow) }
         return list.sorted { $0.modified > $1.modified }
+    }
+    var canRemoveAll: Bool {
+        if !conversations.isEmpty { return true }
+        do {
+            if try files.isDirectory(files.current, allowOtherFileTypes: false) { return true }
+            return try files.archiveSlots().contains { try files.isDirectory($0) }
+        } catch { return true }
     }
 
     func rename(_ id: UUID, to value: String) {
@@ -200,23 +249,63 @@ final class PhoneChats: ObservableObject {
         await chat.engine.resetConversation()
         chat.hub.setSkillServers([])
         let store = ChatStore(directory: files.current)
-        let loaded = await Task.detached(priority: .userInitiated) { Result { try store.load() } }.value
         let next = ChatSession(catalog: chat.catalog, skills: chat.skills, hub: chat.hub, engine: chat.engine,
-                               defaults: defaults, store: store, studioAdapterDirectory: adapters, loaded: loaded)
+                               defaults: defaults, store: store, studioAdapterDirectory: adapters, deferHistory: true)
         activeID = selected?.id ?? UUID()
         title = selected?.title
+        chat = next
+        await next.restoreHistory()
         if let draft = drafts.removeValue(forKey: activeID) {
-            if next.items.isEmpty && !next.hasUnavailableHistory { title = draft.title }
+            if next.items.isEmpty && !next.hasUnavailableHistory && next.historyRecoveryNotice == nil { title = draft.title }
             next.draft = draft.text
             next.attachments = draft.files
             if let skill = draft.skill, next.isSkillAvailable(skill) { next.selectedSkill = skill }
             if let group = draft.group, next.availableTools.contains(where: group.includes) { next.selectedGroup = group }
         }
-        chat = next
     }
 
     func remove(_ id: UUID) async { await remove(ids: [id]) }
-    func removeAll() async { await remove(ids: Set(conversations.map(\.id))) }
+    func removeAll() async {
+        guard !changing, !chat.busy else { return }
+        changing = true
+        defer { changing = false }
+        do { try await chat.pauseHistory(discarding: true) }
+        catch { problem = error.localizedDescription; return }
+
+        let result = await Self.deleteAll(files)
+        let removed = history.filter { row in
+            guard let folder = folders[row.id] else { return true }
+            return result.archiveError == nil && result.failures[folder.path] == nil
+        }
+        let removedIDs = Set(removed.map(\.id))
+        history.removeAll { removedIDs.contains($0.id) }
+        for id in removedIDs {
+            folders[id] = nil
+            drafts[id] = nil
+        }
+        if result.failures[files.current.path] == nil {
+            await activate(nil)
+        } else {
+            chat.resumeHistory()
+        }
+        let errors = [result.archiveError].compactMap { $0 } + result.failures.values
+        problem = errors.isEmpty ? nil : "Не удалось удалить все чаты. " + Set(errors).sorted().joined(separator: "\n")
+    }
+
+    private nonisolated static func deleteAll(_ files: PhoneHistoryFiles) async
+        -> (archiveError: String?, failures: [String: String]) {
+        var failures: [String: String] = [:]
+        var archiveError: String?
+        do {
+            for slot in try files.archiveSlots() {
+                do { try files.deleteDirectory(slot, allowOtherFileTypes: true) }
+                catch { failures[slot.path] = error.localizedDescription }
+            }
+        } catch { archiveError = error.localizedDescription }
+        do { try files.deleteDirectory(files.current, allowOtherFileTypes: false) }
+        catch { failures[files.current.path] = error.localizedDescription }
+        return (archiveError, failures)
+    }
 
     private func remove(ids: Set<UUID>) async {
         guard !changing, !chat.busy, !ids.isEmpty else { return }

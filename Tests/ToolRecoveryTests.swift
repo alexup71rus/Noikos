@@ -241,6 +241,20 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertNil(chat.items.last?.problem)
     }
 
+    @MainActor func testDuplicateMutationDoesNotWriteTwice() async throws {
+        let text = "Синтетическая запись"
+        let engine = ToolRecoveryFixture([
+            .call("fact_add", ["text": text]),
+            .call("fact_add", ["text": text]),
+            .text("Записал.")
+        ])
+        let chat = try await submit("Добавь запись в память.", approve: true, engine: engine)
+        XCTAssertEqual(chat.hub.facts.count(where: { $0.text == text }), 1)
+        XCTAssertEqual(chat.items.last?.toolTurns.flatMap(\.calls).map(\.name), ["fact_add"])
+        let requests = await engine.requests
+        XCTAssertEqual(requests.map(\.resultIDs).map(\.count), [0, 1, 1])
+    }
+
     @MainActor func testInvalidToolCallGetsFeedbackAndCanAnswer() async throws {
         for error in [LocalEngineError.invalidToolCall, .invalidToolArguments("Отсутствует обязательное поле city.")] {
             let engine = ToolRecoveryFixture([.failure(error), .text("Готово")])
@@ -415,76 +429,42 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(requests.last?.messages.contains { $0.contains("Не удалось завершить") } == true)
     }
 
-    @MainActor func testMissingWeatherCityCannotTriggerInventedLookup() async throws {
-        for attempt in [ToolRecoveryFixture.Step.call("weather", ["city": "Казань"]),
-                        .text("Начну поиск погоды в Казани."), .text("Сейчас в Казани +14 °C.")] {
-            let engine = ToolRecoveryFixture([.text("Привет!"), attempt])
-            let chat = try await submit("Привет", followUps: ["Погода"], makeHub: { store, archives in
-                let native = NativeSkillTools(defaults: store, weather: { _ in
-                    XCTFail("No city was supplied")
-                    throw CancellationError()
-                })
-                return ToolHub(defaults: store, kiwix: archives, nativeSkills: native)
-            }, family: .lfm3, engine: engine)
-            XCTAssertTrue(chat.items.last?.text.contains("города") == true)
-            XCTAssertFalse(chat.items.last?.text.contains("Казани") == true)
-            XCTAssertTrue(chat.items.last?.activities.isEmpty == true)
-            XCTAssertTrue(chat.items.last?.toolTurns.isEmpty == true)
+    @MainActor func testWeatherClarificationUsesNativeCatalogAcrossModels() async throws {
+        for family in [ModelFamily.lfm3, .qwen35, .gemma4] {
+            let engine = ToolRecoveryFixture([
+                .text("В каком городе?"), .call("weather", ["city": "Тула"]),
+                .text("Сейчас −3 °C."), .text("Погода в романе меняется.")
+            ])
+            let chat = try await submit("Какая погода сегодня?", followUps: ["В Туле", "Переведи абзац про погоду."],
+                makeHub: { store, archives in
+                    let native = NativeSkillTools(defaults: store, weather: { arguments in
+                        XCTAssertEqual(arguments["city"] as? String, "Тула")
+                        return SkillToolOutput(text: "Снег", data: ["city": "Тула", "temperature_c": -3,
+                            "weather_code": 71, "is_day": true, "days": []], detail: "Тула, Россия")
+                    })
+                    return ToolHub(defaults: store, kiwix: archives, nativeSkills: native)
+                }, family: family, engine: engine)
+            let requests = await engine.requests
+            XCTAssertEqual(requests.count, 4)
+            XCTAssertTrue(requests.allSatisfy { !$0.forced })
+            XCTAssertTrue(requests[0].messages[0].contains("Модель работает локально на устройстве."))
+            XCTAssertFalse(requests[0].messages[0].contains("Test"))
+            XCTAssertTrue(requests[0].messages[0].contains("Погода"))
+            XCTAssertFalse(requests[0].messages[0].contains("вызови weather"))
+            XCTAssertTrue(requests[0].tools.contains("weather"))
+            XCTAssertTrue(requests[0].tools.contains("fact_search"))
+            XCTAssertEqual(requests[0].tools, requests[1].tools)
+            XCTAssertTrue(requests[1].messages.contains("В каком городе?"))
+            XCTAssertEqual(requests[2].resultIDs, requests[2].callBatches.flatMap { $0 })
+            XCTAssertEqual(requests[3].resultIDs, requests[3].callBatches.flatMap { $0 })
+            XCTAssertEqual(chat.items[3].text, "Сейчас −3 °C.")
+            XCTAssertEqual(chat.items[3].toolTurns.flatMap(\.calls).map(\.name), ["weather"])
+            XCTAssertEqual(chat.items[3].activities.map(\.failed), [false])
+            XCTAssertEqual(chat.items[5].text, "Погода в романе меняется.")
         }
     }
 
-    @MainActor func testWeatherFollowUpNeedsEvidenceBeforeReportingTemperature() async throws {
-        let engine = ToolRecoveryFixture([
-            .text("В каком городе?"), .text("Сейчас +12 °C."), .call("weather", ["city": "Тула"]),
-            .text("Сейчас −3 °C.")
-        ])
-        let chat = try await submit("Какая погода сегодня?", followUps: ["В Туле"], makeHub: { store, archives in
-            let native = NativeSkillTools(defaults: store, weather: { arguments in
-                XCTAssertEqual(arguments["city"] as? String, "Тула")
-                return SkillToolOutput(text: "Снег", data: ["city": "Тула", "temperature_c": -3,
-                    "weather_code": 71, "is_day": true, "days": []], detail: "Тула, Россия")
-            })
-            return ToolHub(defaults: store, kiwix: archives, nativeSkills: native)
-        }, family: .lfm3, engine: engine)
-        XCTAssertEqual(chat.items[1].text, "В каком городе?")
-        XCTAssertEqual(chat.items[3].text, "Сейчас −3 °C.")
-        XCTAssertEqual(chat.items[3].activities.map(\.failed), [true, false])
-        XCTAssertEqual(chat.items[3].toolTurns.flatMap(\.calls).map(\.name), ["weather"])
-        let requests = await engine.requests
-        XCTAssertEqual(requests.map(\.forced), [false, false, true, false])
-        XCTAssertEqual(requests[2].tools, ["weather"])
-        XCTAssertEqual(chat.items[3].toolNamesByStep?.first, ["weather"])
-        XCTAssertEqual(chat.items[3].generationByStep?.map(\.source), [.repair, .model])
-        XCTAssertNil(chat.items[3].generationByStep?.first?.fingerprint)
-        XCTAssertEqual(chat.items[3].generationByStep?.last?.fingerprint, requests.last?.fingerprint)
-        XCTAssertNil(chat.items[3].toolResponseFailed)
-    }
-
-    @MainActor func testForecastRepairRejectsAnotherPlaceAndLeavesOtherRequestsAlone() async throws {
-        let engine = ToolRecoveryFixture([
-            .text("Укажите город."), .text("Сейчас проверю."), .call("weather", ["city": "Сочи"]),
-            .text("Погода в романе меняется. На улице +4 °C.")
-        ])
-        let chat = try await submit("Погода", followUps: ["В Туле", "Переведи абзац про погоду."],
-            makeHub: { store, archives in
-                let native = NativeSkillTools(defaults: store, weather: { _ in
-                    XCTFail("Unconfirmed place reached the lookup")
-                    throw CancellationError()
-                })
-                return ToolHub(defaults: store, kiwix: archives, nativeSkills: native)
-            }, family: .lfm3, engine: engine)
-        XCTAssertTrue(chat.items[3].text.contains("города"))
-        XCTAssertTrue(chat.items[3].toolTurns.isEmpty)
-        XCTAssertTrue(chat.items[5].text.contains("+4 °C"))
-        let requests = await engine.requests
-        XCTAssertEqual(requests.map(\.forced), [false, false, true, false])
-    }
-
-    func testLegacyWeatherPromiseAndFailedRetry() throws {
-        let query = try XCTUnwrap(WeatherSkillTool.ForecastCheck(question: "Где?", lastQuestion: "Погода",
-                                                                  lastAnswer: "Начну поиск погоды в Казани."))
-        XCTAssertFalse(query.canRetry)
-        XCTAssertTrue(query.needsClarification(Reply(text: "Сейчас проверю.")))
+    func testLegacyFailedToolResponse() {
         var old = ChatItem(user: false, text: "Не удалось завершить ответ. Ошибка")
         old.activities.append(.init(name: "Проверка вызова", detail: "", privateRead: false,
                                      result: "Ошибка", failed: true))
@@ -534,6 +514,278 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(chat.items.last?.activities.map(\.failed), [true])
         XCTAssertEqual(chat.items.last?.text, "Действие отменено.")
         XCTAssertNil(chat.items.last?.problem)
+    }
+
+    @MainActor func testDecliningSecondWriteRetainsOnlyTheApprovedReceipt() async throws {
+        let first = ToolCall(name: "fact_add", arguments: ["text": "Первая запись"])
+        let second = ToolCall(name: "fact_add", arguments: ["text": "Вторая запись"])
+        let engine = ToolRecoveryFixture([.batch([first, second]), .text("Сохранена первая запись.")])
+        let chat = try await submit("Запомни обе записи", followUps: ["Что сохранил?"], approvals: [true, false],
+                                    engine: engine)
+        XCTAssertEqual(chat.items[1].activities.compactMap(\.writeState), [.completed, .declined])
+        XCTAssertTrue(chat.hub.facts.contains { $0.text == "Первая запись" })
+        XCTAssertFalse(chat.hub.facts.contains { $0.text == "Вторая запись" })
+        let followUp = await engine.requests.last
+        XCTAssertEqual(followUp?.resultIDs, [first.id])
+        XCTAssertEqual(followUp?.callBatches, [[first.id]])
+        XCTAssertFalse(followUp?.userMessages.contains("Запомни обе записи") == true)
+    }
+
+    @MainActor func testChatContinuesAfterLosingQuestionWithoutReplayingOrphanedReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = ChatStore(directory: directory)
+        let before = ToolRecoveryFixture([.text("Первый ответ"), .call("fact_search", ["query": "Смета"]),
+                                          .limited("Недописанный ответ")])
+        _ = try await submit("Первый запрос", followUps: ["Секретный вопрос"], history: first, engine: before)
+        try await first.finishWrites(recovering: nil)
+        let index = try Data(contentsOf: directory.appending(path: "Index.plist"))
+        let manifest = try PropertyListSerialization.propertyList(from: index, format: nil) as? [String: Any]
+        let rows = try XCTUnwrap(manifest?["rows"] as? [String])
+        try FileManager.default.removeItem(at: directory.appending(path: rows[2] + ".plist"))
+
+        let next = ChatStore(directory: directory)
+        let engine = ToolRecoveryFixture([.text("Новый ответ")])
+        let chat = try await submit("Следующий запрос", history: next, configure: { session in
+            XCTAssertNotNil(session.historyRecoveryNotice)
+            XCTAssertFalse(session.hasUnavailableHistory)
+            XCTAssertFalse(session.canContinueReply)
+            XCTAssertEqual(session.items[3].text, "Недописанный ответ")
+            XCTAssertFalse(session.items[3].toolTurns.isEmpty)
+            session.dismissHistoryNotice()
+        }, engine: engine)
+        XCTAssertNil(chat.historyRecoveryNotice)
+        let requests = await engine.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.userMessages, ["Первый запрос", "Следующий запрос"])
+        XCTAssertTrue(request.results.isEmpty)
+        XCTAssertFalse(request.messages.contains("Недописанный ответ"))
+        try await next.finishWrites(recovering: nil)
+        let saved = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(saved.items.count, 6)
+        XCTAssertEqual(saved.items[2].unavailable, true)
+        XCTAssertEqual(saved.items[5].text, "Новый ответ")
+    }
+
+    @MainActor func testStoppingAfterWriteKeepsReceiptOnDiskAndInFollowUp() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = ChatStore(directory: directory)
+        let engine = ToolRecoveryFixture([.call("fact_add", ["text": "Встреча в пятницу"]),
+                                          .waitForStop, .text("Запись уже добавлена.")])
+        let chat = try await submit("Запомни день встречи", followUps: ["Получилось?"], approve: true,
+                                    stopAfterRequests: 2, history: history, engine: engine)
+        try await history.finishWrites(recovering: nil)
+        let saved = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(saved.items[1].interruption, .stopped)
+        XCTAssertEqual(saved.items[1].activities.last?.writeState, .completed)
+        let followUp = await engine.requests.last
+        XCTAssertEqual(followUp?.resultIDs, saved.items[1].toolTurns.compactMap(\.callID))
+        XCTAssertEqual(followUp?.results.count, 1)
+        XCTAssertTrue(followUp?.results.first?.contains("Встреча в пятницу") == true)
+        XCTAssertEqual(chat.hub.facts.count(where: { $0.text == "Встреча в пятницу" }), 1)
+    }
+
+    @MainActor func testUnavailableCheckpointPreventsApprovedWrite() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = ToolRecoveryFixture([.call("fact_add", ["text": "Не записывать"])])
+        let store = ChatStore(directory: directory)
+        let chat = try await submit("Новая запись", approve: true, history: store, expectSaveFailure: true,
+                                    configure: { _ in try Data([1]).write(to: directory) }, engine: engine)
+        XCTAssertFalse(chat.hub.facts.contains { $0.text == "Не записывать" })
+        XCTAssertTrue(chat.items[1].problem?.contains("Действие не выполнялось") == true)
+        XCTAssertEqual(chat.items[1].activities.last?.writeState, .failed)
+        XCTAssertTrue(chat.items[1].toolTurns.isEmpty)
+    }
+
+    @MainActor func testFailedGenerationKeepsOnlyConfirmedWritesAndNoPrivateRead() async throws {
+        let engine = ToolRecoveryFixture([.call("fact_search", ["query": "Смета"]),
+                                          .call("fact_add", ["text": "Доставка вечером"]),
+                                          .failure(.generation), .text("Запись добавлена.")])
+        let chat = try await submit("Найди смету и сохрани время доставки", followUps: ["Что сохранил?"], approve: true,
+                                    engine: engine)
+        let followUp = await engine.requests.last
+        XCTAssertNotNil(chat.items[1].problem)
+        XCTAssertEqual(followUp?.resultIDs, [try XCTUnwrap(chat.items[1].activities.last?.callID)])
+        XCTAssertFalse(followUp?.results.contains { $0.contains("ТР-2") } == true)
+    }
+
+    @MainActor func testMCPReportsApplicationErrorAndNeverRetriesUnconfirmedWrite() async throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://calendar.example/mcp"))
+        let server = ManualMCPServer(name: "calendar", url: endpoint)
+        let payload = try JSONEncoder().encode([server])
+        let args: [String: Any] = ["server": "calendar", "tool": "book", "arguments": ["day": "суббота"]]
+        let failure = #"{"isError":true,"content":[{"type":"text","text":"Нет свободных мест"}]}"#
+        let success = #"{"content":[{"type":"text","text":"Забронировано"}],"structuredContent":{"id":17}}"#
+        XCTAssertThrowsError(try SkillToolOutput.mcp(failure)) { XCTAssertEqual($0.localizedDescription, "Нет свободных мест") }
+        for state in [ToolActivity.WriteState.failed, .unknown, .completed] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let history = ChatStore(directory: directory)
+            let engine = ToolRecoveryFixture([.call("mcp_call", args), .text("Ответ")])
+            var calls = 0
+            let chat = try await submit("Бронь", group: .mcp, followUps: state == .unknown ? ["Что получилось?"] : [],
+                                        approve: true, history: history, makeHub: { defaults, archives in
+                defaults.set(payload, forKey: "tools.mcp.servers")
+                return ToolHub(defaults: defaults, kiwix: archives, hasSecret: { _ in false },
+                               skillMCPCall: { url, _, name, _ in
+                    calls += 1
+                    XCTAssertEqual(url, endpoint)
+                    XCTAssertEqual(name, "book")
+                    // A second reader simulates recovery at the point where the server can act.
+                    let reopened = try XCTUnwrap(ChatStore(directory: directory).load())
+                    XCTAssertEqual(reopened.items.last?.activities.last?.writeState, .unknown)
+                    XCTAssertEqual(reopened.items.last?.interruption, .closed)
+                    if state == .unknown {
+                        return try await MCPWriteFixture.send(url: url, name: name)
+                    }
+                    return state == .failed ? failure : success
+                })
+            }, engine: engine)
+            try await history.finishWrites(recovering: nil)
+            let saved = try XCTUnwrap(ChatStore(directory: directory).load())
+            let action = try XCTUnwrap(saved.items[1].activities.last)
+            XCTAssertEqual(action.writeState, state)
+            XCTAssertEqual(action.failed, state != .completed)
+            XCTAssertEqual(calls, 1)
+            let requests = await engine.requests
+            XCTAssertEqual(requests.count, 2)
+            if state == .failed {
+                XCTAssertEqual(action.statusLabel, "Ошибка")
+                XCTAssertEqual(action.result, "Нет свободных мест")
+                XCTAssertTrue(requests.last?.results.first?.contains("Нет свободных мест") == true)
+            } else if state == .unknown {
+                XCTAssertEqual(action.statusLabel, "Результат неизвестен")
+                XCTAssertTrue(chat.items[1].toolTurns.isEmpty)
+                XCTAssertTrue(requests.last?.messages.contains { $0.contains("Не повторяй действие автоматически") } == true)
+            } else {
+                XCTAssertEqual(action.statusLabel, "Готово")
+                XCTAssertEqual(requests.last?.results, [success])
+            }
+        }
+    }
+
+    func testMCPSeparatesHandshakeAndRPCFailureFromAmbiguousWrite() async throws {
+        for scenario in ["offline", "rejected", "malformed"] {
+            let url = try XCTUnwrap(URL(string: "https://calendar.example/\(scenario)"))
+            do {
+                _ = try await MCPWriteFixture.send(url: url, name: "book")
+                XCTFail("Expected failure for \(scenario)")
+            } catch {
+                XCTAssertEqual(error is MCPHTTP.UnconfirmedResult, scenario == "malformed")
+                if scenario == "rejected" { XCTAssertTrue(error.localizedDescription.contains("Отклонено")) }
+                if scenario == "offline" { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
+            }
+        }
+    }
+
+    @MainActor func testOutputLimitContinuesFromUnicodeTailWithoutReplayingTools() async throws {
+        let partial = String(repeating: "Написано ранее. ", count: 1000) + "Оставшийся пункт — выбрать 🧭"
+        let engine = ToolRecoveryFixture([.call("fact_add", ["text": "Запись"]),
+                                          .limited(partial), .text("направление.")])
+        let chat = try await submit("Запомни и напиши инструкцию", approve: true, continuations: 1, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(chat.items[1].text, partial)
+        XCTAssertEqual(chat.items[1].interruption, .outputLimit)
+        XCTAssertEqual(chat.items[1].problem, LocalEngineError.outputLimitReached.localizedDescription)
+        XCTAssertEqual(chat.items.last?.text, "направление.")
+        XCTAssertFalse(chat.canContinueReply)
+        let next = try XCTUnwrap(requests.last)
+        XCTAssertTrue(next.tools.isEmpty)
+        XCTAssertTrue(next.results.isEmpty)
+        XCTAssertTrue(next.messages.contains { $0.hasSuffix("выбрать 🧭") && !$0.contains("�") && $0.utf8.count <= 4100 })
+        XCTAssertEqual(chat.hub.facts.count(where: { $0.text == "Запись" }), 1)
+    }
+
+    @MainActor func testSecondContinuationKeepsOriginalQuestion() async throws {
+        let engine = ToolRecoveryFixture([.limited("Первый"), .limited("Второй"), .text("Третий")])
+        let chat = try await submit("Назови три пункта", continuations: 2, engine: engine)
+        let last = await engine.requests.last
+        XCTAssertEqual(last?.userMessages.first, "Назови три пункта")
+        XCTAssertTrue(last?.messages.contains("Второй") == true)
+        XCTAssertEqual(chat.items.last?.text, "Третий")
+    }
+
+    @MainActor func testNoContinuationForEmptyOutputOrDifferentContext() async throws {
+        for text in ["", "Часть ответа"] {
+            let engine = ToolRecoveryFixture([.limited(text)])
+            let chat = try await submit("Вопрос", engine: engine)
+            XCTAssertEqual(chat.canContinueReply, !text.isEmpty)
+            var other = RemoteProfile()
+            other.model = "another"
+            chat.prepareContext(for: other)
+            XCTAssertFalse(chat.canContinueReply)
+            chat.prepareContext(for: nil)
+            XCTAssertFalse(chat.canContinueReply)
+            chat.continueReply()
+            XCTAssertFalse(chat.busy)
+            XCTAssertEqual(chat.items.count, 2)
+        }
+    }
+
+    @MainActor func testDeniedSecondActionKeepsCompletedCallPairedWithResult() async throws {
+        let read = ToolCall(id: "read", name: "fact_search", arguments: ["query": "Смета"])
+        let write = ToolCall(id: "write", name: "fact_add", arguments: ["text": "Новая запись"])
+        let engine = ToolRecoveryFixture([.batch([read, write]), .text("В смете указан раздел ТР-2.")])
+        let chat = try await submit("Найди смету и добавь новую запись.", followUps: ["Что было в смете?"],
+                                    approve: false, engine: engine)
+
+        let saved = chat.items[1].toolTurns
+        XCTAssertEqual(saved.flatMap(\.calls).map(\.id), [read.id])
+        XCTAssertEqual(saved.compactMap(\.callID), [read.id])
+        XCTAssertEqual(chat.items[1].text, "Действие отменено.")
+        XCTAssertEqual(chat.hub.facts.count, 2)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.last?.callBatches, [[read.id]])
+        XCTAssertEqual(requests.last?.resultIDs, [read.id])
+        XCTAssertTrue(requests.last?.results.first?.contains("ТР-2") == true)
+    }
+
+    func testSavedResultsFollowCallOrderAndExcludeAmbiguousIDs() {
+        let first = ToolCall(id: "first", name: "fact_search", arguments: ["query": "one"])
+        let second = ToolCall(id: "second", name: "fact_search", arguments: ["query": "two"])
+        let ambiguous = ToolCall(id: "duplicate", name: "fact_search", arguments: ["query": "unsure"])
+        var answer = ChatItem(user: false, text: "Got two results.")
+        answer.toolTurns = [
+            Turn(role: "assistant", text: "", calls: [first, ambiguous, second, ambiguous]),
+            Turn(role: "tool", text: "two", callID: second.id),
+            Turn(role: "tool", text: "unclear", callID: ambiguous.id),
+            Turn(role: "tool", text: "one", callID: first.id)
+        ]
+        let items = [
+            ChatItem(user: true, text: "Search", context: "Search"),
+            answer,
+            ChatItem(user: true, text: "Follow-up"),
+            ChatItem(user: false)
+        ]
+        let history = ContextMemory().historicalTurns(items, vision: false).map { $0.1 }
+        XCTAssertEqual(history.flatMap(\.calls).map(\.id), [first.id, second.id])
+        XCTAssertEqual(history.filter { $0.role == "tool" }.map(\.text), ["one", "two"])
+    }
+
+    func testChatGuidanceUsesActualRuntimeAndEnabledGroups() throws {
+        XCTAssertNotNil(Bundle.main.url(forResource: "ChatDefaults", withExtension: "json"))
+        let guidance = ChatGuidance(model: .init(catalogName: nil, remote: true))
+        let menu = [NativeSkillDefinition.weather.spec, ChatToolCatalog.loader(categories: [.documents])]
+        let instruction = guidance.instruction(tools: menu)
+        XCTAssertTrue(instruction.contains("Модель работает на сервере."))
+        XCTAssertTrue(instruction.contains("Погода"))
+        XCTAssertTrue(instruction.contains("Документы"))
+        XCTAssertFalse(instruction.contains("MCP"))
+        XCTAssertFalse(instruction.contains("web_search"))
+        XCTAssertFalse(instruction.contains("Напоминания"))
+        let textOnly = guidance.instruction(tools: [])
+        XCTAssertFalse(textOnly.contains("Погода"))
+        XCTAssertFalse(textOnly.contains("Документы"))
+        let roundTrip = try JSONDecoder().decode(ChatGuidance.self, from: JSONEncoder().encode(guidance))
+        XCTAssertEqual(roundTrip.instruction(tools: menu), instruction)
+        let older = try JSONDecoder().decode(ChatGuidance.self, from: Data(#"{"automaticSearch":true,"hasSkill":false,"atLimit":false}"#.utf8))
+        XCTAssertTrue(older.instruction(tools: []).hasPrefix(ChatGuidance.base))
+        let builtIn = try XCTUnwrap(ModelFile.featured.first?.builtInDisplayName)
+        let local = ChatGuidance(model: .init(catalogName: builtIn, remote: false))
+        XCTAssertTrue(local.instruction(tools: []).contains("Модель «\(builtIn)» работает локально на устройстве."))
     }
 
     @MainActor func testStoppedCardRequestSuppliesOnlyTextAndRendererToImmediateFollowUp() async throws {
@@ -955,7 +1207,7 @@ final class ToolRecoveryTests: XCTestCase {
             XCTAssertEqual(answer.generationByStep?.last?.fingerprint, request.fingerprint)
             XCTAssertTrue(answer.toolNamesByStep?.first?.contains("web_read") == true)
             XCTAssertEqual(answer.toolNamesByStep?.last, [])
-            XCTAssertEqual(answer.guidanceByStep?.last, ChatGuidance(group: group))
+            XCTAssertEqual(answer.guidanceByStep?.last?.group, group)
             XCTAssertEqual(answer.text, "Тестируют на реальных задачах.")
         }
     }
@@ -1083,9 +1335,10 @@ final class ToolRecoveryTests: XCTestCase {
     private enum SearchFixture { case offline, empty, museum }
 
     @MainActor private func submit(_ question: String, skill: String? = nil, group: ToolGroup? = nil,
-                                   followUps: [String] = [], approve: Bool? = nil, factsEnabled: Bool = true,
+                                   followUps: [String] = [], approve: Bool? = nil, approvals: [Bool] = [], factsEnabled: Bool = true,
                                    search: SearchFixture? = nil, disableAfterFirst: String? = nil,
                                    stopAfterRequests: Int? = nil,
+                                   history: ChatStore? = nil, continuations: Int = 0, expectSaveFailure: Bool = false,
                                    makeHub: ((UserDefaults, KiwixStore) -> ToolHub)? = nil,
                                    configure: ((ChatSession) throws -> Void)? = nil,
                                    family: ModelFamily = .gemma4,
@@ -1126,7 +1379,7 @@ final class ToolRecoveryTests: XCTestCase {
             return #"{"provider":"Test","results":[]}"#
         })
         let chat = ChatSession(catalog: catalog, skills: SkillLibrary(directory: folder, defaults: store),
-                               hub: hub, engine: engine, defaults: store)
+                               hub: hub, engine: engine, defaults: store, store: history)
         for _ in 0..<200 where catalog.checkingModel {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1135,14 +1388,20 @@ final class ToolRecoveryTests: XCTestCase {
         chat.selectedSkill = skill
         chat.selectedGroup = group
         try configure?(chat)
-        for message in [question] + followUps {
+        var decisions = approvals.makeIterator()
+        for message in [question] + followUps + Array(repeating: "", count: continuations) {
             if chat.items.count == 2, let disableAfterFirst {
                 chat.skills.setEnabled(false, for: disableAfterFirst)
             }
-            chat.draft = message
-            chat.send()
+            if continuations > 0 && message.isEmpty {
+                XCTAssertTrue(chat.canContinueReply)
+                chat.continueReply()
+            } else {
+                chat.draft = message
+                chat.send()
+            }
             for _ in 0..<200 where chat.busy {
-                if let approve, chat.approval != nil { chat.answer(approve) }
+                if chat.approval != nil, let decision = decisions.next() ?? approve { chat.answer(decision) }
                 if chat.items.count == 2, let stopAfterRequests, await engine.requests.count >= stopAfterRequests {
                     chat.stop()
                 }
@@ -1153,16 +1412,63 @@ final class ToolRecoveryTests: XCTestCase {
                 XCTFail("Chat did not finish")
                 break
             }
-            XCTAssertNil(chat.error)
+            if !expectSaveFailure { XCTAssertNil(chat.error) }
         }
         return chat
+    }
+}
+
+private final class MCPWriteFixture: URLProtocol {
+    static func send(url: URL, name: String) async throws -> String {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MCPWriteFixture.self]
+        return try await MCPHTTP.call(url: url, token: nil, name: name, args: [:], configuration: configuration)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        do {
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.lastPathComponent == "offline" { throw URLError(.notConnectedToInternet) }
+            let bodyObject: Any
+            if let body = request.httpBody {
+                bodyObject = try JSONSerialization.jsonObject(with: body)
+            } else if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                bodyObject = try JSONSerialization.jsonObject(with: stream)
+            } else { throw URLError(.cannotParseResponse) }
+            guard let json = bodyObject as? [String: Any] else {
+                throw URLError(.cannotParseResponse)
+            }
+            var reply: [String: Any] = ["jsonrpc": "2.0", "id": json["id"] ?? NSNull()]
+            switch json["method"] as? String {
+            case "initialize": reply["result"] = ["protocolVersion": "2025-11-25"]
+            case "notifications/initialized": break
+            case "tools/call":
+                switch url.lastPathComponent {
+                case "rejected": reply["error"] = ["code": -32602, "message": "Отклонено"]
+                case "malformed": reply["result"] = NSNull()
+                default: throw URLError(.networkConnectionLost)
+                }
+            default: throw URLError(.unsupportedURL)
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                           headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: reply))
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
 }
 
 private actor ToolRecoveryFixture: ChatInference {
     enum Step: @unchecked Sendable {
         case failure(LocalEngineError), call(String, [String: Any]), batch([ToolCall]), text(String)
-        case bareToolJSON(String)
+        case bareToolJSON(String), limited(String)
         case overflow(tokens: Int, limit: Int)
         case waitForStop
     }
@@ -1210,6 +1516,9 @@ private actor ToolRecoveryFixture: ChatInference {
             return Reply(text: "Лишняя попытка")
         }
         switch steps[index] {
+        case let .limited(partial):
+            onText(partial)
+            throw LocalEngineError.outputLimitReached
         case .waitForStop:
             try await Task.sleep(for: .seconds(30))
             throw SuperGemError("Expected the request to be stopped.")

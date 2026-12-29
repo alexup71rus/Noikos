@@ -34,8 +34,10 @@ enum PhoneChat {
             let user: Bool
             let createdAt: Date
             let text: String
+            let unavailable: Bool?
             let problem: String?
             let interruption: String?
+            let continuesPrevious: Bool?
             let toolResponseFailed: Bool?
             let activities: [Activity]?
             let attachments: [Attachment]?
@@ -141,22 +143,28 @@ enum PhoneChat {
                     messages[index].generation = step
                 }
             }
+            let incomplete = question.unavailable == true || reply.unavailable == true
+            let prior = incomplete || i == manifest.contextStart ? nil : previous
             let origin = PhoneOrigin(chatID: records.first?.id ?? question.id,
-                                     previousID: i == manifest.contextStart ? nil : records.last?.id,
+                                     previousID: prior?.id,
                                      modelSHA256: reply.modelSHA256)
             var row = StudioRecord(id: question.id, messages: messages, included: false,
                                    created: question.createdAt, origin: "SuperGem · iPhone", phone: origin)
             // Recover definitions from Studio. Older chats contain the calls
             // and newly introduced functions, without the whole tool menu.
             row.resolveTools(available: definitions)
-            if reply.problem != nil || reply.interruption != nil || reply.hasFailedToolResponse {
+            if incomplete {
+                row.issue = "В этой паре не удалось восстановить сообщение с iPhone. Проверьте её перед обучением."
+            } else if reply.problem != nil || reply.interruption != nil || reply.hasFailedToolResponse {
                 row.issue = "Ответ на iPhone прерван или завершился ошибкой. Проверьте и исправьте его."
+            } else if question.continuesPrevious == true {
+                row.issue = "Это продолжение обрезанного ответа. Сверьте его с исходным вопросом и первой частью перед обучением."
             } else if question.attachments?.isEmpty == false || reply.attachments?.isEmpty == false {
                 row.issue = "Вложения остались на iPhone. Проверьте, достаточно ли текста для обучения."
             }
             // Work on an in-memory copy of the complete import, independently
             // of which rows the user will later select or rewrite.
-            let combined = previous.flatMap { origin.previousID == $0.id ? TrainingSelection.join($0, with: row) : nil } ?? row
+            let combined = prior.flatMap { TrainingSelection.join($0, with: row) } ?? row
             if row.issue == nil {
                 if reply.toolNamesByStep.map({ $0.count != answers.count }) == true ||
                     reply.guidanceByStep.map({ $0.count != answers.count }) == true ||
@@ -175,7 +183,9 @@ enum PhoneChat {
                     }
                 }
             }
-            previous = combined
+            // A surviving reply can contain calls and results, but the
+            // incomplete exchange cannot be part of the next training prefix.
+            previous = incomplete ? nil : combined
             records.append(row)
         }
         return records

@@ -22,7 +22,7 @@ struct ChatToolCatalog {
     }
 
     static let toolName = ToolSpec.loaderName
-    static let categoryArgument = "category"
+    static let categoryArgument = ToolSpec.loaderCategoryArgument
 
     let specs: [ToolSpec]
 
@@ -221,7 +221,8 @@ final class ToolHub: ObservableObject {
         return tools
     }
 
-    func execute(_ call: ToolCall, question: String? = nil, contextLimit: Int = 4096) async throws -> String {
+    func execute(_ call: ToolCall, question: String? = nil, contextLimit: Int = 4096,
+                 toolResultBytes: Int? = nil) async throws -> String {
         guard specs().contains(where: { $0.name == call.name }) else {
             throw SuperGemError("Инструмент недоступен.")
         }
@@ -272,8 +273,9 @@ final class ToolHub: ObservableObject {
             return String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         case "library_list", "library_read", "library_search":
             let result = try await documents.execute(name: call.name, path: args["path"] as? String ?? "",
-                                                     query: call.name == "library_search" ? required("query") : "",
-                                                     offset: args["offset"] as? Int ?? 0, cursor: args["cursor"] as? String ?? "")
+                                                     query: call.name == "library_search" ? required("query") : question ?? "",
+                                                     offset: args["offset"] as? Int ?? 0, cursor: args["cursor"] as? String ?? "",
+                                                     resultBytes: toolResultBytes ?? max(450, contextLimit / 2))
             guard libraryEnabled else { throw SuperGemError("Поиск по документам выключен.") }
             return result
         case "mcp_list", "mcp_call":
@@ -285,7 +287,11 @@ final class ToolHub: ObservableObject {
             guard let arguments = args["arguments"] as? [String: Any] else {
                 throw SuperGemError("Передайте arguments как JSON-объект.")
             }
-            return try await MCPHTTP.call(url: endpoint.url, token: endpoint.token, name: required("tool"), args: arguments)
+            let response = try await skillMCPCall(endpoint.url, endpoint.token, required("tool"), arguments)
+            // Return the complete payload for generic tools, after the same application-level
+            // error check as a command declared by a skill.
+            _ = try SkillToolOutput.mcp(response)
+            return response
         default:
             throw SuperGemError("Неизвестный инструмент.")
         }
@@ -443,9 +449,9 @@ final class ToolHub: ObservableObject {
         return text
     }
 }
+#endif
 
 func toolJSON(_ value: Any) throws -> String {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
     return String(decoding: data, as: UTF8.self)
 }
-#endif

@@ -66,7 +66,7 @@ struct ConversationsView: View {
                 }
                 if query.isEmpty {
                     Section {
-                        ClearLibraryButton(title: "Удалить все чаты", available: !all.isEmpty) { clearAll = true }
+                        ClearLibraryButton(title: "Удалить все чаты", available: chats.canRemoveAll) { clearAll = true }
                             .accessibilityIdentifier("deleteAllChats")
                     }
                 }

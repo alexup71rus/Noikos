@@ -17,6 +17,7 @@ struct ChatView: View {
     @State private var dragging = false
     @State private var expandedArtifact: UUID?
     @State private var artifactViewportHeight: CGFloat = 0
+    @State private var artifactPages = ArtifactPageStore()
     @State private var settings = false
     @State private var importing = false
     @State private var adapterNotice: String?
@@ -41,13 +42,41 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if chat.items.isEmpty { welcome }
-            else { conversation }
-            if expandedArtifact == nil { composer }
+            if chat.hasUnavailableHistory {
+                ContentUnavailableView {
+                    Label("Не удалось открыть чат", systemImage: "exclamationmark.bubble")
+                } description: {
+                    Text("Файлы переписки сохранены. Выберите другой чат или начните новый.")
+                } actions: {
+                    Button("Открыть список чатов", action: showChats).buttonStyle(.borderedProminent)
+                }
+            } else {
+                if let notice = chat.historyRecoveryNotice, expandedArtifact == nil {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text(notice).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+                        Button(action: chat.dismissHistoryNotice) {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.accessibilityLabel("Скрыть уведомление")
+                    }
+                    .padding(12)
+                    .background(panel, in: .rect(cornerRadius: 16))
+                    .padding(.horizontal, 14)
+                }
+                if chat.loadingHistory {
+                    if chat.items.isEmpty { Spacer() }
+                    ProgressView("Открываю переписку…").font(.footnote).padding(.vertical, 8)
+                }
+                if !chat.items.isEmpty { conversation }
+                else if chat.loadingHistory { Spacer() }
+                else { welcome }
+                if expandedArtifact == nil && !chat.loadingHistory { composer }
+            }
         }
         .background(background.ignoresSafeArea())
+        .environment(\.artifactPageStore, artifactPages)
         .onChange(of: chat.items.isEmpty) { _, empty in
-            if empty { expandedArtifact = nil }
+            if empty { expandedArtifact = nil; artifactPages.reset() }
         }
         .sheet(isPresented: $models, onDismiss: { chat.syncModel() }) { ModelsView(catalog: catalog) }
         .sheet(isPresented: $tuning, onDismiss: { approval = chat.approval }) { ModelTuning(chat: chat, catalog: catalog) }
@@ -131,6 +160,8 @@ struct ChatView: View {
         .onChange(of: chat.busy) { _, _ in nextRequestNote = false }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             AttachmentButton.clearThumbnails()
+            artifactPages.releaseDetachedPages()
+            chat.hub.documents.clearPDFCache()
             Task { await chat.engine.unload() }
         }
         .onChange(of: phase) { _, value in
@@ -314,14 +345,19 @@ struct ChatView: View {
         guard reply.artifacts.contains(where: { $0.qr != nil }),
               let index = chat.items.firstIndex(where: { $0.id == reply.id }),
               index > 0, chat.items[index - 1].user else { return nil }
-        return chat.items[index - 1].attachments.first(where: { $0.jpeg != nil })?.jpeg
+        return chat.items[index - 1].attachments.compactMap(\.availableJPEG).first
     }
 
     private var conversation: some View {
         let messages = ForEach(chat.items) { item in
             let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
-            Group {
-                if item.user {
+            VStack(alignment: .leading, spacing: 0) {
+                if item.unavailable == true {
+                    Label(item.user ? "Сообщение недоступно" : "Ответ недоступен", systemImage: "exclamationmark.bubble")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: item.user ? .trailing : .leading)
+                } else if item.user {
                     MessageView(item: item, generating: false, preview: openAttachment)
                         .contextMenu {
                             Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
@@ -337,7 +373,13 @@ struct ChatView: View {
                                     preview: openAttachment, qrPhoto: qrPhoto(for: item),
                                     artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
                                     toggleArtifact: toggleArtifact)
-                        if item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
+                        if item.id == chat.items.last?.id, chat.canContinueReply {
+                            Button("Продолжить", systemImage: "play.fill") {
+                                focused = false
+                                chat.continueReply()
+                            }.font(.subheadline).accessibilityIdentifier("continueReply")
+                        } else if item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
+                           !item.hasUnconfirmedWrite, item.completedWriteIDs.isEmpty,
                            let prompt = chat.items.dropLast().last, !prompt.context.isEmpty,
                            chat.draft.isEmpty, chat.attachments.isEmpty {
                             Button("Вернуть запрос в черновик", systemImage: "arrow.uturn.backward") {
@@ -353,17 +395,9 @@ struct ChatView: View {
             .accessibilityHidden(outsideExpandedCard)
             .opacity(outsideExpandedCard ? 0 : 1)
         }
-        let hasArtifacts = chat.items.contains { !$0.artifacts.isEmpty }
         return ScrollViewReader { reader in
             ScrollView {
-                Group {
-                    if hasArtifacts {
-                        // A card can hold a running game in its web view. Keep it alive while scrolling.
-                        VStack(alignment: .leading, spacing: 22) { messages }
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 22) { messages }
-                    }
-                }
+                LazyVStack(alignment: .leading, spacing: 22) { messages }
                 .padding(.horizontal, 16).padding(.vertical, 18)
             }
             .scrollPosition($position)

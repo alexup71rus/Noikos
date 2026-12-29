@@ -120,6 +120,22 @@ extension KiwixTests {
         return book
     }
 
+    func testDirectCatalogLinkUsesExistingMetalinkIdentity() throws {
+        let xml = """
+        <feed><totalResults>1</totalResults>
+        <entry><title>Пример</title><name>wikipedia_ru_top</name><language>rus</language><flavour>mini</flavour>
+        <link type="application/x-zim" length="1024" href="https://lb.download.kiwix.org/zim/example.zim"/>
+        </entry></feed>
+        """
+        let current = try XCTUnwrap(KiwixCatalog.parse(Data(xml.utf8)).books.first)
+        let legacy = try sampleEntry()
+        XCTAssertEqual(current.id, legacy.id)
+        XCTAssertEqual(current.series, legacy.series)
+        XCTAssertEqual(current.metalink, legacy.metalink)
+        XCTAssertThrowsError(try KiwixCatalog.parse(Data(xml.replacingOccurrences(of: "example.zim", with: "bad.txt").utf8)))
+        XCTAssertTrue(try KiwixCatalog.parse(Data("<feed><totalResults>0</totalResults></feed>".utf8)).books.isEmpty)
+    }
+
     func testCatalogUsesMetalinkDigestAndExactLength() throws {
         let entry = try sampleEntry()
         let xml = """

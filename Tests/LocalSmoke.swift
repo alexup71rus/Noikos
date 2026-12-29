@@ -8,6 +8,10 @@ struct LocalSmoke {
     static func main() async throws {
         setlinebuf(stdout)
         try checkProtocol()
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--output-limit" {
+            try await checkOutputLimit(URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
         if CommandLine.arguments.count == 3 {
             try await checkMultimodal(
                 model: URL(fileURLWithPath: CommandLine.arguments[1]),
@@ -119,6 +123,36 @@ struct LocalSmoke {
             print("Local cancellation passed")
         }
         await engine.unload()
+    }
+
+    private static func checkOutputLimit(_ model: URL) async throws {
+        let engine = LocalEngine()
+        let partial = Stream()
+        let start = Turn(role: "user", text: "Напиши числа от одного до двадцати словами, через запятую.")
+        do {
+            _ = try await engine.generate(file: model, family: .auto, messages: [start], tools: [],
+                                          thinking: false, options: .init(temperature: 0, maxOutputTokens: 8)) {
+                partial.append($0)
+            }
+            throw SuperGemError("The token limit was not reported.")
+        } catch LocalEngineError.outputLimitReached {
+            try require(!partial.value.isEmpty, "Missing partial answer")
+        }
+        let turns = [start, Turn(role: "assistant", text: partial.value),
+                     Turn(role: "user", text: "Продолжи ответ с места остановки без повторов.")]
+        let usage = Usage()
+        let continued = try await request(engine, model, turns, options: .init(
+            temperature: 0, onUsage: { usage.append($0) }, maxOutputTokens: 256))
+        try require(!continued.text.isEmpty && continued.calls.isEmpty, "Expected a text continuation")
+        guard let last = usage.values.last, let first = usage.values.first, last > first else {
+            throw SuperGemError("Missing usage for the continuation")
+        }
+        // The exact final token is a normal end marker, even when it exhausts the budget.
+        await engine.resetConversation()
+        let exact = try await request(engine, model, turns, options: .init(temperature: 0, maxOutputTokens: last - first))
+        try require(exact.text == continued.text, "Different text at the exact output boundary")
+        await engine.unload()
+        print("PASS output limit, continuation and end marker at budget. Partial: \(partial.value) Continued: \(continued.text)")
     }
 
     private static func checkMultimodal(model: URL, projector: URL) async throws {
@@ -316,6 +350,15 @@ struct LocalSmoke {
         for byte in qwenResponse.utf8 { try jsonOutput.append([byte]) { _ in } }
         let jsonReply = try jsonOutput.finish { _ in }
         try require(jsonReply.text == "Готово" && jsonReply.calls.count == 1, "Qwen thinking or calls did not decode")
+
+        var cutOff = LocalOutput(prompt: prompt, tools: [tool])
+        var partial = ""
+        try cutOff.append(Array("Начало ответа<|tool_call_start|>[weather(city='Ту".utf8)) { partial += $0 }
+        do {
+            _ = try cutOff.finish(reachedOutputLimit: true) { partial += $0 }
+            throw SuperGemError("A reply cut off inside a tool call was treated as complete")
+        } catch LocalEngineError.outputLimitReached {}
+        try require(partial == "Начало ответа", "Output limit discarded visible text or exposed tool syntax")
 
         let question = [Turn(role: "user", text: "Погода в Париже?")]
         let system = [Turn(role: "system", text: "Ты помощник.")]

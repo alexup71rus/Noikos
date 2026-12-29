@@ -92,6 +92,7 @@ struct ActiveSkill {
     let cardSkillID: String?
     var tools: [SkillTool] = []
     var uses: [String] = []
+    fileprivate let activation: SkillActivation
     fileprivate let checkRenderAvailability: @MainActor () throws -> Void
     fileprivate let title: String
     fileprivate let cardTitle: String?
@@ -111,6 +112,7 @@ struct ActiveSkill {
 
     @MainActor
     func render(_ arguments: [String: Any], quiz: QuizDeck? = nil) throws -> Artifact {
+        guard activation.valid else { throw SuperGemError("Навык изменился или отключён.") }
         try checkRenderAvailability()
         guard let tool else {
             throw SuperGemError("У навыка «\(title)» нет карточки.")
@@ -176,6 +178,21 @@ struct ActiveSkill {
     }
 }
 
+fileprivate struct SkillRevision: Equatable {
+    let settings: SHA256.Digest
+    var instructions: SHA256.Digest? = nil
+    var template: SHA256.Digest? = nil
+    var instant = false
+}
+
+@MainActor
+fileprivate final class SkillActivation {
+    let revisions: [String: SkillRevision]
+    var valid = true
+
+    init(_ revisions: [String: SkillRevision]) { self.revisions = revisions }
+}
+
 @MainActor
 final class SkillLibrary: ObservableObject {
     nonisolated static let activationName = ToolSpec.activationName
@@ -196,6 +213,7 @@ final class SkillLibrary: ObservableObject {
     private let bundledDirectory: URL?
     private let defaults: UserDefaults
     private var entries: [String: Entry] = [:]
+    private var nativeOwners: [String: Set<String>] = [:]
     private var titleIDs: [String: String] = [:]
     private let files = FileManager.default
 
@@ -348,10 +366,37 @@ final class SkillLibrary: ObservableObject {
             problems.append(error.localizedDescription)
         }
         entries = next
+        nativeOwners = [:]
+        for info in next.values.map(\.info) {
+            for tool in info.tools where tool.native {
+                nativeOwners[tool.name, default: []].insert(info.id)
+            }
+        }
         let titles = Dictionary(grouping: next.values, by: { $0.info.title })
         titleIDs = titles.compactMapValues { $0.count == 1 ? $0.first?.info.id : nil }
         skills = next.values.map(\.info).sorted { $0.id < $1.id }
         errors = problems
+    }
+
+    func revalidate(_ skill: ActiveSkill, disabled: Set<String>) -> Bool {
+        guard skill.activation.valid else { return false }
+        let unchanged = skill.activation.revisions == revisions(for: skill.id, disabled: disabled)
+        // A renderer can still be awaiting data after the session removes this skill.
+        skill.activation.valid = unchanged
+        return unchanged
+    }
+
+    private func revisions(for id: String, disabled: Set<String>) -> [String: SkillRevision] {
+        var result: [String: SkillRevision] = [:]
+        var pending = [id]
+        while let current = pending.popLast() {
+            guard !disabled.contains(current), result[current] == nil, let entry = entries[current] else { continue }
+            result[current] = entry.revision
+            if let card = entry.info.cardSkillID { pending.append(card) }
+            pending.append(contentsOf: entry.info.tools.compactMap(\.render).filter { $0 != "self" })
+            for name in entry.info.uses { pending.append(contentsOf: nativeOwners[name] ?? []) }
+        }
+        return result
     }
 
     // Expose the same names that users see. Keep IDs for collisions so a
@@ -423,17 +468,22 @@ final class SkillLibrary: ObservableObject {
         case .folder(let folder):
             // Read at invocation time so ordinary file edits take effect immediately.
             let file = folder.appending(path: "skill.md")
-            var instructions = ""
+            var instructions: String?
             if files.fileExists(atPath: file.path) {
-                instructions = try readText(file, limit: 128 * 1024)
-                guard !SkillDraft.clean(instructions).isEmpty else { throw SuperGemError("Инструкции навыка пусты.") }
+                let text = try readText(file, limit: 128 * 1024)
+                guard !SkillDraft.clean(text).isEmpty else { throw SuperGemError("Инструкции навыка пусты.") }
+                instructions = text
             } else if entry.info.servers.isEmpty, entry.info.tools.isEmpty, entry.info.uses.isEmpty, entry.tool == nil {
                 throw SuperGemError("Инструкции навыка недоступны.")
             }
             let template = try entry.templateFile.map { try readText($0, limit: 512 * 1024) }
+            var snapshot = revisions(for: id, disabled: disabledSkillIDs)
+            snapshot[id]?.instructions = instructions.map(Self.digest)
+            snapshot[id]?.template = template.map(Self.digest)
             return ActiveSkill(
-                id: id, instructions: instructions, isAuthored: false, source: nil, servers: entry.info.servers, tool: entry.tool,
+                id: id, instructions: instructions ?? "", isAuthored: false, source: nil, servers: entry.info.servers, tool: entry.tool,
                 instant: entry.info.instant, cardSkillID: nil, tools: entry.info.tools, uses: entry.info.uses,
+                activation: SkillActivation(snapshot),
                 checkRenderAvailability: renderAvailability(for: entry.info),
                 title: entry.info.title, cardTitle: nil, template: template, height: entry.height
             )
@@ -450,7 +500,10 @@ final class SkillLibrary: ObservableObject {
     }
 
     private func activateAuthored(_ info: SkillInfo, cards: Bool = true) throws -> ActiveSkill {
-        let draft = try draft(for: info.id)
+        let record = try readAuthoredSkill(at: authoredFile(for: info.id))
+        let draft = record.draft(id: info.id)
+        var snapshot = revisions(for: info.id, disabled: disabledSkillIDs)
+        snapshot[info.id] = try authoredRevision(record)
         var card: Entry?
         var template: String?
         var instructions = draft.instructions
@@ -459,6 +512,7 @@ final class SkillLibrary: ObservableObject {
                let html = try? readText(file, limit: 512 * 1024) {
                 card = entry
                 template = html
+                snapshot[cardID]?.template = Self.digest(html)
                 instructions += """
 
 
@@ -472,6 +526,7 @@ final class SkillLibrary: ObservableObject {
         return ActiveSkill(
             id: info.id, instructions: instructions, isAuthored: true, source: draft.source, servers: [], tool: card?.tool,
             instant: false, cardSkillID: card?.info.id, uses: cards ? draft.uses : [],
+            activation: SkillActivation(snapshot),
             checkRenderAvailability: renderAvailability(for: info, card: card?.info),
             title: draft.title, cardTitle: card?.info.title, template: template, height: card?.height ?? 340
         )
@@ -611,6 +666,7 @@ final class SkillLibrary: ObservableObject {
         let tool: ToolSpec?
         let templateFile: URL?
         let height: Double
+        let revision: SkillRevision
     }
 
     private enum Source {
@@ -682,6 +738,13 @@ final class SkillLibrary: ObservableObject {
         return record
     }
 
+    private func authoredRevision(_ record: AuthoredSkill) throws -> SkillRevision {
+        // The editor's revision UUID is for concurrent saves, not skill behavior.
+        let fields: [[String?]] = [[record.title, record.summary, record.instructions, record.cardSkillID, record.source],
+                                    record.uses ?? []]
+        return SkillRevision(settings: SHA256.hash(data: try JSONEncoder().encode(fields)))
+    }
+
     private func loadAuthoredSkills(into entries: inout [String: Entry], errors: inout [String]) {
         guard files.fileExists(atPath: authoredFolder.path) else { return }
         do {
@@ -700,7 +763,8 @@ final class SkillLibrary: ObservableObject {
                         artifactTool: nil, instant: false, isAuthored: true, cardSkillID: record.cardSkillID,
                         uses: draft.uses + (draft.source?.toolNames ?? [])
                     )
-                    entries[id] = Entry(info: info, source: .authored(file), tool: nil, templateFile: nil, height: 0)
+                    entries[id] = Entry(info: info, source: .authored(file), tool: nil, templateFile: nil, height: 0,
+                                        revision: try authoredRevision(record))
                 } catch {
                     errors.append("\(id) — \(error.localizedDescription)")
                 }
@@ -724,7 +788,7 @@ final class SkillLibrary: ObservableObject {
         }
         let instructions = folder.appending(path: "skill.md")
         let hasInstructions = files.fileExists(atPath: instructions.path)
-        if hasInstructions { try checkFile(instructions, limit: 128 * 1024) }
+        let instructionHash = hasInstructions ? Self.digest(try readText(instructions, limit: 128 * 1024)) : nil
         let servers = try Self.parseServers(manifest["servers"])
         let tools = try SkillTool.parse(manifest["tools"], servers: servers)
         let uses = try SkillTool.parseUses(manifest["uses"])
@@ -757,7 +821,6 @@ final class SkillLibrary: ObservableObject {
                     throw SuperGemError("В карточке нужен HTML-шаблон.")
                 }
                 let templateFile = folder.appending(path: filename)
-                try checkFile(templateFile, limit: 512 * 1024)
                 file = templateFile
             }
             tool = SkillCatalogSpecs.card(name: name, description: config["description"] as? String ?? summary,
@@ -791,10 +854,14 @@ final class SkillLibrary: ObservableObject {
                 throw SuperGemError("Карточка instant не поддерживает показ по результату инструмента.")
             }
         }
+        let metadata = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+        let revision = SkillRevision(settings: SHA256.hash(data: metadata), instructions: instructionHash,
+                                     template: try file.map { Self.digest(try readText($0, limit: 512 * 1024)) },
+                                     instant: instant)
         return Entry(
             info: SkillInfo(id: id, title: title, summary: summary, servers: servers, artifactTool: tool?.name,
                             instant: instant, isAuthored: false, cardSkillID: nil, tools: tools, uses: uses, example: example),
-            source: .folder(folder), tool: tool, templateFile: file, height: height
+            source: .folder(folder), tool: tool, templateFile: file, height: height, revision: revision
         )
     }
 
@@ -844,6 +911,10 @@ final class SkillLibrary: ObservableObject {
     private func readText(_ url: URL, limit: Int) throws -> String {
         try checkFile(url, limit: limit)
         return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private static func digest(_ text: String) -> SHA256.Digest {
+        SHA256.hash(data: Data(text.utf8))
     }
 }
 #endif

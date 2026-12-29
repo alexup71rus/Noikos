@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 enum OpenAIResponses {
@@ -222,8 +223,13 @@ enum OpenAIResponses {
 
     private static func decode(_ response: Object, streamedText: Data, options: LocalOptions,
                                onText: (String) -> Void) throws -> Reply {
+        let usage = response["usage"] as? Object
+        if let value = usage?["output_tokens"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+           let count = value as? Int, count >= 0 {
+            options.onOutputTokens(count)
+        }
         if let error = response["error"] as? Object { throw providerFailure(error) }
-        if let usage = response["usage"] as? Object, let total = usage["total_tokens"] as? Int, total > 0 {
+        if let total = usage?["total_tokens"] as? Int, total > 0 {
             options.onUsage(total)
         }
         let items = response["output"] as? [Object] ?? []
@@ -233,7 +239,7 @@ enum OpenAIResponses {
         }
         if response["status"] as? String == "incomplete" {
             let reason = (response["incomplete_details"] as? Object)?["reason"] as? String
-            if reason == "max_output_tokens" { throw SuperGemError("OpenAI достиг лимита токенов ответа.") }
+            if reason == "max_output_tokens" { throw LocalEngineError.outputLimitReached }
             throw SuperGemError("OpenAI вернул неполный ответ.")
         }
         guard response["status"] as? String == "completed" else { throw providerFailure([:]) }

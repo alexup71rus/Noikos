@@ -154,6 +154,8 @@ enum PhoneChatTests {
         let unknown = try PhoneChat.decode(source, catalog: [])
         guard unknown[0].issue != nil && unknown[0].callCount == 3 else { throw SuperGemError("Unknown calls must survive") }
         try checkFailedToolResponses()
+        try checkContinuation(source)
+        try checkIncompletePairs()
         var detailed = try PhoneChat.decode(snapshot(withMenus: true), catalog: tools)
         for i in detailed.indices { detailed[i].included = true }
         guard let combined = TrainingSelection(detailed).dialogs.first,
@@ -338,6 +340,74 @@ enum PhoneChatTests {
               imported.messages[1].calls.first?.id == call.id, imported.messages[2].resultFor == call.id,
               imported.messages[2].text == "An article." else { throw SuperGemError("Article tool import failed") }
         try imported.check()
+    }
+
+    private static func checkContinuation(_ source: PhoneSnapshot) throws {
+        var blobs = source.rows
+        for (index, fields) in [(1, ["interruption": "outputLimit"] as [String: Any]), (2, ["continuesPrevious": true])] {
+            let plist = try PropertyListSerialization.propertyList(from: blobs[index], format: nil)
+            guard var envelope = plist as? [String: Any], var item = envelope["item"] as? [String: Any] else {
+                throw SuperGemError("Invalid phone test fixture")
+            }
+            item.merge(fields) { _, value in value }
+            envelope["item"] = item
+            blobs[index] = try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0)
+        }
+        var rows = try PhoneChat.decode(PhoneSnapshot(index: source.index, rows: blobs), catalog: tools)
+        for i in rows.indices { rows[i].included = true }
+        guard rows.count == 2, rows.allSatisfy({ $0.issue != nil && !$0.suitable }),
+              TrainingSelection(rows).includedCount == 0 else {
+            throw SuperGemError("A truncated answer or its continuation was accepted without review")
+        }
+    }
+
+    private static func checkIncompletePairs() throws {
+        let source = try snapshot(pairs: 4)
+        let original = try PhoneChat.decode(source, catalog: tools)
+        for unavailableIndex in [0, 3] {
+            let gap = unavailableIndex / 2
+            let following = gap + 1
+            var blobs = source.rows
+            func update(_ index: Int, with fields: [String: Any]) throws {
+                let plist = try PropertyListSerialization.propertyList(from: blobs[index], format: nil)
+                guard var envelope = plist as? [String: Any], var item = envelope["item"] as? [String: Any] else {
+                    throw SuperGemError("Invalid phone test fixture")
+                }
+                item.merge(fields) { _, value in value }
+                envelope["item"] = item
+                blobs[index] = try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0)
+            }
+
+            try update(unavailableIndex, with: ["unavailable": true, "text": "Сообщение недоступно."])
+            var generation = ChatGeneration(.model)
+            let prompt = try original[following].promptMessages(before: 1, visible: []).map { try $0.turn() }
+            generation.fingerprint = ChatReplay.fingerprint(prompt, tools: [])
+            let steps = try PropertyListSerialization.propertyList(
+                from: PropertyListEncoder().encode([generation]), format: nil
+            )
+            try update(following * 2 + 1, with: ["generationByStep": steps])
+
+            var rows = try PhoneChat.decode(PhoneSnapshot(index: source.index, rows: blobs), catalog: tools)
+            let survivor = unavailableIndex.isMultiple(of: 2) ? rows[gap].messages.last : rows[gap].messages.first
+            let originalSurvivor = unavailableIndex.isMultiple(of: 2) ? original[gap].messages.last : original[gap].messages.first
+            guard rows.map(\.id) == original.map(\.id), rows.map({ $0.phone?.chatID }) == original.map({ $0.phone?.chatID }),
+                  survivor?.id == originalSurvivor?.id, survivor?.text == originalSurvivor?.text,
+                  rows[gap].callCount == original[gap].callCount,
+                  rows[gap].messages.compactMap(\.resultFor) == original[gap].messages.compactMap(\.resultFor),
+                  rows[gap].issue != nil, rows[gap].phone?.previousID == nil,
+                  rows[following].issue == nil, rows[following].phone?.previousID == nil,
+                  rows[following + 1].phone?.previousID == rows[following].id else {
+                throw SuperGemError("Incomplete import lost surviving data, stable IDs or a context boundary")
+            }
+            for i in rows.indices { rows[i].included = true }
+            let selection = TrainingSelection(rows)
+            guard !rows[gap].suitable, selection.includedCount == rows.count - 1,
+                  selection.dialogs.allSatisfy({ dialog in
+                      dialog.messages.allSatisfy { $0.text != "Сообщение недоступно." }
+                  }) else {
+                throw SuperGemError("An incomplete phone exchange entered training")
+            }
+        }
     }
 
     private static func checkFailedToolResponses() throws {

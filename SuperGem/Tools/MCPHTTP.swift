@@ -63,6 +63,15 @@ final class ToolNoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 enum MCPHTTP {
+    // A transport failure after dispatch says nothing about whether the server committed a write.
+    struct UnconfirmedResult: LocalizedError {
+        var errorDescription: String? { "Сервер MCP не подтвердил результат действия." }
+    }
+
+    private struct RPCFailure: LocalizedError {
+        let errorDescription: String?
+    }
+
     private static let versions = ["2025-11-25", "2025-06-18", "2025-03-26"]
 
     static func list(url: URL, token: String?) async throws -> String {
@@ -85,17 +94,24 @@ enum MCPHTTP {
         }
     }
 
-    static func call(url: URL, token: String?, name: String, args: [String: Any]) async throws -> String {
-        try await withConnection(url: url, token: token) { connection in
-            let result = try await connection.rpc("tools/call", params: ["name": name, "arguments": args])
-            return try toolJSON(result)
+    static func call(url: URL, token: String?, name: String, args: [String: Any],
+                     configuration: URLSessionConfiguration = .ephemeral) async throws -> String {
+        try await withConnection(url: url, token: token, configuration: configuration) { connection in
+            try Task.checkCancellation()
+            do {
+                let result = try await connection.rpc("tools/call", params: ["name": name, "arguments": args])
+                return try toolJSON(result)
+            } catch let failure as RPCFailure {
+                throw failure
+            } catch {
+                throw UnconfirmedResult()
+            }
         }
     }
 
-    private static func withConnection(url: URL, token: String?,
+    private static func withConnection(url: URL, token: String?, configuration: URLSessionConfiguration = .ephemeral,
                                        operation: (Connection) async throws -> String) async throws -> String {
         guard validMCPEndpoint(url) else { throw SuperGemError("Недопустимый адрес MCP.") }
-        let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 25
         configuration.timeoutIntervalForResource = 35
         configuration.httpCookieStorage = nil
@@ -212,7 +228,7 @@ enum MCPHTTP {
                   object["id"] as? String == id else { return nil }
             if let error = object["error"] as? [String: Any] {
                 let message = error["message"] as? String ?? "Неизвестная ошибка"
-                throw SuperGemError("Ошибка MCP: \(String(message.prefix(300)))")
+                throw RPCFailure(errorDescription: "Ошибка MCP: \(String(message.prefix(300)))")
             }
             return object["result"] as? [String: Any]
         }

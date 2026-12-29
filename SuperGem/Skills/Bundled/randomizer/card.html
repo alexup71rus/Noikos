@@ -150,7 +150,7 @@ nav button:nth-child(n+4) { grid-column: span 3 }
   <label id="count-label" hidden><span id="count-text"></span><input id="count" type="text" inputmode="numeric"></label>
   <label id="sides-label" hidden>Граней на кубике<input id="sides" type="text" inputmode="numeric"></label>
  </div>
- <button class="primary" type="button" id="act"></button>
+ <button class="primary" type="button" id="act" data-card-result=""></button>
  <div class="result" aria-live="polite">
   <span class="dice-kind" id="dice-kind" hidden></span>
   <p class="caption" id="caption"></p><output id="result"></output>
@@ -177,11 +177,19 @@ nav button:nth-child(n+4) { grid-column: span 3 }
  byID('sides').value = Number.isInteger(data.sides) ? String(data.sides) : '6';
  let rotation = 0;
  let timer;
+ let choices = [];
+ let replay;
  function randomIndex(count) {
+  if (replay?.length) {
+   const saved = replay.shift();
+   if (Number.isInteger(saved) && saved >= 0 && saved < count) return saved;
+  }
   const values = new Uint32Array(1);
   const ceiling = Math.floor(4294967296 / count) * count;
   do { crypto.getRandomValues(values); } while (values[0] >= ceiling);
-  return values[0] % count;
+  const index = values[0] % count;
+  choices.push(index);
+  return index;
  }
  function shuffled(items) {
   const copy = items.slice();
@@ -304,7 +312,7 @@ nav button:nth-child(n+4) { grid-column: span 3 }
   const element = mode === 'wheel' ? rotor : bottle;
   const target = 360 * index / items.length * (mode === 'wheel' ? -1 : 1);
   rotation += 1080 + ((target - rotation) % 360 + 360) % 360;
-  const duration = reduced.matches ? 0 : 850;
+  const duration = reduced.matches || replay ? 0 : 850;
   element.style.transition = duration ? 'transform 850ms cubic-bezier(.15,.55,.13,1)' : 'none';
   element.style.transform = 'rotate(' + rotation + 'deg)';
   if (!duration) {
@@ -353,7 +361,15 @@ nav button:nth-child(n+4) { grid-column: span 3 }
   show(items.length + ' / ' + count, 'Участники / команды', teams.map((team, i) => 'Команда ' + (i + 1) + ' · ' + team.join(', ')));
  }
  for (const button of controls) button.addEventListener('click', () => selectMode(button.dataset.mode));
- byID('act').addEventListener('click', act);
+ byID('act').addEventListener('click', event => {
+  // Restore the recorded outcome without drawing again when reopening a card.
+  const state = event.currentTarget.dataset;
+  replay = state.cardReplay?.split(',').map(Number);
+  choices = [];
+  act();
+  state.cardResult = state.cardReplay || choices.join(',');
+  replay = undefined;
+ });
  byID('items').addEventListener('input', () => { updateStage(); show('—', hints[mode]); });
  byID('count').addEventListener('input', () => { counts[mode] = byID('count').value; show('—', hints[mode]); });
  byID('sides').addEventListener('input', () => show('—', hints[mode]));

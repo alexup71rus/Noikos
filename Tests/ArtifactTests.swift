@@ -3,6 +3,103 @@ import XCTest
 @testable import SuperGem
 
 final class ArtifactTests: XCTestCase {
+    @MainActor func testArtifactPagesReuseAndRestoreStateWithinLimit() async throws {
+        let store = ArtifactPageStore(limit: 2)
+        let card = Self.interactiveCard()
+        let original = store.page(for: card)
+        try await waitForCard(original)
+        let changed = try await editCard(original)
+        XCTAssertTrue(store.page(for: card) === original)
+        let beforeEviction = try await cardState(original)
+        XCTAssertEqual(beforeEviction, changed)
+
+        _ = store.page(for: Self.interactiveCard())
+        _ = store.page(for: Self.interactiveCard())
+        XCTAssertEqual(store.activeCount, 2)
+        let restored = store.page(for: card)
+        XCTAssertFalse(restored === original)
+        XCTAssertEqual(store.activeCount, 2)
+        try await waitForCard(restored)
+        let afterEviction = try await cardState(restored)
+        XCTAssertEqual(afterEviction, changed)
+
+        store.releaseDetachedPages()
+        XCTAssertEqual(store.activeCount, 0)
+        let reopened = store.page(for: card)
+        try await waitForCard(reopened)
+        let afterMemoryWarning = try await cardState(reopened)
+        XCTAssertEqual(afterMemoryWarning, changed)
+
+        let newCard = store.page(for: Self.interactiveCard())
+        try await waitForCard(newCard)
+        let independent = try await cardState(newCard)
+        XCTAssertEqual(independent, ["start", ""])
+    }
+
+    @MainActor func testArtifactPageStateStaysInItsChat() async throws {
+        let card = Self.interactiveCard()
+        let first = ArtifactPageStore(limit: 1)
+        let second = ArtifactPageStore(limit: 1)
+        let original = first.page(for: card)
+        try await waitForCard(original)
+        _ = try await editCard(original)
+        let otherChat = second.page(for: card)
+        XCTAssertFalse(otherChat === original)
+        try await waitForCard(otherChat)
+        let isolated = try await cardState(otherChat)
+        XCTAssertEqual(isolated, ["start", ""])
+
+        first.reset()
+        XCTAssertEqual(first.activeCount, 0)
+        let reopened = first.page(for: card)
+        try await waitForCard(reopened)
+        let reset = try await cardState(reopened)
+        XCTAssertEqual(reset, ["start", ""])
+    }
+
+    private static func interactiveCard() -> Artifact {
+        Artifact(title: "Fixture", height: 240, html: """
+            <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+            <body><input id="entry" value="start"><button id="roll">Roll</button><output id="result"></output>
+            <script>
+            document.getElementById('roll').onclick = () => {
+                document.getElementById('result').textContent = String(Math.random());
+            };
+            </script></body>
+            """)
+    }
+
+    @MainActor private func waitForCard(_ web: WKWebView) async throws {
+        for _ in 0..<150 {
+            try await Task.sleep(for: .milliseconds(40))
+            if web.isUserInteractionEnabled, !web.isLoading,
+               (try? await web.evaluateJavaScript("document.getElementById('entry') !== null")) as? Bool == true { return }
+        }
+        throw SuperGemError("The test card did not load.")
+    }
+
+    @MainActor private func editCard(_ web: WKWebView) async throws -> [String] {
+        // XCTest scripts cannot produce trusted touch events. Send the same
+        // journal entries from the isolated world after making the edits.
+        _ = try await web.callAsyncJavaScript("""
+            const entry = document.getElementById('entry');
+            entry.value = 'changed';
+            const actions = window.webkit.messageHandlers.actions;
+            actions.postMessage({type:'input', path:[0], value:entry.value, key:''});
+            document.getElementById('roll').click();
+            actions.postMessage({type:'click', path:[1], value:'', key:''});
+            """, arguments: [:], in: nil, contentWorld: .world(name: "SuperGemArtifactState"))
+        let changed = try await cardState(web)
+        XCTAssertEqual(changed.first, "changed")
+        XCTAssertFalse(changed.last?.isEmpty ?? true)
+        return changed
+    }
+
+    @MainActor private func cardState(_ web: WKWebView) async throws -> [String] {
+        let result = try await web.evaluateJavaScript("[document.getElementById('entry').value, document.getElementById('result').textContent]")
+        return try XCTUnwrap(result as? [String])
+    }
+
     @MainActor func testOpenCardsWithoutModelOrArgumentsLeavesChatUntouched() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -147,6 +244,21 @@ final class ArtifactTests: XCTestCase {
             web.frame.size = CGSize(width: 390, height: 700)
             let resized = try await web.evaluateJavaScript(query) as? [Int]
             XCTAssertEqual(values, resized)
+            let replayed = try await web.evaluateJavaScript("""
+                (() => {
+                    const button = document.getElementById('act');
+                    button.click();
+                    const rolled = \(query);
+                    const outcome = button.dataset.cardResult;
+                    button.click();
+                    button.dataset.cardReplay = outcome;
+                    button.click();
+                    return [rolled, \(query)];
+                })()
+                """) as? [[Int]]
+            let rolls = try XCTUnwrap(replayed)
+            XCTAssertEqual(rolls.first?.count, 12)
+            XCTAssertEqual(rolls.first, rolls.last)
         }
     }
 

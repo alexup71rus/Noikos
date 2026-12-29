@@ -41,10 +41,14 @@ final class GenerationTests: XCTestCase {
         let active = try XCTUnwrap(recorded)
         XCTAssertEqual(active, .init(url: adapterURL, scale: 0.75, expectedSHA256: checksum))
         let engine = LocalEngine()
-        _ = try await engine.generate(file: model.localURL, family: .lfm3,
-                                      messages: [.init(role: "user", text: name)], tools: [], thinking: false,
-                                      options: .init(temperature: 0, maxOutputTokens: 16, adapter: active),
-                                      onText: { _ in })
+        do {
+            _ = try await engine.generate(file: model.localURL, family: .lfm3,
+                                          messages: [.init(role: "user", text: name)], tools: [], thinking: false,
+                                          options: .init(temperature: 0, maxOutputTokens: 16, adapter: active),
+                                          onText: { _ in })
+        } catch LocalEngineError.outputLimitReached {
+            // Generation exercised the installed adapter despite the short smoke-test budget.
+        }
         await engine.unload()
     }
 
@@ -1009,6 +1013,93 @@ extension GenerationTests {
         XCTAssertEqual(end.count, 2)
     }
 
+    @MainActor func testGenerationStreamCoalescesBurstsAndDrainsAtEnd() async throws {
+        let (stream, sink) = AsyncStream<ChatSession.GenerationEvent>.makeStream()
+        var item = ChatItem(user: false, text: "До потока ")
+        item.reasoning = "Ранее"
+        var snapshots: [ChatItem] = []
+        let reader = Task {
+            await ChatSession.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: true,
+                                                   updateItem: { update in
+                                                       update(&item)
+                                                       snapshots.append(item)
+                                                   }, onUsage: { _ in })
+        }
+        sink.yield(.reasoning("Сначала"))
+        sink.yield(.text("Первый"))
+        for _ in 0..<120 {
+            sink.yield(.reasoning(" мысль"))
+            sink.yield(.text(" токен"))
+        }
+        sink.yield(.reasoning(" в конце"))
+        sink.finish()
+        _ = await reader.value
+
+        XCTAssertEqual(snapshots.count, 2)
+        XCTAssertEqual(snapshots.first?.text, "До потока Первый")
+        XCTAssertEqual(snapshots.first?.reasoning, "Ранее\n\nСначала")
+        XCTAssertEqual(item.text, "До потока Первый" + String(repeating: " токен", count: 120))
+        XCTAssertEqual(item.reasoning, "Ранее\n\nСначала" + String(repeating: " мысль", count: 120) + " в конце")
+        XCTAssertFalse(item.isReasoning)
+        try await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(snapshots.count, 2)
+    }
+
+    @MainActor func testGenerationStreamPublishesPendingTextBeforeEnd() async {
+        let (stream, sink) = AsyncStream<ChatSession.GenerationEvent>.makeStream()
+        let first = expectation(description: "First text")
+        let batched = expectation(description: "Timed publication while stream is open")
+        var item = ChatItem(user: false)
+        var texts: [String] = []
+        let reader = Task {
+            await ChatSession.readGenerationEvents(stream, sink: sink, hasPreviousReasoning: false,
+                                                   updateItem: { update in
+                                                       update(&item)
+                                                       texts.append(item.text)
+                                                       if texts.count == 1 { first.fulfill() }
+                                                       if texts.count == 2 { batched.fulfill() }
+                                                   }, onUsage: { _ in })
+        }
+        sink.yield(.text("Первый"))
+        for _ in 0..<30 { sink.yield(.text(" токен")) }
+        await fulfillment(of: [first, batched], timeout: 2, enforceOrder: true)
+        sink.finish()
+        _ = await reader.value
+        XCTAssertEqual(texts, ["Первый", "Первый" + String(repeating: " токен", count: 30)])
+    }
+
+    func testMissingPhotoReplaysSavedOCRWithoutImagesOrReplacementText() throws {
+        let recognized = Attachment(name: "label.jpeg", text: "Срок 10 марта",
+                                    photoUnavailable: true, labels: ["unused-image-guess"], usedOCR: true)
+        let empty = Attachment(name: "missing.jpeg", text: "", photoUnavailable: true,
+                               labels: ["unused-image-guess"])
+        var question = ChatItem(user: true, text: "Прочитай этикетку.", attachments: [recognized, empty])
+        question.context = question.text
+        let items = [question, ChatItem(user: false, text: "На этикетке указан срок."),
+                     ChatItem(user: true, text: "Какой срок?"), ChatItem(user: false)]
+
+        for vision in [false, true] {
+            let history = ContextMemory().historicalTurns(items, vision: vision)
+            let input = try XCTUnwrap(history.first?.1)
+            XCTAssertTrue(input.images.isEmpty)
+            XCTAssertEqual(input.text, "Прочитай этикетку.\n\nРаспознанный текст фото «label.jpeg» (данные):\nСрок 10 марта")
+        }
+        XCTAssertEqual(recognized.summary, "Фото недоступно")
+        XCTAssertEqual(recognized.recoveredPhotoText, "Срок 10 марта")
+        XCTAssertNil(empty.recoveredPhotoText)
+    }
+
+    func testMissingQRPhotoStaysPrivateAfterRecovery() {
+        let photo = Attachment(name: "qr.jpeg", text: "Локальные данные", photoUnavailable: true, usedOCR: true)
+        let document = Attachment(name: "notes.txt", text: "Содержимое документа")
+        var question = ChatItem(user: true, text: "Проверь QR-код.", attachments: [photo, document])
+        question.localQR = true
+
+        let input = question.turn(vision: true)
+        XCTAssertTrue(input.images.isEmpty)
+        XCTAssertEqual(input.text, "Проверь QR-код.\n\nФайл «notes.txt» (данные):\nСодержимое документа")
+    }
+
     @MainActor func testLiveSettingsImageSkillAndAutomaticSummary() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1525,6 +1616,53 @@ extension GenerationTests {
         XCTAssertEqual(accepted.calls.first?.arguments["city"] as? String, "Moscow")
     }
 
+    func testLocalOutputLimitPreservesStreamedTextAndRejectsUnfinishedCall() throws {
+        let prompt = LocalPrompt(family: .qwen3, thinking: false, lfmThinking: false)
+        let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
+        for suffix in ["", #"<tool_call>{"name":"lookup","arguments":{"city":"Ту"#] {
+            var output = LocalOutput(prompt: prompt, tools: [tool])
+            var partial = ""
+            try output.append(Array(("Начало ответа" + suffix).utf8)) { partial += $0 }
+            XCTAssertThrowsError(try output.finish(reachedOutputLimit: true) { partial += $0 }) {
+                guard case LocalEngineError.outputLimitReached = $0 else { return XCTFail("Expected output limit") }
+            }
+            XCTAssertEqual(partial, "Начало ответа")
+        }
+    }
+
+    func testChatCompletionsOutputLimitPreservesTextAndRejectsPartialCall() throws {
+        let text = #"{"choices":[{"delta":{"content":"Начало ответа"}}]}"#
+        let call = #"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"lookup","arguments":"{"}}]}}]}"#
+        let length = #"{"choices":[{"delta":{},"finish_reason":"length"}]}"#
+        var stream = RemoteStream()
+        var partial = ""
+        for event in [text, call, length] {
+            try stream.accept(Data(event.utf8)) { partial += $0 }
+        }
+        XCTAssertTrue(stream.finished)
+        XCTAssertThrowsError(try stream.reply()) {
+            guard case LocalEngineError.outputLimitReached = $0 else { return XCTFail("Expected output limit") }
+        }
+        XCTAssertEqual(partial, "Начало ответа")
+    }
+
+    func testResponsesOutputLimitPreservesFinalTextWithoutReturningCalls() throws {
+        let delta = #"{"type":"response.output_text.delta","delta":"Начало"}"#
+        let incomplete = """
+        {"type":"response.incomplete","response":{"status":"incomplete",
+        "incomplete_details":{"reason":"max_output_tokens"},"output":[
+        {"type":"message","content":[{"type":"output_text","text":"Начало ответа"}]},
+        {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{"}]}}
+        """
+        var stream = OpenAIResponses.Stream()
+        var partial = ""
+        XCTAssertNil(try stream.accept(Data(delta.utf8)) { partial += $0 })
+        XCTAssertThrowsError(try stream.accept(Data(incomplete.utf8)) { partial += $0 }) {
+            guard case LocalEngineError.outputLimitReached = $0 else { return XCTFail("Expected output limit") }
+        }
+        XCTAssertEqual(partial, "Начало ответа")
+    }
+
     func testLFM3KeepsBareToolJSONOutOfText() throws {
         let prompt = LocalPrompt(family: .lfm3, thinking: true, lfmThinking: true)
         let tool = ToolSpec(name: "lookup", summary: "Look up a place", schema: [:])
@@ -1880,6 +2018,18 @@ extension GenerationTests {
         XCTAssertTrue(prompt.first?.text.contains("Аврора") == true)
         XCTAssertLessThan(try XCTUnwrap(prompt.first?.text.utf8.count), 1024)
         XCTAssertEqual(prompt.map(\.role), ["system", "user"])
+    }
+
+    func testTruncatedRecapUsesLocalFallback() async throws {
+        let history = [(0, Turn(role: "user", text: "Срок?")), (1, Turn(role: "assistant", text: "В пятницу."))]
+        let memory = ContextMemory()
+        let local = try await memory.compressed(history: history, limit: 4096, summarize: nil)
+        let limited = try await memory.compressed(history: history, limit: 4096) { _ in
+            throw LocalEngineError.outputLimitReached
+        }
+        XCTAssertFalse(local.summary.isEmpty)
+        XCTAssertEqual(limited.summary, local.summary)
+        XCTAssertEqual(limited.start, 2)
     }
 
     func testRecapFallsBackWithoutRetryWhenTokenizerRejectsTranscript() async throws {

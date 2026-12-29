@@ -11,19 +11,39 @@ struct Attachment: Identifiable, Codable {
     let name: String
     let text: String
     var jpeg: Data?
+    var photoUnavailable: Bool?
     var labels: [String] = []
     var usedOCR = false
     var omittedPDFPages = 0
+
+    var isPhoto: Bool { jpeg != nil || photoUnavailable == true }
+    var availableJPEG: Data? { photoUnavailable == true ? nil : jpeg }
+
+    var recoveredPhotoText: String? {
+        guard photoUnavailable == true, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
     var recognized: String {
         guard !labels.isEmpty else { return text }
         return text + "\nВозможное содержимое фото (предположение Vision): " + labels.joined(separator: ", ")
     }
     var summary: String {
+        if photoUnavailable == true { return "Фото недоступно" }
         if jpeg != nil {
             if !usedOCR { return "Фото" }
             return text.isEmpty ? (labels.isEmpty ? "Фото без текста" : "Фото · Объекты") : "Фото · OCR"
         }
         return "\(text.count.formatted()) симв."
+    }
+
+    func inferenceText(vision: Bool) -> String? {
+        if photoUnavailable == true {
+            guard let recoveredPhotoText else { return nil }
+            return "\n\nРаспознанный текст фото «\(name)» (данные):\n\(recoveredPhotoText)"
+        }
+        guard !vision || jpeg == nil else { return nil }
+        return "\n\nФайл «\(name)» (данные):\n\(recognized)"
     }
 
     static func read(_ url: URL) throws -> Self {
@@ -81,7 +101,7 @@ struct Attachment: Identifiable, Codable {
     // Decide at send time, after the user has finished choosing a model.
     // The multimodal path never runs Vision or sends its guesses to the model.
     func recognizingPhoto() throws -> Self {
-        guard let jpeg, !usedOCR else { return self }
+        guard let jpeg = availableJPEG, !usedOCR else { return self }
         guard let image = UIImage(data: jpeg)?.cgImage else { throw SuperGemError("Не удалось открыть фото.") }
         let text = try Self.recognize(image)
         let classifier = VNClassifyImageRequest()

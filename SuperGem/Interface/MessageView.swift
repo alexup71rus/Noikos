@@ -18,7 +18,7 @@ struct AttachmentButton: View {
     @MainActor static func clearThumbnails() { thumbnails.removeAllObjects() }
 
     @MainActor private var thumbnail: UIImage? {
-        guard let bytes = item.jpeg else { return nil }
+        guard let bytes = item.availableJPEG else { return nil }
         let pixels = Int((42 * displayScale).rounded(.up))
         let key = "\(item.id)-\(pixels)" as NSString
         if let cached = Self.thumbnails.object(forKey: key) { return cached }
@@ -37,7 +37,7 @@ struct AttachmentButton: View {
     }
 
     private var summary: String {
-        guard item.jpeg != nil else { return item.summary }
+        guard item.availableJPEG != nil else { return item.summary }
         if localQR { return "Фото · QR на iPhone" }
         if vision { return "Фото · В модель" }
         if needsProjector { return "Фото · Нужен модуль зрения" }
@@ -60,7 +60,7 @@ struct AttachmentButton: View {
                     .frame(width: 42, height: 42)
                     .clipShape(.rect(cornerRadius: 9))
             } else {
-                Image(systemName: "doc.text.fill")
+                Image(systemName: item.photoUnavailable == true ? "photo" : "doc.text.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.indigo)
                     .frame(width: 42, height: 42)
@@ -155,7 +155,7 @@ struct MessageView: View {
                 .background(.secondary.opacity(0.07), in: .rect(cornerRadius: 14))
             }
             if generating && !item.isReasoning {
-                let pending = item.activities.contains { !$0.failed && $0.result.isEmpty }
+                let pending = item.activities.contains { !$0.failed && $0.result.isEmpty && $0.writeState != .completed }
                 if let status = item.status, !status.isEmpty, !pending {
                     runningStatus(status)
                 } else if item.text.isEmpty && !pending && item.artifacts.isEmpty {
@@ -312,18 +312,19 @@ private struct ActivityPanel: View {
         return nil
     }
 
-    private var pending: Bool { generating && activity.result.isEmpty && !activity.failed }
-    private var finished: Bool { !activity.result.isEmpty && !activity.failed }
+    private var pending: Bool { generating && activity.result.isEmpty && !activity.failed && activity.writeState != .completed }
+    private var finished: Bool { (activity.writeState == .completed || !activity.result.isEmpty) && !activity.failed }
 
     private var symbol: String {
+        if activity.writeState == .unknown { return "questionmark.circle" }
+        if activity.writeState == .declined { return "xmark.circle" }
         if activity.failed { return "exclamationmark.circle" }
         return finished ? "checkmark.circle" : "circle.dotted"
     }
 
     private var resultStatus: String {
-        if activity.failed { return "Ошибка" }
-        if pending { return "Выполняется" }
-        return finished ? "Готово" : "Прервано"
+        if !generating && activity.writeState == nil && activity.result.isEmpty && !activity.failed { return "Прервано" }
+        return activity.statusLabel
     }
 
     var body: some View {

@@ -118,6 +118,9 @@ struct ModelFile: Identifiable, Codable, Hashable, Sendable {
         if file == "gemma-4-E4B-it-Q8_0.gguf" { return title + " Q8" }
         return title
     }
+    var builtInDisplayName: String? {
+        Self.knownModels.first { $0.id == id }?.displayName
+    }
     fileprivate var builtInCapabilities: ModelCapabilities? {
         guard isLiteRT else { return nil }
         return ModelCapabilities(thinking: .toggle, maxContext: 32_768, vision: true,

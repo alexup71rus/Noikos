@@ -87,6 +87,108 @@ final class SkillChatTests: XCTestCase {
         XCTAssertFalse(skills.specs().contains { $0.summary.contains("Рецензент") })
     }
 
+    @MainActor func testReloadKeepsUnchangedActiveSkillsDuringGeneration() async throws {
+        try await checkReloadDuringGeneration(.reload, authored: false, renders: true)
+        try await checkReloadDuringGeneration(.removeUnrelated, authored: true, renders: true)
+    }
+
+    @MainActor func testReloadRevokesChangedRemovedAndDisabledSkillsDuringGeneration() async throws {
+        try await checkReloadDuringGeneration(.editInstructions, authored: false, renders: false)
+        try await checkReloadDuringGeneration(.editManifest, authored: false, renders: false)
+        try await checkReloadDuringGeneration(.removeCard, authored: false, renders: false)
+        try await checkReloadDuringGeneration(.editTemplate, authored: true, renders: false)
+        try await checkReloadDuringGeneration(.disableCard, authored: true, renders: false)
+        try await checkReloadDuringGeneration(.editAuthored, authored: true, renders: false)
+    }
+
+    private enum SkillChange {
+        case reload, removeUnrelated, editInstructions, editManifest, removeCard, editTemplate, disableCard, editAuthored
+    }
+
+    @MainActor private func checkReloadDuringGeneration(_ change: SkillChange, authored: Bool, renders: Bool) async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let skillsFolder = folder.appendingPathComponent("Skills")
+        let card = skillsFolder.appendingPathComponent("fixture_card")
+        let unrelated = skillsFolder.appendingPathComponent("unrelated")
+        let manifest = card.appendingPathComponent("manifest.json")
+        let template = card.appendingPathComponent("card.html")
+        let instructions = card.appendingPathComponent("skill.md")
+        let metadata = """
+        {"title":"Fixture card","description":"Test card","artifact":{
+            "tool":"render_fixture","template":"card.html","schema":{"type":"object","properties":{}}
+        }}
+        """
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try Data(metadata.utf8).write(to: manifest)
+        try Data("<p>Original fixture card</p>".utf8).write(to: template)
+        try Data("Show the fixture card.".utf8).write(to: instructions)
+        try Data(#"{"title":"Unrelated","description":"Unrelated instructions"}"#.utf8)
+            .write(to: unrelated.appendingPathComponent("manifest.json"))
+        try Data("Return a short response.".utf8).write(to: unrelated.appendingPathComponent("skill.md"))
+        let skills = SkillLibrary(directory: skillsFolder, bundledDirectory: nil, defaults: defaults)
+        let id = authored
+            ? try skills.save(SkillDraft(title: "Fixture workflow", summary: "Test", instructions: "Show the card.",
+                                         cardSkillID: "fixture_card"))
+            : "fixture_card"
+        let model = ModelFile(title: "Test", repo: "fixture/test", file: "test.gguf",
+                              size: 4, sha256: String(repeating: "a", count: 64), family: .gemma4)
+        let models = folder.appendingPathComponent("Models")
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        try Data("GGUF".utf8).write(to: models.appendingPathComponent(model.localURL.lastPathComponent))
+        defaults.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
+        defaults.set(model.id, forKey: "selectedModel")
+        let catalog = ModelCatalog(defaults: defaults, directory: models, temporaryDirectory: folder)
+        let engine = SkillReloadFixture {
+            switch change {
+            case .reload: break
+            case .removeUnrelated: try FileManager.default.removeItem(at: unrelated)
+            case .editInstructions: try Data("Show nothing.".utf8).write(to: instructions, options: .atomic)
+            case .editManifest:
+                try Data(metadata.replacingOccurrences(of: "Test card", with: "New description").utf8)
+                    .write(to: manifest, options: .atomic)
+            case .removeCard: try FileManager.default.removeItem(at: card)
+            case .editTemplate: try Data("<p>Replacement card</p>".utf8).write(to: template, options: .atomic)
+            case .disableCard: skills.setEnabled(false, for: "fixture_card"); return
+            case .editAuthored:
+                var draft = try skills.draft(for: id)
+                draft.instructions = "Follow new instructions."
+                try skills.save(draft)
+                return
+            }
+            skills.reload()
+        }
+        let chat = ChatSession(catalog: catalog, skills: skills, hub: ToolHub(defaults: defaults),
+                               engine: engine, defaults: defaults)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while catalog.checkingModel, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(catalog.checkingModel)
+        chat.selectedSkill = id
+        chat.draft = "Show the test card."
+        chat.send()
+        let finishedBy = ContinuousClock.now + .seconds(5)
+        while chat.busy, ContinuousClock.now < finishedBy { try await Task.sleep(for: .milliseconds(5)) }
+        if chat.busy {
+            chat.stop()
+            XCTFail("Fixture generation timed out.")
+            return
+        }
+        let changedDuringGeneration = await engine.changedDuringGeneration
+        XCTAssertTrue(changedDuringGeneration)
+        let item = try XCTUnwrap(chat.items.last)
+        if renders {
+            XCTAssertEqual(item.artifacts.count, 1)
+            XCTAssertTrue(item.artifacts.first?.html.contains("Original fixture card") == true)
+            XCTAssertNil(item.problem)
+        } else {
+            XCTAssertTrue(item.artifacts.isEmpty)
+            XCTAssertNotNil(item.problem)
+        }
+    }
+
     @MainActor func testRunUserSkillWithLFM() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -125,6 +227,26 @@ final class SkillChatTests: XCTestCase {
         XCTAssertNil(suggestion.validationMessage)
         XCTAssertEqual(try skills.draft(for: id).instructions, draft.instructions)
         await chat.engine.unload()
+    }
+}
+
+private actor SkillReloadFixture: ChatInference {
+    private(set) var changedDuringGeneration = false
+    private let change: @MainActor @Sendable () throws -> Void
+
+    init(change: @escaping @MainActor @Sendable () throws -> Void) { self.change = change }
+
+    func unload() {}
+
+    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
+                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        if changedDuringGeneration { return Reply(text: "Done.") }
+        guard tools.contains(where: { $0.name == "render_fixture" }) else {
+            throw SuperGemError("Fixture renderer was unavailable before reload.")
+        }
+        try await change()
+        changedDuringGeneration = true
+        return Reply(text: "", calls: [.init(name: "render_fixture", arguments: [:])])
     }
 }
 

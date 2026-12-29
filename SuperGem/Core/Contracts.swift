@@ -122,6 +122,7 @@ struct Reply {
 /// Compact, non-secret routing choices. Never persist the rendered prompt, skill text,
 /// retrieved documents, summaries or repair feedback as training metadata.
 struct ChatGuidance: Codable, Equatable, Sendable {
+    // Used to reconstruct the prompts of older phone exports in Studio.
     static let base = """
     Ты SuperGem, помощник на iPhone.
     Учитывай предыдущие реплики и возможные опечатки. Отвечай на языке запроса, если пользователь не указал другой язык.
@@ -148,9 +149,52 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     var automaticSearch = true
     var hasSkill = false
     var atLimit = false
+    var model: ModelContext?
+
+    struct ModelContext: Codable, Equatable, Sendable {
+        let catalogName: String?
+        let remote: Bool
+
+        fileprivate func instruction(_ config: PromptDefaults) -> String {
+            if remote { return config.remote }
+            if let catalogName { return config.named.replacingOccurrences(of: "{{name}}", with: catalogName) }
+            return config.local
+        }
+    }
+
+    // Phone and Studio package the same instructions. Standalone smoke tools
+    // run directly from a checkout without an application resource bundle.
+    fileprivate struct PromptDefaults: Decodable {
+        let base: [String]
+        let local, named, remote, actions, loader, cards: String
+        let labels: [String: String]
+
+        static let current: Self? = {
+            let resource = Bundle.main.url(forResource: "ChatDefaults", withExtension: "json")
+            let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ChatDefaults.json")
+            guard let url = resource ?? (Bundle.main.bundleURL.pathExtension == "app" ? nil : source),
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(Self.self, from: data)
+        }()
+    }
 
     func instruction(tools: [ToolSpec], prefix: [String] = [Self.base]) -> String {
         var instructions = prefix
+        if let model, let config = PromptDefaults.current {
+            if instructions.first == Self.base {
+                instructions[0] = config.base.joined(separator: "\n")
+            }
+            instructions.insert(model.instruction(config), at: min(1, instructions.count))
+            if !hasSkill && !atLimit {
+                let groups = Self.availableGroups(tools, config: config)
+                if !groups.isEmpty {
+                    instructions.append(config.actions.replacingOccurrences(of: "{{groups}}", with: groups.joined(separator: ", ")))
+                }
+                if tools.contains(where: { $0.name == ToolSpec.loaderName }) {
+                    instructions.append(config.loader)
+                }
+            }
+        }
         if let group {
             if tools.count == 1, [.kiwix, .web].contains(group) {
                 instructions.append("Пользователь выбрал «\(group.rawValue)». Перед ответом проверь сведения через \(tools[0].name). Опирайся на результат поиска.")
@@ -158,7 +202,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 instructions.append("Пользователь выбрал источник «\(group.rawValue)». Получи оттуда сведения для ответа.")
             }
         } else if automaticSearch {
-            let web = tools.contains(where: ToolGroup.web.includes)
+            let web = tools.contains { model == nil ? ToolGroup.web.includes($0) : $0.name == "web_search" }
             let offline = tools.contains(where: ToolGroup.kiwix.includes)
             if web {
                 instructions.append("На обычные вопросы отвечай сам. Свежие и сомнительные сведения, а также факты по просьбе пользователя проверяй через web_search.")
@@ -176,6 +220,21 @@ struct ChatGuidance: Codable, Equatable, Sendable {
             instructions.append("Лимит вызовов исчерпан. Дай результат по имеющимся данным и укажи, что осталось сделать.")
         }
         return instructions.joined(separator: "\n")
+    }
+
+    private static func availableGroups(_ tools: [ToolSpec], config: PromptDefaults) -> [String] {
+        let names = Set(tools.map(\.name))
+        var groups = Set(ToolGroup.allCases.filter { group in tools.contains(where: group.includes) }.map(\.rawValue))
+        groups.formUnion(names.compactMap { config.labels[$0] })
+        if names.contains(ToolSpec.activationName) || names.contains(where: { $0.hasPrefix("render_") }) {
+            groups.insert(config.cards)
+        }
+        if let loader = tools.first(where: { $0.name == ToolSpec.loaderName }),
+           let properties = loader.schema["properties"] as? [String: [String: Any]],
+           let categories = properties[ToolSpec.loaderCategoryArgument]?["enum"] as? [String] {
+            groups.formUnion(categories)
+        }
+        return groups.sorted()
     }
 }
 
@@ -199,6 +258,7 @@ enum ToolGroup: String, CaseIterable, Codable, Sendable {
 struct ToolSpec {
     static let activationName = "activate_skill"
     static let loaderName = "load_tools"
+    static let loaderCategoryArgument = "category"
     static let maximumRounds = 8
     static let maximumCallsPerRequest = 12
 
@@ -276,6 +336,7 @@ struct LocalOptions: Sendable {
     #if SUPERGEM_STUDIO
     var reviewToolCalls = false
     #endif
+    var onOutputTokens: @Sendable (Int) -> Void = { _ in }
 
     // Both runtimes renew the lease after a request. Backgrounding by itself
     // does not invalidate the model or the conversation.

@@ -37,11 +37,14 @@ final class DocumentSources: ObservableObject {
 
     private let defaults: UserDefaults
     private let localURL: URL
+    private let pdfCache: ReadOnlyLibrary.PDFCache
     private var operations: [UUID: Task<ReadOnlyLibrary.Result, Error>] = [:]
 
-    init(defaults: UserDefaults, localURL: URL = ReadOnlyLibrary.defaultURL) {
+    init(defaults: UserDefaults, localURL: URL = ReadOnlyLibrary.defaultURL,
+         pdfCache: ReadOnlyLibrary.PDFCache = .init()) {
         self.defaults = defaults
         self.localURL = localURL
+        self.pdfCache = pdfCache
         if let data = defaults.data(forKey: Self.key),
            let saved = try? JSONDecoder().decode([DocumentSource].self, from: data) {
             sources = saved
@@ -156,18 +159,23 @@ final class DocumentSources: ObservableObject {
         } onCancel: { task.cancel() }
         guard !Task.isCancelled else { return }
         for source in snapshot where sources.contains(source) {
-            if failed.contains(source.id) { unavailable.insert(source.id) }
+            if failed.contains(source.id) {
+                unavailable.insert(source.id)
+                pdfCache.invalidate()
+            }
             else { unavailable.remove(source.id) }
         }
     }
 
-    func execute(name: String, path: String, query: String, offset: Int, cursor: String = "") async throws -> String {
+    func execute(name: String, path: String, query: String, offset: Int, cursor: String = "",
+                 resultBytes: Int = 16_384) async throws -> String {
         let enabled = sources.filter(\.enabled)
         let localURL = localURL
+        let pdfCache = pdfCache
         let id = UUID()
         let task = Task.detached(priority: .userInitiated) {
             try ReadOnlyLibrary.execute(name: name, path: path, query: query, offset: offset, cursor: cursor,
-                                       sources: enabled, localURL: localURL)
+                                       sources: enabled, localURL: localURL, resultBytes: resultBytes, pdfCache: pdfCache)
         }
         operations[id] = task
         defer { operations.removeValue(forKey: id) }
@@ -186,9 +194,12 @@ final class DocumentSources: ObservableObject {
         }
     }
 
+    func clearPDFCache() { pdfCache.invalidate() }
+
     private func persist(_ changes: [DocumentSource]) throws {
         defaults.set(try JSONEncoder().encode(changes), forKey: Self.key)
         for task in operations.values { task.cancel() }
+        pdfCache.invalidate()
         sources = changes
     }
 }

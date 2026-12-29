@@ -148,6 +148,7 @@ enum RemoteEngine {
         return request
     }
 
+    #if !SUPERGEM_STUDIO
     static func generate(profile: RemoteProfile, messages: [Turn], tools: [ToolSpec],
                          options: LocalOptions = .init(), onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
         try Task.checkCancellation()
@@ -155,6 +156,7 @@ enum RemoteEngine {
         let request = try request(profile: profile, key: key, messages: messages, tools: tools, options: options)
         return try await send(request, configuration: .ephemeral, options: options, onText: onText)
     }
+    #endif
 
     static func send(_ request: URLRequest, configuration: URLSessionConfiguration, options: LocalOptions = .init(),
                      onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
@@ -206,8 +208,8 @@ struct RemoteStream {
     private struct PartialCall { var id = ""; var name = ""; var arguments = "" }
     private var calls: [Int: PartialCall] = [:]
     private var text = ""
-    private(set) var finished = false
-    private var limited = false
+    private var finishReason: String?
+    var finished: Bool { finishReason != nil }
     private var reasoning = ""
     private var buffer = ""
     private var readingThought = false
@@ -262,8 +264,7 @@ struct RemoteStream {
         }
         guard let choice = (event["choices"] as? [Object])?.first else { return }
         if let reason = choice["finish_reason"] as? String {
-            finished = true
-            limited = reason == "length" || reason == "content_filter"
+            finishReason = reason
         }
         guard let delta = (choice["delta"] ?? choice["message"]) as? Object else { return }
         if let part = (delta["reasoning_content"] ?? delta["reasoning"]) as? String { think(part, options) }
@@ -271,13 +272,21 @@ struct RemoteStream {
             content(fragment, options: options, onText: onText)
         }
         guard text.utf8.count + reasoning.utf8.count < 4_000_000 else { throw SuperGemError("Слишком большой ответ.") }
-        for (offset, record) in ((delta["tool_calls"] as? [Object]) ?? []).enumerated() {
+        guard let rawCalls = delta["tool_calls"], !(rawCalls is NSNull) else { return }
+        guard let toolCalls = rawCalls as? [Object] else { throw LocalEngineError.invalidToolCall }
+        for (offset, record) in toolCalls.enumerated() {
             let index = record["index"] as? Int ?? offset
             var call = calls[index] ?? PartialCall()
-            if let id = record["id"] as? String { call.id = id }
+            if let id = record["id"] as? String, !id.isEmpty {
+                guard call.id.isEmpty || call.id == id else { throw LocalEngineError.invalidToolCall }
+                call.id = id
+            }
             if let function = record["function"] as? Object {
                 call.name += function["name"] as? String ?? ""
-                call.arguments += function["arguments"] as? String ?? ""
+                if let arguments = function["arguments"], !(arguments is NSNull) {
+                    guard let fragment = arguments as? String else { throw LocalEngineError.invalidToolCall }
+                    call.arguments += fragment
+                }
             }
             guard call.arguments.utf8.count < 300_000, index >= 0, index < 12 else { throw SuperGemError("Слишком большой запрос инструмента.") }
             calls[index] = call
@@ -285,7 +294,8 @@ struct RemoteStream {
     }
 
     func reply() throws -> Reply {
-        if limited { throw SuperGemError("Провайдер ограничил ответ.") }
+        if finishReason == "length" { throw LocalEngineError.outputLimitReached }
+        if finishReason == "content_filter" { throw SuperGemError("Провайдер ограничил ответ.") }
         let complete = try calls.keys.sorted().map { key -> ToolCall in
             let call = calls[key]!
             guard !call.name.isEmpty, !call.id.isEmpty,
@@ -294,7 +304,7 @@ struct RemoteStream {
             }
             return ToolCall(id: call.id, name: call.name, arguments: args)
         }
-        guard !text.isEmpty || !complete.isEmpty else { throw SuperGemError("Сервер вернул пустой ответ.") }
+        guard !text.isEmpty || !complete.isEmpty else { throw LocalEngineError.emptyReply }
         return Reply(text: text, calls: complete, reasoning: reasoning)
     }
 }

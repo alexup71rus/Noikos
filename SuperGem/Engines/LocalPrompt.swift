@@ -2,7 +2,7 @@ import Foundation
 
 enum LocalEngineError: LocalizedError {
     case load, unsupported, context, promptTooLong, generation, invalidToolCall, emptyReply, missingProjector, invalidProjector, invalidImage
-    case insufficientMemory, invalidToolArguments(String)
+    case insufficientMemory, invalidToolArguments(String), outputLimitReached
     case captionRequiresImage
 
     static func unavailableTool(_ name: String, tools: [ToolSpec]) -> Self {
@@ -23,6 +23,7 @@ enum LocalEngineError: LocalizedError {
         case .unsupported: "Архитектура модели не поддерживается локальным движком."
         case .context: "Не удалось выделить память для локального контекста."
         case .promptTooLong: "Последнее сообщение и инструкции не помещаются в контекст модели."
+        case .outputLimitReached: "Достигнут лимит длины ответа."
         case .generation: "Локальная модель прервала генерацию из-за ошибки."
         case .invalidToolCall: "Модель отправила некорректный запрос к инструменту."
         case .invalidToolArguments(let reason): reason

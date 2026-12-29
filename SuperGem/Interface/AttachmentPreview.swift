@@ -10,12 +10,30 @@ struct AttachmentPreview: View {
 
     private var fileType: String { (item.name as NSString).pathExtension.lowercased() }
 
+    private var copyableText: String? {
+        if item.photoUnavailable == true { return item.recoveredPhotoText }
+        return item.availableJPEG == nil ? item.text : nil
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let jpeg = item.jpeg {
+                if let jpeg = item.availableJPEG {
                     PhotoPreview(data: jpeg, name: item.name)
                         .background(Color.black.ignoresSafeArea())
+                } else if item.photoUnavailable == true {
+                    if let recoveredText = item.recoveredPhotoText {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Label("Фото недоступно. Сохранился распознанный текст.", systemImage: "photo")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 20).padding(.top, 12)
+                            DocumentText(text: recoveredText, fileType: "txt")
+                        }
+                    } else {
+                        ContentUnavailableView("Фото недоступно", systemImage: "photo",
+                                               description: Text("Прикрепите фото заново, чтобы использовать его в чате."))
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         if ["pdf", "xlsx", "rtf"].contains(fileType) {
@@ -32,10 +50,10 @@ struct AttachmentPreview: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть", systemImage: "xmark") { dismiss() }
                 }
-                if item.jpeg == nil {
+                if let copyableText {
                     ToolbarItem(placement: .primaryAction) {
                         Button(copied ? "Скопировано" : "Скопировать текст", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                            UIPasteboard.general.string = item.text
+                            UIPasteboard.general.string = copyableText
                             copied = true
                         }
                     }
@@ -47,7 +65,7 @@ struct AttachmentPreview: View {
                 copied = false
             }
         }
-        .preferredColorScheme(item.jpeg == nil ? nil : .dark)
+        .preferredColorScheme(item.availableJPEG == nil ? nil : .dark)
     }
 }
 

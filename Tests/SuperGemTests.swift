@@ -406,6 +406,22 @@ final class SuperGemTests: XCTestCase {
         XCTAssertEqual(profile.endpoint?.host, "192.168.1.9")
     }
 
+    func testRemoteRejectsMalformedArgumentsAndReassignedCallIDs() throws {
+        let start = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"fact_search"}}]}}]}"#
+        let invalidFrames = [
+            #"{"choices":[{"delta":{"tool_calls":{"id":"first"}}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":{"query":"name"}}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"second","function":{"arguments":"{}"}}]}}]}"#
+        ]
+        for frame in invalidFrames {
+            var stream = RemoteStream()
+            try stream.accept(Data(start.utf8)) { _ in }
+            XCTAssertThrowsError(try stream.accept(Data(frame.utf8)) { _ in }) {
+                guard case LocalEngineError.invalidToolCall = $0 else { return XCTFail("Unexpected error \($0)") }
+            }
+        }
+    }
+
     func testDownloadedFileIntegrity() throws {
         let data = Data("GGUFfixture".utf8)
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

@@ -32,6 +32,7 @@ fi
 phone_id="${SUPERGEM_BUNDLE_ID:-$phone_id}"
 [[ "$phone_id" =~ ^[A-Za-z0-9.-]+$ ]] || { echo 'Проверьте SUPERGEM_BUNDLE_ID в Signing.xcconfig.' >&2; exit 1; }
 /usr/bin/plutil -insert SuperGemPhoneBundleID -string "$phone_id" "$contents/Info.plist"
+/usr/bin/install -m 644 SuperGem/Core/ChatDefaults.json "$resources/ChatDefaults.json"
 /usr/bin/install -m 644 LICENSE "$resources/SuperGem.txt"
 /usr/bin/install -m 644 SuperGem/Licenses/llama.cpp.txt "$resources/llama.cpp.txt"
 /usr/bin/install -m 644 "$assets/Prism.imageset/Prism.png" "$resources/Prism.png"

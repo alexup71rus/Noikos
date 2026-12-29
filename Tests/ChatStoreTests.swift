@@ -1,12 +1,42 @@
 import XCTest
+import UIKit
 @testable import SuperGem
 
 final class ChatStoreTests: XCTestCase {
+    func testRecentExchangesAppearBeforeCompleteHistoryInOriginalOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = (0..<200).map { ChatItem(user: $0.isMultiple(of: 2), text: "Сообщение \($0)") }
+        let store = ChatStore(directory: directory)
+        let snapshot = ChatSnapshot(items: items, contextStart: 140, currentScope: "remote",
+                                    memory: ContextMemory(start: 160, summary: "Итог", compressions: 1),
+                                    usage: 512, generating: false)
+        try await save(snapshot, to: store)
+        let preview = expectation(description: "Последние шесть пар")
+        let ids = items.map(\.id)
+        let result = try XCTUnwrap(ChatStore(directory: directory).load { recent in
+            XCTAssertEqual(recent.map(\.id), Array(ids.suffix(12)))
+            preview.fulfill()
+        })
+        await fulfillment(of: [preview], timeout: 1)
+        XCTAssertEqual(result.items.map(\.id), ids)
+        XCTAssertEqual(result.contextStart, 140)
+        XCTAssertEqual(result.memory.start, 160)
+        XCTAssertEqual(result.memory.summary, "Итог")
+        XCTAssertEqual(result.usage, 512)
+    }
+
+    private func photoData() -> Data {
+        UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).jpegData(withCompressionQuality: 0.8) {
+            $0.cgContext.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+    }
+
     func testRestoresTranscriptAndMetadataWithoutRewritingOlderRows() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ChatStore(directory: directory)
-        let image = Attachment(name: "original.jpg", text: "OCR", jpeg: Data([1, 2, 3]), usedOCR: true)
+        let image = Attachment(name: "original.jpg", text: "OCR", jpeg: photoData(), usedOCR: true)
         let question = ChatItem(user: true, text: "Источники", attachments: [image])
         let call = ToolCall(id: "web-1", name: "web_search",
                             arguments: ["query": "проверка", "nested": ["flag": true, "words": ["история"]]])
@@ -31,7 +61,8 @@ final class ChatStoreTests: XCTestCase {
         try await save(snapshot, to: store, from: 2)
         let updatedEntries = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
         XCTAssertTrue(entries.isSubset(of: updatedEntries))
-        XCTAssertEqual(updatedEntries.count, 6)
+        XCTAssertEqual(updatedEntries.count, 7)
+        XCTAssertTrue(updatedEntries.contains("Index.backup.plist"))
         XCTAssertEqual(updatedEntries.filter { $0.hasSuffix(".jpeg") }.count, 1)
 
         let orphan = directory.appending(path: UUID().uuidString + ".plist")
@@ -72,7 +103,7 @@ final class ChatStoreTests: XCTestCase {
         let call = ToolCall(name: "library_read", arguments: ["path": "личное.txt"])
         answer.toolTurns = [Turn(role: "assistant", text: "", calls: [call]),
                             Turn(role: "tool", text: "Личный результат", callID: call.id)]
-        let photo = Attachment(name: "private.jpg", text: "Личный текст с фото", jpeg: Data([1, 2, 3]))
+        let photo = Attachment(name: "private.jpg", text: "Личный текст с фото", jpeg: photoData())
         let snapshot = ChatSnapshot(items: [ChatItem(user: true, text: "Запрос", attachments: [photo]), answer],
                                     contextStart: 0, currentScope: "https://example.com/v1|model",
                                     memory: ContextMemory(), usage: 60, generating: true)
@@ -108,6 +139,91 @@ final class ChatStoreTests: XCTestCase {
         }
         XCTAssertNil(try ChatStore(directory: directory).load())
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testClosingDuringSecondApprovalKeepsOnlyTheCompletedWrite() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let read = ToolCall(name: "fact_search", arguments: ["query": "Личное"])
+        let write = ToolCall(name: "fact_add", arguments: ["text": "Первая запись"])
+        let request = ChatItem(user: true, text: "Запомни обе записи и удали вторую",
+                               attachments: [Attachment(name: "file", text: "Личное", jpeg: photoData())])
+        var answer = ChatItem(user: false, interruption: .approvalNotGranted)
+        answer.activities = [
+            .init(name: "Добавить", detail: "", privateRead: false, result: "Записано", writeState: .completed, callID: write.id),
+            .init(name: "Удалить", detail: "Вторая запись", privateRead: false, writeState: .awaitingApproval, callID: "pending")
+        ]
+        answer.toolTurns = [Turn(role: "assistant", text: "", calls: [read, write]),
+                            Turn(role: "tool", text: "Личное", callID: read.id),
+                            Turn(role: "tool", text: "Записано", callID: write.id)]
+        let snapshot = ChatSnapshot(items: [request, answer], contextStart: 0, currentScope: "local",
+                                    memory: ContextMemory(), usage: 0, generating: true)
+        try await save(snapshot, to: ChatStore(directory: directory))
+        let restored = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(restored.items[1].activities.compactMap(\.writeState), [.completed, .declined])
+        let items = restored.items + [ChatItem(user: true, text: "Готово?"), ChatItem(user: false)]
+        for replay in [true, false] {
+            let history = restored.memory.historicalTurns(items, vision: true, replayTools: replay).map(\.1)
+            XCTAssertEqual(history.flatMap(\.calls).map(\.id), replay ? [write.id] : [])
+            XCTAssertEqual(history.compactMap(\.callID), replay ? [write.id] : [])
+            XCTAssertTrue(history.allSatisfy { $0.images.isEmpty && !$0.text.contains("Личное") && !$0.text.contains("удали") })
+            XCTAssertTrue(history.last?.text.contains("уже выполнены") == true)
+        }
+    }
+
+    func testOlderInterruptedChatRequiresPositiveReceipt() {
+        let done = ToolCall(name: "fact_add", arguments: ["text": "Факт"])
+        let rejected = ToolCall(name: "mcp_call", arguments: [:])
+        let missing = ToolCall(name: "reminder_add", arguments: [:])
+        var answer = ChatItem(user: false, interruption: .closed)
+        answer.toolTurns = [Turn(role: "assistant", text: "", calls: [done, rejected, missing]),
+                            Turn(role: "tool", text: "Добавлен", callID: done.id),
+                            Turn(role: "tool", text: #"{"isError":true}"#, callID: rejected.id)]
+        XCTAssertEqual(answer.completedWriteIDs, [done.id])
+    }
+
+    @MainActor
+    func testSwitchingCloudScopeExcludesOldTranscriptAndSummaryFromLunaRequest() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appending(path: suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let store = ChatStore(directory: root.appending(path: "history"))
+        var old = RemoteProfile()
+        old.model = "gpt-6-luna"
+        old.responsesAPI = true
+        old.providerID = UUID()
+        let scope = "remote." + GenerationSettings.key(fileID: "", remote: old)
+        let items = (0..<80).map { ChatItem(user: $0.isMultiple(of: 2), text: "PRIVATE-\($0)", context: "PRIVATE-\($0)") }
+        let saved = ContextMemory(start: 70, summary: "PRIVATE-SUMMARY", compressions: 1,
+                                  earlierRequests: ["PRIVATE-EARLIER"])
+        try await save(ChatSnapshot(items: items, contextStart: 0, currentScope: scope, memory: saved,
+                                    usage: 902, generating: false), to: store)
+        let chat = ChatSession(catalog: ModelCatalog(defaults: defaults),
+                               skills: SkillLibrary(directory: root.appending(path: "skills"), defaults: defaults),
+                               hub: ToolHub(defaults: defaults), defaults: defaults, store: store)
+        let current = ChatItem(user: true, text: "Новый вопрос")
+        func payload(for profile: RemoteProfile) throws -> String {
+            chat.prepareContext(for: profile)
+            let history = chat.memory.historicalTurns(chat.items + [current, ChatItem(user: false)], vision: false)
+            let turns = chat.memory.prompt(system: "SuperGem", history: history, current: [current.turn(vision: false)])
+            let request = try RemoteEngine.request(profile: profile, key: nil, messages: turns, tools: [])
+            return String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+        }
+        let before = try payload(for: old)
+        XCTAssertTrue(before.contains("PRIVATE-SUMMARY"))
+        XCTAssertTrue(before.contains("PRIVATE-EARLIER"))
+        XCTAssertTrue(before.contains("PRIVATE-79"))
+        var next = old
+        next.providerID = UUID()
+        let after = try payload(for: next)
+        XCTAssertFalse(after.contains("PRIVATE"))
+        XCTAssertTrue(after.contains("Новый вопрос"))
+        XCTAssertEqual(chat.items.count, 80)
+        XCTAssertEqual(chat.memory.start, 80)
+        XCTAssertEqual(chat.memory.compressions, 0)
+        XCTAssertEqual(chat.usage, 0)
+        XCTAssertFalse(try payload(for: old).contains("PRIVATE"))
     }
 
     func testClosingWhileApprovalIsOpenDoesNotCarryTheRequestIntoContext() {
@@ -179,6 +295,223 @@ final class ChatStoreTests: XCTestCase {
         await chat.saveForBackground()
         XCTAssertFalse(chat.hasUnavailableHistory)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    private func manifest(_ directory: URL) throws -> [String: Any] {
+        let data = try Data(contentsOf: directory.appending(path: "Index.plist"))
+        return try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+    }
+
+    private func sample() -> ChatSnapshot {
+        let items = (0..<4).flatMap { number in
+            [ChatItem(user: true, text: "Запрос \(number)", context: "Запрос \(number)"),
+             ChatItem(user: false, text: "Ответ \(number)")]
+        }
+        return ChatSnapshot(items: items, contextStart: 2, currentScope: "local",
+                            memory: ContextMemory(start: 6, summary: "Прежняя сводка", earlierRequests: ["Прежний текст"]),
+                            usage: 348, generating: false)
+    }
+
+    func testMissingIndexRestoresLatestCommittedActionAndRepairsPrimary() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ChatStore(directory: folder)
+        let index = folder.appending(path: "Index.plist")
+        var chat = sample()
+        chat.generating = true
+        let call = ToolCall(name: "fact_add", arguments: ["text": "Встреча"])
+        chat.items[7].activities = [.init(name: "Добавить", detail: "", privateRead: false,
+                                          writeState: .executing, callID: call.id)]
+        try await save(chat, to: store)
+        chat.items[7].activities[0].writeState = .completed
+        chat.items[7].activities[0].result = "Записано"
+        chat.items[7].toolTurns = [Turn(role: "assistant", text: "", calls: [call]),
+                                   Turn(role: "tool", text: "Записано", callID: call.id)]
+        try await save(chat, to: store, from: 7)
+        try FileManager.default.removeItem(at: index)
+        let restored = try XCTUnwrap(ChatStore(directory: folder).load())
+        XCTAssertNotNil(restored.recoveryNotice)
+        XCTAssertEqual(restored.items[7].interruption, .closed)
+        XCTAssertEqual(restored.items[7].completedWriteIDs, [call.id])
+        XCTAssertEqual(restored.items[7].toolTurns.last?.text, "Записано")
+        XCTAssertEqual(restored.currentScope, chat.currentScope)
+        XCTAssertEqual(restored.contextStart, 2)
+        XCTAssertEqual(restored.memory.summary, chat.memory.summary)
+        XCTAssertEqual(try Data(contentsOf: index), try Data(contentsOf: folder.appending(path: "Index.backup.plist")))
+        let reopened = try XCTUnwrap(ChatStore(directory: folder).load())
+        XCTAssertNil(reopened.recoveryNotice)
+        XCTAssertEqual(reopened.items[7].completedWriteIDs, [call.id])
+        XCTAssertFalse(reopened.generating)
+    }
+
+    func testMissingAndCorruptRowsKeepIdentitiesAndNeverJoinUnrelatedMessages() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let chat = sample()
+        try await save(chat, to: ChatStore(directory: folder))
+        let rows = try XCTUnwrap(try manifest(folder)["rows"] as? [String])
+        let bad = folder.appending(path: rows[3] + ".plist")
+        let missing = folder.appending(path: rows[4] + ".plist")
+        let spare = folder.appending(path: UUID().uuidString + ".jpeg")
+        try Data([2]).write(to: bad)
+        try Data([3]).write(to: spare)
+        try FileManager.default.removeItem(at: missing)
+        let store = ChatStore(directory: folder)
+        var restored = try XCTUnwrap(store.load())
+        XCTAssertEqual(restored.items.map(\.id), chat.items.map(\.id))
+        XCTAssertEqual(restored.items.map(\.user), chat.items.map(\.user))
+        XCTAssertEqual(restored.items.indices.filter { restored.items[$0].unavailable == true }, [3, 4])
+        XCTAssertEqual(restored.items[2].text, "Запрос 1")
+        XCTAssertEqual(restored.items[5].text, "Ответ 2")
+        XCTAssertEqual(restored.usage, 0)
+        XCTAssertEqual(restored.memory.start, 2)
+        XCTAssertTrue(restored.memory.summary.isEmpty)
+        XCTAssertTrue(restored.memory.earlierRequests.isEmpty)
+        restored.items += [ChatItem(user: true, text: "Дальше", context: "Дальше"), ChatItem(user: false, text: "Хорошо")]
+        XCTAssertEqual(restored.memory.historicalTurns(restored.items, vision: true).map { $0.1.text }, ["Запрос 3", "Ответ 3"])
+        try await save(restored, to: store, from: 8)
+        let reopened = try XCTUnwrap(ChatStore(directory: folder).load())
+        XCTAssertEqual(reopened.items.map(\.id), restored.items.map(\.id))
+        XCTAssertEqual(reopened.items.last?.text, "Хорошо")
+        XCTAssertNotNil(reopened.recoveryNotice)
+        XCTAssertEqual(try Data(contentsOf: bad), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: spare), Data([3]))
+        let after = try XCTUnwrap(try manifest(folder)["rows"] as? [String])
+        for i in rows.indices where ![3, 4].contains(i) { XCTAssertEqual(after[i], rows[i]) }
+    }
+
+    func testMissingPhotoPreservesOtherAttachmentsAndCanReappearAfterSaving() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let photo = Attachment(name: "scan.jpg", text: "Описание", jpeg: photoData(), usedOCR: true)
+        let second = Attachment(name: "another.jpg", text: "", jpeg: photoData())
+        var chat = sample()
+        chat.items[6].attachments = [photo, second, Attachment(name: "notes.txt", text: "Текст")]
+        try await save(chat, to: ChatStore(directory: folder))
+        let file = folder.appending(path: photo.id.uuidString + ".jpeg")
+        try FileManager.default.removeItem(at: file)
+        let store = ChatStore(directory: folder)
+        let restored = try XCTUnwrap(store.load())
+        XCTAssertNotNil(restored.recoveryNotice)
+        let attachments = restored.items[6].attachments
+        XCTAssertEqual(attachments[0].summary, "Фото недоступно")
+        XCTAssertEqual(attachments[0].recoveredPhotoText, "Описание")
+        XCTAssertNil(attachments[0].jpeg)
+        XCTAssertEqual(attachments[1].jpeg, second.jpeg)
+        XCTAssertEqual(attachments[2].text, "Текст")
+        try await save(restored, to: store, from: 6)
+        XCTAssertEqual(try ChatStore(directory: folder).load()?.items[6].attachments[0].photoUnavailable, true)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertEqual(try ChatStore(directory: folder).load()?.items[6].attachments[0].photoUnavailable, true)
+        try FileManager.default.removeItem(at: file)
+        try XCTUnwrap(photo.jpeg).dropLast(2).write(to: file)
+        XCTAssertNil(try ChatStore(directory: folder).load()?.items[6].attachments[0].availableJPEG)
+        try XCTUnwrap(photo.jpeg).write(to: file)
+        let reopened = try XCTUnwrap(ChatStore(directory: folder).load())
+        XCTAssertNil(reopened.recoveryNotice)
+        XCTAssertEqual(reopened.items[6].attachments[0].availableJPEG, photo.jpeg)
+    }
+
+    func testFailedMirrorWriteKeepsBothSetsOfRowsUntilRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ChatStore(directory: directory)
+        var chat = sample()
+        try await save(chat, to: store)
+        let rows = try XCTUnwrap(try manifest(directory)["rows"] as? [String])
+        let previous = directory.appending(path: rows[7] + ".plist")
+        let backup = directory.appending(path: "Index.backup.plist")
+        let manager = FileManager.default
+        try manager.removeItem(at: backup)
+        try manager.createDirectory(at: backup, withIntermediateDirectories: false)
+        try Data([1]).write(to: backup.appending(path: "keep"))
+        chat.items[7].text = "Сохранён новый ответ"
+        do {
+            try await save(chat, to: store, from: 7)
+            XCTFail("The backup write should have failed")
+        } catch {}
+        XCTAssertTrue(manager.fileExists(atPath: previous.path))
+        let restored = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(restored.items.last?.text, chat.items.last?.text)
+        XCTAssertNotNil(restored.recoveryNotice)
+        XCTAssertTrue(manager.fileExists(atPath: previous.path))
+        try manager.removeItem(at: backup)
+        try await store.finishWrites(recovering: chat)
+        let index = directory.appending(path: "Index.plist")
+        XCTAssertEqual(try Data(contentsOf: index), try Data(contentsOf: backup))
+        try manager.removeItem(at: index)
+        XCTAssertEqual(try ChatStore(directory: directory).load()?.items.last?.text, chat.items.last?.text)
+    }
+
+    func testCorruptContextWithoutBackupRecoversOrderedTranscriptForDisplayOnly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let chat = sample()
+        try await save(chat, to: ChatStore(directory: directory))
+        var index = try manifest(directory)
+        index["memory"] = "Нечитаемая сводка"
+        index["messageIDs"] = nil
+        let corrupt = try PropertyListSerialization.data(fromPropertyList: index, format: .binary, options: 0)
+        try corrupt.write(to: directory.appending(path: "Index.plist"))
+        try FileManager.default.removeItem(at: directory.appending(path: "Index.backup.plist"))
+        let recovered = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertNotNil(recovered.recoveryNotice)
+        let reopened = try XCTUnwrap(ChatStore(directory: directory).load())
+        for result in [recovered, reopened] {
+            XCTAssertEqual(result.items.map(\.id), chat.items.map(\.id))
+            XCTAssertEqual(result.contextStart, chat.items.count)
+            XCTAssertEqual(result.memory.start, chat.items.count)
+            XCTAssertTrue(result.memory.summary.isEmpty)
+            let next = [ChatItem(user: true, text: "Новый вопрос"), ChatItem(user: false)]
+            XCTAssertTrue(result.memory.historicalTurns(result.items + next, vision: true).isEmpty)
+        }
+        let documents = try FileManager.default.contentsOfDirectory(at: directory.appending(path: "Recovery"),
+                                                                    includingPropertiesForKeys: nil)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(documents.first)), corrupt)
+    }
+
+    func testIndexThatLostAllRowsCannotEraseTheBackup() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let chat = sample()
+        try await save(chat, to: ChatStore(directory: folder))
+        var header = try manifest(folder)
+        header["rows"] = [String]()
+        header["messageIDs"] = nil
+        header["contextStart"] = 0
+        header["memory"] = ["start": 0, "summary": "", "compressions": 0, "earlierRequests": []] as [String: Any]
+        try PropertyListSerialization.data(fromPropertyList: header, format: .binary, options: 0)
+            .write(to: folder.appending(path: "Index.plist"))
+        let reopened = try XCTUnwrap(ChatStore(directory: folder).load())
+        XCTAssertNotNil(reopened.recoveryNotice)
+        XCTAssertEqual(reopened.items.map(\.id), chat.items.map(\.id))
+    }
+
+    func testLegacyIndexGetsMirrorAndNewerSchemaIsNeverDowngraded() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let chat = sample()
+        try await save(chat, to: ChatStore(directory: folder))
+        let index = folder.appending(path: "Index.plist")
+        let backup = folder.appending(path: "Index.backup.plist")
+        var legacy = try manifest(folder)
+        legacy["messageIDs"] = nil
+        try FileManager.default.removeItem(at: backup)
+        let old = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+        try old.write(to: index)
+        XCTAssertEqual(try ChatStore(directory: folder).load()?.items.map(\.id), chat.items.map(\.id))
+        XCTAssertEqual(try Data(contentsOf: backup), old)
+        legacy["version"] = 2
+        let newer = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+        try newer.write(to: index)
+        let store = ChatStore(directory: folder)
+        XCTAssertThrowsError(try store.load())
+        do {
+            try await save(chat, to: store)
+            XCTFail("An unsupported index was overwritten")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: index), newer)
+        XCTAssertEqual(try Data(contentsOf: backup), old)
     }
 
     private func save(_ snapshot: ChatSnapshot, to store: ChatStore, from row: Int = 0) async throws {
