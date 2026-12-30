@@ -128,6 +128,14 @@ struct Reply {
     var responseItems: [Data]?
 }
 
+enum ChatRole: String, CaseIterable, Sendable {
+    case assistant = "default", translator, analyst, companion
+
+    var prompt: String {
+        ChatGuidance.PromptDefaults.current?.roles[rawValue] ?? ""
+    }
+}
+
 /// Compact, non-secret routing choices. Never persist the rendered prompt, skill text,
 /// retrieved documents, summaries or repair feedback as training metadata.
 struct ChatGuidance: Codable, Equatable, Sendable {
@@ -158,7 +166,9 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     var automaticSearch = true
     var hasSkill = false
     var atLimit = false
+    // Older Studio exports recorded the runtime instead of a role.
     var model: ModelContext?
+    var roleID: String?
 
     struct ModelContext: Codable, Equatable, Sendable {
         let catalogName: String?
@@ -174,7 +184,8 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     // Phone and Studio package the same instructions. Standalone smoke tools
     // run directly from a checkout without an application resource bundle.
     fileprivate struct PromptDefaults: Decodable {
-        let base: [String]
+        let base, legacyBase: [String]
+        let roles: [String: String]
         let local, named, remote, actions, loader, cards: String
         let labels: [String: String]
 
@@ -187,13 +198,27 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         }()
     }
 
-    func instruction(tools: [ToolSpec], prefix: [String] = [Self.base]) -> String {
+    static var commonInstructions: String {
+        PromptDefaults.current?.base.joined(separator: "\n") ?? Self.base
+    }
+
+    func instruction(tools: [ToolSpec], prefix: [String] = [Self.base], rolePrompt: String? = nil) -> String {
         var instructions = prefix
-        if let model, let config = PromptDefaults.current {
+        if let roleID {
+            // Authored skills supply their own prefix and output format.
             if instructions.first == Self.base {
-                instructions[0] = config.base.joined(separator: "\n")
+                instructions[0] = Self.commonInstructions
+                let prompt = rolePrompt ?? ChatRole(rawValue: roleID)?.prompt ?? ChatRole.assistant.prompt
+                instructions.insert(prompt, at: 1)
+            }
+        } else if let model, let config = PromptDefaults.current {
+            if instructions.first == Self.base {
+                instructions[0] = config.legacyBase.joined(separator: "\n")
             }
             instructions.insert(model.instruction(config), at: min(1, instructions.count))
+        }
+        let usesCatalog = roleID != nil || model != nil
+        if usesCatalog, let config = PromptDefaults.current {
             if !hasSkill && !atLimit {
                 let groups = Self.availableGroups(tools, config: config)
                 if !groups.isEmpty {
@@ -211,7 +236,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 instructions.append("Пользователь выбрал источник «\(group.rawValue)». Получи оттуда сведения для ответа.")
             }
         } else if automaticSearch {
-            let web = tools.contains { model == nil ? ToolGroup.web.includes($0) : $0.name == "web_search" }
+            let web = tools.contains { usesCatalog ? $0.name == "web_search" : ToolGroup.web.includes($0) }
             let offline = tools.contains(where: ToolGroup.kiwix.includes)
             if web {
                 instructions.append("На обычные вопросы отвечай сам. Свежие и сомнительные сведения, а также факты по просьбе пользователя проверяй через web_search.")

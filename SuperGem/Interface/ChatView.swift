@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
-    let showChats: () -> Void
+    @Binding var showingChats: Bool
+    @Binding var reading: Bool
     @State private var models = false
     @State private var tuning = false
     @State private var approval: ToolApproval?
@@ -24,13 +25,12 @@ struct ChatView: View {
     @State private var choosingPhoto = false
     @State private var photo: PhotosPickerItem?
     @State private var preview: Attachment?
-    @State private var reading = false
+    @State private var arriving: Set<UUID> = []
     @FocusState private var focused: Bool
-    @Environment(\.colorScheme) var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) var phase
 
     private var ready: Bool { catalog.current != nil || catalog.isRemote }
-    private var background: Color { scheme == .dark ? Color(red: 0.065, green: 0.064, blue: 0.092) : Color(red: 0.966, green: 0.966, blue: 0.986) }
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
     private var modelName: String {
         if catalog.isRemote { return catalog.remoteProfile.displayName }
@@ -48,7 +48,7 @@ struct ChatView: View {
                 } description: {
                     Text("Файлы переписки сохранены. Выберите другой чат или начните новый.")
                 } actions: {
-                    Button("Открыть список чатов", action: showChats).buttonStyle(.borderedProminent)
+                    Button("Открыть список чатов") { showingChats = true }.buttonStyle(.borderedProminent)
                 }
             } else {
                 if let notice = chat.historyRecoveryNotice, expandedArtifact == nil {
@@ -73,7 +73,9 @@ struct ChatView: View {
                 if expandedArtifact == nil && !chat.loadingHistory { composer }
             }
         }
-        .background(background.ignoresSafeArea())
+        .onChange(of: showingChats) { _, open in
+            if open { focused = false }
+        }
         .environment(\.artifactPageStore, artifactPages)
         .onChange(of: chat.items.isEmpty) { _, empty in
             if empty { expandedArtifact = nil; artifactPages.reset() }
@@ -238,12 +240,11 @@ struct ChatView: View {
                 studioAdapterPicker.padding(.leading, 5)
             }
             Spacer(minLength: 4)
-            Button {
-                focused = false
-                showChats()
-            } label: { Image(systemName: "bubble.left.and.bubble.right").frame(width: 44, height: 44) }
-                .accessibilityLabel("Чаты").accessibilityIdentifier("chatHistory")
-                .disabled(reading || chat.busy)
+            Button { showingChats = true } label: {
+                Image(systemName: "sidebar.right").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Чаты").accessibilityIdentifier("chatHistory")
+            .disabled(reading || chat.busy)
         }
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .font(.system(size: 19, weight: .medium)).buttonStyle(.plain)
@@ -327,6 +328,7 @@ struct ChatView: View {
                     }
                     Spacer(minLength: 12)
                 }.padding(.horizontal, 21).frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                    .background { keyboardDismissBackground }
             }.scrollDismissesKeyboard(.interactively)
         }
     }
@@ -386,17 +388,41 @@ struct ChatView: View {
         return chat.items[index - 1].attachments.first(where: \.hasPhoto)
     }
 
+    private var dismissKeyboardTap: some Gesture {
+        TapGesture().onEnded { focused = false }
+    }
+
+    private var keyboardDismissBackground: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(dismissKeyboardTap)
+            .accessibilityHidden(true)
+    }
+
+    private func send(_ action: () -> Void) {
+        let count = chat.items.count
+        action()
+        // Only a successful send adds rows. History loads and streamed text bypass this path.
+        if !reduceMotion, chat.items.count > count {
+            arriving = Set(chat.items.dropFirst(count).map(\.id))
+        }
+    }
+
     private var conversation: some View {
         let messages = ForEach(chat.items) { item in
             let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
+            let entering = !reduceMotion && arriving.contains(item.id)
+            let pop = Animation.spring(duration: 0.46, bounce: 0.32).delay(item.user ? 0 : 0.09)
             VStack(alignment: .leading, spacing: 0) {
                 if item.unavailable == true {
                     Label(item.user ? "Сообщение недоступно" : "Ответ недоступен", systemImage: "exclamationmark.bubble")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: item.user ? .trailing : .leading)
+                        .gesture(dismissKeyboardTap)
                 } else if item.user {
                     MessageView(item: item, generating: false, preview: openAttachment)
+                        .simultaneousGesture(dismissKeyboardTap)
                         .contextMenu {
                             Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
                             Button("В черновик", systemImage: "pencil") {
@@ -410,10 +436,10 @@ struct ChatView: View {
                                     preview: openAttachment, qrPhoto: qrPhoto(for: item),
                                     artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
                                     toggleArtifact: toggleArtifact)
+                            .simultaneousGesture(dismissKeyboardTap)
                         if item.id == chat.items.last?.id, chat.canContinueReply {
                             Button("Продолжить", systemImage: "play.fill") {
-                                focused = false
-                                chat.continueReply()
+                                send(chat.continueReply)
                             }.font(.subheadline).accessibilityIdentifier("continueReply")
                         } else if item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
                            !item.hasUnconfirmedWrite, item.completedWriteIDs.isEmpty,
@@ -430,13 +456,28 @@ struct ChatView: View {
             .allowsHitTesting(!outsideExpandedCard)
             .accessibilityHidden(outsideExpandedCard)
             .opacity(outsideExpandedCard ? 0 : 1)
+            .opacity(entering ? 0 : 1)
+            .scaleEffect(entering ? 0.78 : 1, anchor: item.user ? .bottomTrailing : .bottomLeading)
+            .offset(y: entering ? 38 : 0)
+            .animation(reduceMotion ? nil : pop, value: entering)
+            .onAppear {
+                if entering { arriving.remove(item.id) }
+            }
         }
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) { messages }
-                .padding(.horizontal, 16).padding(.vertical, 18)
+                    .padding(.horizontal, 16).padding(.vertical, 18)
+                    .frame(minHeight: artifactViewportHeight, alignment: .topLeading)
+                    .background { keyboardDismissBackground }
             }
             .scrollPosition($position)
+            .task(id: arriving) { [arriving] in
+                // Expire offscreen rows before a later scroll can replay the entrance.
+                guard !arriving.isEmpty else { return }
+                try? await Task.sleep(for: .milliseconds(550))
+                if !Task.isCancelled { self.arriving.subtract(arriving) }
+            }
             .scrollDisabled(expandedArtifact != nil)
             .scrollDismissesKeyboard(expandedArtifact == nil ? .interactively : .never)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -559,7 +600,7 @@ struct ChatView: View {
                 Button {
                     if chat.busy { chat.stop() }
                     else if !ready { models = true }
-                    else { focused = false; chat.send() }
+                    else { send(chat.send) }
                 } label: {
                     Image(systemName: chat.busy ? "stop.fill" : "arrow.up").font(.system(size: 18, weight: .bold))
                         .foregroundStyle(.white).frame(width: 40, height: 40)

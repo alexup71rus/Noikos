@@ -23,6 +23,17 @@ struct LibrarySettings: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    NavigationLink { ChatRoleEditor(chat: chat) } label: {
+                        LabeledContent {
+                            Text(chat.roles.selected.title)
+                        } label: {
+                            Label("Системный промпт", systemImage: "text.bubble")
+                        }
+                    }
+                    .accessibilityIdentifier("chatRole")
+                    .disabled(chat.loadingHistory || chat.hasUnavailableHistory)
+                }
                 Section("Знания") {
                     source("Kiwix", "books.vertical.fill", .orange, detail: kiwixDetail, enabled: $hub.kiwixEnabled) {
                         KiwixView(store: kiwix)

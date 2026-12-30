@@ -166,7 +166,7 @@ final class ChatStoreTests: XCTestCase {
         try Data([0xff, 0xd8, 0, 0, 0xff, 0xd9]).write(to: store.photoLibrary.url(image.id))
         let restored = try XCTUnwrap(store.load())
         let prompt = try ContextMemory.Continuation(items: restored.items, original: 0, memory: .init(),
-            instruction: "Дальше", model: .init(catalogName: nil, remote: false), vision: true,
+            instruction: "Дальше", vision: true,
             caption: false, limit: 4096)
         do {
             _ = try await ChatPromptContext.resolvePhotos(prompt.messages)
@@ -201,7 +201,7 @@ final class ChatStoreTests: XCTestCase {
         try await save(snapshot, to: ChatStore(directory: directory))
         let restored = try XCTUnwrap(ChatStore(directory: directory).load())
         let context = try ContextMemory.Continuation(items: restored.items, original: 2, memory: restored.memory,
-            instruction: "Продолжи", model: .init(catalogName: nil, remote: true), vision: true, caption: false, limit: 4096)
+            instruction: "Продолжи", role: .analyst, rolePrompt: "ROLE_ANALYST", vision: true, caption: false, limit: 4096)
         let messages = try await ChatPromptContext.resolvePhotos(context.messages)
         XCTAssertEqual(messages.flatMap(\.images), [try XCTUnwrap(image.jpeg)])
         XCTAssertEqual(restored.items.last?.continuationHistory?.limit, 4096)
@@ -212,10 +212,10 @@ final class ChatStoreTests: XCTestCase {
             profile.responsesAPI = responses
             let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: [])
             let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
-            for value in ["data:image", "SAVED_RECAP", "ROUTE_DATA", "READ_RESULT", "Справа", "Продолжи"] {
+            for value in ["data:image", "ROLE_ANALYST", "SAVED_RECAP", "ROUTE_DATA", "READ_RESULT", "Справа", "Продолжи"] {
                 XCTAssertTrue(body.contains(value), value)
             }
-            for value in ["OTHER_SCOPE", "OTHER_PROVIDER", "PRIVATE_ARGUMENT", "ORPHAN", "HIDDEN_",
+            for value in ["работает на сервере", "работает локально", "OTHER_SCOPE", "OTHER_PROVIDER", "PRIVATE_ARGUMENT", "ORPHAN", "HIDDEN_",
                           "tool_calls", "function_call", "fact_search"] {
                 XCTAssertFalse(body.contains(value), value)
             }
@@ -227,7 +227,7 @@ final class ChatStoreTests: XCTestCase {
             let question = ChatItem(user: true, text: "Разбери чек", attachments: [photo], analyzesPhotos: wasImage)
             let reply = ChatItem(user: false, text: "Итого", interruption: .outputLimit)
             return try ContextMemory.Continuation(items: [question, reply], original: 0, memory: .init(),
-                instruction: "Продолжи", model: .init(catalogName: nil, remote: true), vision: vision,
+                instruction: "Продолжи", vision: vision,
                 caption: false, limit: 4096).messages
         }
         var image = Attachment(name: "scan.jpg", text: "252 рубля", jpeg: photoData(), usedOCR: true)
@@ -249,7 +249,7 @@ final class ChatStoreTests: XCTestCase {
                      ChatItem(user: true, text: "Опиши", attachments: [image], analyzesPhotos: true),
                      ChatItem(user: false, text: "Вдали", interruption: .outputLimit)]
         let messages = try ContextMemory.Continuation(items: items, original: 2, memory: .init(summary: "Резюме"),
-            instruction: "Продолжи", model: .init(catalogName: nil, remote: false), vision: true,
+            instruction: "Продолжи", vision: true,
             caption: true, limit: 4096).messages
         XCTAssertEqual(messages.map(\.role), ["user"])
         XCTAssertEqual(messages.first?.text, "Опиши\nВдали\nПродолжи")

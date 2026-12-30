@@ -8,6 +8,7 @@ struct ChatSnapshot {
     var usage: Int
     var generating: Bool
     var usageIsEstimate: Bool?
+    var roleID: String?
     var recoveryNotice: String?
 
     mutating func markInterrupted() {
@@ -49,6 +50,7 @@ final class ChatStore: @unchecked Sendable {
         var usage: Int
         var generating: Bool
         var usageIsEstimate: Bool?
+        var roleID: String?
 
         var valid: Bool {
             !rows.isEmpty && rows.count.isMultiple(of: 2) && Set(rows).count == rows.count &&
@@ -196,7 +198,7 @@ final class ChatStore: @unchecked Sendable {
         }
         var result = ChatSnapshot(items: items, contextStart: index.contextStart, currentScope: index.currentScope,
                                   memory: index.memory, usage: index.usage, generating: index.generating,
-                                  usageIsEstimate: index.usageIsEstimate)
+                                  usageIsEstimate: index.usageIsEstimate, roleID: index.roleID)
         var notices: [String] = []
         if validated == nil {
             notices.append("Сообщения восстановлены. Модель начнёт с нового контекста.")
@@ -350,7 +352,7 @@ final class ChatStore: @unchecked Sendable {
             let index = Manifest(rows: rows, messageIDs: snapshot.items.map(\.id),
                                  contextStart: snapshot.contextStart, currentScope: snapshot.currentScope,
                                  memory: snapshot.memory, usage: snapshot.usage, generating: snapshot.generating,
-                                 usageIsEstimate: snapshot.usageIsEstimate)
+                                 usageIsEstimate: snapshot.usageIsEstimate, roleID: snapshot.roleID)
             guard index.valid else { throw SuperGemError("Нарушена структура истории чата.") }
             data = try encoder.encode(index)
             try data.write(to: indexURL, options: Self.protection)

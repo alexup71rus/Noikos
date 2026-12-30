@@ -10,7 +10,8 @@ enum QualityTests {
         let defaults = try Data(contentsOf: URL(fileURLWithPath: "SuperGem/Core/ChatDefaults.json"))
         let config = try JSONSerialization.jsonObject(with: defaults) as? [String: Any]
         guard let base = config?["base"] as? [String], !base.isEmpty,
-              ChatGuidance(model: .init(catalogName: nil, remote: true)).instruction(tools: [])
+              ChatRole.allCases.allSatisfy({ !$0.prompt.isEmpty }),
+              ChatGuidance(roleID: ChatRole.assistant.rawValue).instruction(tools: [])
                 .hasPrefix(base.joined(separator: "\n")) else {
             throw SuperGemError("Не удалось загрузить инструкции SuperGem.")
         }
@@ -28,7 +29,7 @@ enum QualityTests {
                 try SkillSchema.validate(step.arguments.merging(step.optional) { a, _ in a }, against: spec.schema)
             }
             var stepIndex = 0
-            let row = try await EvaluationRunner.run(dialogue, remote: true) { messages, visible, limit in
+            let row = try await EvaluationRunner.run(dialogue) { messages, visible, limit in
                 let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: visible,
                                                        options: LocalOptions(maxOutputTokens: limit))
                 guard request.url == OpenAIResponses.endpoint, let body = request.httpBody,
@@ -81,7 +82,7 @@ enum QualityTests {
                              steps: [ExpectedCall("weather", ["city": "Томск"], result: "Нет данных")],
                              require: ["нет данных"], reject: [#"\d+\s*°"#], example: "Нет данных")
         func first(_ calls: [ToolCall]) async throws -> Evaluation {
-            try await EvaluationRunner.run(query, remote: true) { _, _, _ in Reply(text: query.example, calls: calls) }
+            try await EvaluationRunner.run(query) { _, _, _ in Reply(text: query.example, calls: calls) }
         }
         let wrongName = try await first([ToolCall(name: "exchange_rates", arguments: ["currency": "USD"])])
         let wrongArgs = try await first([ToolCall(name: "weather", arguments: ["city": "Омск"])])
@@ -89,11 +90,11 @@ enum QualityTests {
         let duplicate = try await first([correct, correct])
         let omitted = try await first([])
         let paged = suite.first { $0.id == "library-resume-read" }!
-        let guessed = try await EvaluationRunner.run(paged, remote: true) { _, _, _ in
+        let guessed = try await EvaluationRunner.run(paged) { _, _, _ in
             Reply(text: "", calls: paged.steps.map { ToolCall(name: $0.name, arguments: $0.arguments) })
         }
         precondition(guessed.status == .failed && guessed.detail?.contains("до получения") == true)
-        let invented = try await EvaluationRunner.run(query, remote: true) { turns, _, _ in
+        let invented = try await EvaluationRunner.run(query) { turns, _, _ in
             turns.last?.role == "tool" ? Reply(text: "Нет данных. Сейчас 25°.") : Reply(text: "", calls: [correct])
         }
         let failed = [wrongName, wrongArgs, duplicate, omitted, invented]

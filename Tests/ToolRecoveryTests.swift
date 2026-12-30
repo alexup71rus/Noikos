@@ -523,7 +523,8 @@ final class ToolRecoveryTests: XCTestCase {
             let requests = await engine.requests
             XCTAssertEqual(requests.count, 4)
             XCTAssertTrue(requests.allSatisfy { !$0.forced })
-            XCTAssertTrue(requests[0].messages[0].contains("Модель работает локально на устройстве."))
+            XCTAssertTrue(requests[0].messages[0].contains("Рассказывай о себе только по прямому вопросу."))
+            XCTAssertFalse(requests[0].messages[0].contains("локально на устройстве"))
             XCTAssertFalse(requests[0].messages[0].contains("Test"))
             XCTAssertTrue(requests[0].messages[0].contains("Погода"))
             XCTAssertFalse(requests[0].messages[0].contains("вызови weather"))
@@ -1067,7 +1068,7 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(history.filter { $0.role == "tool" }.map(\.text), ["one", "two"])
     }
 
-    func testChatGuidanceUsesActualRuntimeAndEnabledGroups() throws {
+    func testLegacyRuntimeAndRoleGuidancePreserveEnabledGroups() throws {
         XCTAssertNotNil(Bundle.main.url(forResource: "ChatDefaults", withExtension: "json"))
         let guidance = ChatGuidance(model: .init(catalogName: nil, remote: true))
         let menu = [NativeSkillDefinition.weather.spec, ChatToolCatalog.loader(categories: [.documents])]
@@ -1088,6 +1089,65 @@ final class ToolRecoveryTests: XCTestCase {
         let builtIn = try XCTUnwrap(ModelFile.featured.first?.builtInDisplayName)
         let local = ChatGuidance(model: .init(catalogName: builtIn, remote: false))
         XCTAssertTrue(local.instruction(tools: []).contains("Модель «\(builtIn)» работает локально на устройстве."))
+
+        XCTAssertEqual(ChatRole.allCases, [.assistant, .translator, .analyst, .companion])
+        XCTAssertTrue(ChatRole.allCases.allSatisfy { !$0.prompt.isEmpty })
+        let role = ChatGuidance(roleID: ChatRole.translator.rawValue)
+        let roleInstruction = role.instruction(tools: menu)
+        XCTAssertTrue(roleInstruction.contains(ChatRole.translator.prompt))
+        XCTAssertTrue(roleInstruction.contains("Погода"))
+        XCTAssertTrue(roleInstruction.contains("Документы"))
+        XCTAssertFalse(roleInstruction.contains("локально на устройстве"))
+        XCTAssertFalse(roleInstruction.contains("работает на сервере"))
+        let restored = try JSONDecoder().decode(ChatGuidance.self, from: JSONEncoder().encode(role))
+        XCTAssertEqual(restored.instruction(tools: menu), roleInstruction)
+    }
+
+    @MainActor func testEditedRoleReachesRetryAndContinuationButOnlyIDIsSaved() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ChatStore(directory: folder)
+        let marker = "ROLE-PROMPT-ONLY-271"
+        let prompt = "\(marker): сохраняй абзацы при переводе."
+        let engine = ToolRecoveryFixture([
+            .text("A short translation."), .failure(.invalidToolCall), .text("First translation."),
+            .limited("The second"), .text(" paragraph.")
+        ])
+        let chat = try await submit("Переведи заголовок.", followUps: ["Затем первый абзац.", "Теперь второй."], history: store,
+                                    continuations: 1, configure: { chat in
+            var roles = chat.roles
+            roles.selected = .translator
+            roles[.translator] = prompt
+            try chat.applyRoles(roles)
+        }, engine: engine)
+
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 5)
+        for request in requests {
+            let system = try XCTUnwrap(request.messages.first)
+            XCTAssertTrue(system.contains(prompt))
+            XCTAssertFalse(system.contains("локально на устройстве"))
+        }
+        XCTAssertTrue(try XCTUnwrap(requests.dropFirst(2).first).messages.contains {
+            $0.contains(LocalEngineError.invalidToolCall.localizedDescription)
+        })
+        let continuation = try XCTUnwrap(requests.last)
+        XCTAssertTrue(continuation.tools.isEmpty)
+        XCTAssertTrue(continuation.messages.contains("The second"))
+        XCTAssertEqual(chat.items.last?.text, " paragraph.")
+
+        await chat.saveForBackground()
+        let saved = try XCTUnwrap(try store.load())
+        XCTAssertEqual(saved.roleID, ChatRole.translator.rawValue)
+        let firstReply = try XCTUnwrap(saved.items.dropFirst().first)
+        XCTAssertNotNil(firstReply.generationByStep?.first?.fingerprint)
+        XCTAssertEqual(firstReply.guidanceByStep?.map(\.roleID), [ChatRole.translator.rawValue])
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for file in files where file.pathExtension == "plist" {
+            let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil)
+            let text = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            XCTAssertFalse(String(decoding: text, as: UTF8.self).contains(marker), file.lastPathComponent)
+        }
     }
 
     @MainActor func testStoppedCardRequestSuppliesOnlyTextAndRendererToImmediateFollowUp() async throws {
@@ -1470,6 +1530,9 @@ final class ToolRecoveryTests: XCTestCase {
     @MainActor func testSavedSkillCombinesSourcesAndCardWithoutExposingOtherTools() async throws {
         let engine = ToolRecoveryFixture([.call("render_expenses", ["amount": 2460, "people": 3]), .text("Готово.")])
         let chat = try await submit("Покажи", configure: { chat in
+            var roles = chat.roles
+            roles.selected = .translator
+            try chat.applyRoles(roles)
             var draft = SkillDraft(title: "Сводка", summary: "Данные", instructions: "Раздели счёт.",
                                    cardSkillID: "expenses", source: .web)
             draft.uses = ["weather", "fact_search"]
@@ -1478,6 +1541,8 @@ final class ToolRecoveryTests: XCTestCase {
         }, engine: engine)
         let requests = await engine.requests
         XCTAssertEqual(requests.first?.tools.sorted(), ["fact_search", "render_expenses", "weather", "web_search"])
+        XCTAssertTrue(requests.first?.messages.first?.contains("Раздели счёт.") == true)
+        XCTAssertFalse(requests.first?.messages.first?.contains(ChatRole.translator.prompt) == true)
         XCTAssertEqual(chat.items.last?.artifacts.first?.title, "Расходы")
     }
 

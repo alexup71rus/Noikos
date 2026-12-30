@@ -37,6 +37,50 @@ struct GenerationSettings: Codable, Equatable, Sendable {
     }
 }
 
+struct ChatRoles: Equatable, Sendable {
+    static let characterLimit = 12_000
+    var selected: ChatRole
+    var defaultRole: ChatRole
+    private var edits: [ChatRole: String] = [:]
+
+    init(defaults: UserDefaults) {
+        defaultRole = defaults.string(forKey: "roles.default").flatMap(ChatRole.init(rawValue:)) ?? .assistant
+        selected = defaultRole
+        let saved = defaults.dictionary(forKey: "roles.prompts") ?? [:]
+        for role in ChatRole.allCases {
+            if let text = saved[role.rawValue] as? String, Self.valid(text) {
+                edits[role] = text
+            }
+        }
+    }
+
+    subscript(role: ChatRole) -> String {
+        get { edits[role] ?? role.prompt }
+        set { edits[role] = newValue == role.prompt ? nil : newValue }
+    }
+
+    private static func valid(_ text: String) -> Bool {
+        (1...characterLimit).contains(text.trimmingCharacters(in: .whitespacesAndNewlines).count)
+    }
+
+    var invalidRole: ChatRole? { ChatRole.allCases.first { !Self.valid(self[$0]) } }
+
+    func save(to defaults: UserDefaults) throws -> Self {
+        guard invalidRole == nil else {
+            throw SuperGemError("Промпт должен содержать от 1 до 12 000 знаков.")
+        }
+        var saved = self
+        for (role, text) in edits {
+            saved[role] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Only overrides belong in preferences. Unedited presets follow app updates.
+        defaults.set(Dictionary(uniqueKeysWithValues: saved.edits.map { ($0.key.rawValue, $0.value) }),
+                     forKey: "roles.prompts")
+        defaults.set(defaultRole.rawValue, forKey: "roles.default")
+        return saved
+    }
+}
+
 // A per-request snapshot. Settings may be edited while generation is running.
 struct GenerationRequest {
     let model: ModelFile?
@@ -46,6 +90,7 @@ struct GenerationRequest {
     let weight: URL?
     let projector: URL?
     var adapter: LocalAdapter? = nil
+    let roles: ChatRoles
 
     var limit: Int { settings.effectiveLimit(capabilities) }
     var thinking: Bool {
@@ -201,7 +246,7 @@ extension ContextMemory {
         private let caption: Bool
 
         init(items: [ChatItem], original: Int, memory: ContextMemory, instruction: String,
-             model: ChatGuidance.ModelContext, vision: Bool, caption: Bool, limit: Int) throws {
+             role: ChatRole = .assistant, rolePrompt: String? = nil, vision: Bool, caption: Bool, limit: Int) throws {
             let source = items[original]
             let reply = items[original + 1]
             let prior = reply.continuationHistory
@@ -226,7 +271,7 @@ extension ContextMemory {
             question = input
             self.instruction = Turn(role: "user", text: instruction)
             self.caption = caption
-            system = ChatGuidance(model: model).instruction(tools: [])
+            system = ChatGuidance(roleID: role.rawValue).instruction(tools: [], rolePrompt: rolePrompt)
             self.memory = memory
             if prior?.includeRecap == false { self.memory.summary = "" }
             history = []

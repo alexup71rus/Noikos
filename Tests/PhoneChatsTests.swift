@@ -228,6 +228,77 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertTrue(afterClear.conversations.isEmpty)
     }
 
+    @MainActor func testRoleValidationKeepsAllSavedPresetsOnInvalidEdit() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        var draft = chats.chat.roles
+        draft[.analyst] = "  Сравни цены.\n"
+        try chats.chat.applyRoles(draft)
+        let saved = chats.chat.roles
+        XCTAssertEqual(saved[.analyst], "Сравни цены.")
+        draft.defaultRole = .translator
+        draft.selected = .companion
+        draft[.companion] = "Общайся кратко."
+        for invalid in [" \n\t ", String(repeating: "а", count: ChatRoles.characterLimit + 1)] {
+            draft[.analyst] = invalid
+            XCTAssertEqual(draft.invalidRole, .analyst)
+            XCTAssertThrowsError(try chats.chat.applyRoles(draft))
+            XCTAssertEqual(chats.chat.roles, saved)
+            XCTAssertEqual(ChatRoles(defaults: files.defaults), saved)
+        }
+    }
+
+    @MainActor func testChatRolesSurviveSwitchesAndRestartAndNewChatsUseDefault() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        try await files.seed("Разговор с историей")
+        let chats = await files.load()
+        let savedID = chats.activeID
+        XCTAssertEqual(chats.chat.roles.selected, .assistant)
+
+        let translationPrompt = "Сохраняй строки при переводе."
+        var roles = chats.chat.roles
+        roles.selected = .translator
+        roles.defaultRole = .analyst
+        roles[.translator] = translationPrompt
+        try chats.chat.applyRoles(roles)
+        await chats.newChat()
+        XCTAssertNil(chats.problem)
+        XCTAssertEqual(chats.chat.roles.selected, .analyst)
+        let draftID = chats.activeID
+
+        roles = chats.chat.roles
+        roles.selected = .companion
+        try chats.chat.applyRoles(roles)
+        await chats.newChat()
+        XCTAssertEqual(chats.chat.roles.selected, .analyst)
+
+        try chats.chat.applyRoles(roles)
+        chats.chat.draft = "Неотправленная реплика"
+        await chats.select(savedID)
+        XCTAssertEqual(chats.chat.roles.selected, .translator)
+        await chats.select(draftID)
+        XCTAssertEqual(chats.chat.draft, "Неотправленная реплика")
+        XCTAssertEqual(chats.chat.roles.selected, .companion)
+
+        await chats.select(savedID)
+        let restored = await files.load()
+        XCTAssertEqual(restored.activeID, savedID)
+        XCTAssertEqual(restored.chat.roles.selected, .translator)
+        XCTAssertEqual(restored.chat.roles.defaultRole, .analyst)
+        XCTAssertEqual(restored.chat.roles[.translator], translationPrompt)
+
+        var reset = restored.chat.roles
+        reset[.translator] = ChatRole.translator.prompt
+        try restored.chat.applyRoles(reset)
+        await restored.removeAll()
+        XCTAssertNil(restored.problem)
+        XCTAssertTrue(restored.conversations.isEmpty)
+        XCTAssertEqual(restored.chat.roles.selected, .analyst)
+        XCTAssertEqual(restored.chat.roles[.translator], ChatRole.translator.prompt)
+    }
+
     @MainActor func testStoredPhotoInDraftRebindsOnlyWhenItsOwnChatReturns() async throws {
         let files = try ChatLibraryFixture()
         defer { files.close() }

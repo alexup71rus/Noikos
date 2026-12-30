@@ -241,6 +241,7 @@ final class ChatSession: ObservableObject {
     @Published var selectedSkill: String?
     @Published var selectedGroup: ToolGroup?
     @Published var error: String?
+    @Published private(set) var roles: ChatRoles
     @Published var settings = GenerationSettings() {
         didSet { if !modelKey.isEmpty { settings.save(modelKey, defaults: defaults) } }
     }
@@ -335,6 +336,7 @@ final class ChatSession: ObservableObject {
          deferHistory: Bool = false) {
         self.engine = engine
         self.defaults = defaults
+        self.roles = ChatRoles(defaults: defaults)
         self.store = store
         self.studioAdapterLibrary = ChatStudioAdapters(catalog: catalog, defaults: defaults, directory: studioAdapterDirectory)
         self.toolsEnabled = defaults.object(forKey: "chat.tools") as? Bool ?? true
@@ -395,6 +397,7 @@ final class ChatSession: ObservableObject {
         switch result {
         case .success(let restored?):
             items = restored.items
+            roles.selected = restored.roleID.flatMap(ChatRole.init(rawValue:)) ?? .assistant
             historyRecoveryNotice = restored.recoveryNotice
             contextStart = restored.contextStart
             currentScope = restored.currentScope
@@ -405,6 +408,17 @@ final class ChatSession: ObservableObject {
             items = []
             hasUnavailableHistory = true
         }
+    }
+
+    func applyRoles(_ updated: ChatRoles) throws {
+        let changed = roles.selected != updated.selected
+        roles = try updated.save(to: defaults)
+        if changed { saveChat(changedFrom: items.count) }
+    }
+
+    func selectDraftRole(_ role: ChatRole) {
+        guard items.isEmpty else { return }
+        roles.selected = role
     }
 
     func syncModel() {
@@ -460,6 +474,7 @@ final class ChatSession: ObservableObject {
 
     private func clearSession() {
         items.removeAll()
+        roles.selected = roles.defaultRole
         contextStart = 0
         currentScope = ""
         if hasUnavailableHistory { error = nil }
@@ -506,7 +521,8 @@ final class ChatSession: ObservableObject {
 
     private var historySnapshot: ChatSnapshot {
         ChatSnapshot(items: items, contextStart: contextStart, currentScope: currentScope,
-                     memory: memory, usage: usage, generating: busy, usageIsEstimate: usageIsEstimate)
+                     memory: memory, usage: usage, generating: busy, usageIsEstimate: usageIsEstimate,
+                     roleID: roles.selected.rawValue)
     }
 
     private func saveChat(changedFrom row: Int, completion: (@Sendable () -> Void)? = nil) {
@@ -744,15 +760,14 @@ final class ChatSession: ObservableObject {
         }
         let request = GenerationRequest(model: model, remote: profile, settings: settings, capabilities: features,
                                         weight: model.map(catalog.installedWeightURL),
-                                        projector: features.vision ? projector : nil, adapter: adapter)
+                                        projector: features.vision ? projector : nil, adapter: adapter, roles: roles)
         let continuation: ContextMemory.Continuation?
         if continuing {
             guard let original = originalQuestionIndex(before: items.count - 1) else { return }
             do {
-                let context = ChatGuidance.ModelContext(catalogName: profile == nil ? model?.builtInDisplayName : nil,
-                                                        remote: profile != nil)
                 continuation = try .init(items: items, original: original, memory: memory, instruction: text,
-                                         model: context, vision: features.vision, caption: caption, limit: request.limit)
+                                         role: roles.selected, rolePrompt: roles[roles.selected],
+                                         vision: features.vision, caption: caption, limit: request.limit)
             } catch {
                 self.error = error.localizedDescription
                 return
@@ -980,8 +995,7 @@ final class ChatSession: ObservableObject {
             if recent.rendered { previousRenderer = skill.id }
         }
         let deferTools = request.remote.map(OpenAIResponses.supportsAdditionalTools) ?? (request.model?.family == .lfm3)
-        let model = ChatGuidance.ModelContext(catalogName: request.remote == nil ? request.model?.builtInDisplayName : nil,
-                                              remote: request.remote != nil)
+        let role = request.roles.selected
         var messages = [items[index - 1].turn(vision: request.capabilities.vision, photos: .required)]
         var previousCalls = Set<String>()
         var loadedCategories: [ChatToolCatalog.Category] = []
@@ -1025,7 +1039,7 @@ final class ChatSession: ObservableObject {
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
                                         automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
-                                        model: model)
+                                        roleID: role.rawValue)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
@@ -1039,7 +1053,8 @@ final class ChatSession: ObservableObject {
                 generation.recordMenu(tools)
             } else {
                 (answer, generatedWith) = try await nextReply(
-                    request, system: guidance.instruction(tools: tools, prefix: instructions), messages: &messages, tools: tools,
+                    request, system: guidance.instruction(tools: tools, prefix: instructions, rolePrompt: request.roles[role]),
+                    messages: &messages, tools: tools,
                     allowEmpty: !items[index].artifacts.isEmpty, completed: previousCalls,
                     usedIDs: usedIDs, repairs: &repairs, pendingMemory: &pendingMemory, generation: &generation
                 )

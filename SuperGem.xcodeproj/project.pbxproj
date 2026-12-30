@@ -94,6 +94,7 @@
 		F60D40B3501F0C7F990B7470 /* sample.xlsx in Resources */ = {isa = PBXBuildFile; fileRef = 79EB141E31507B0D5E782E0C /* sample.xlsx */; };
 		FC4F748F6F86DC8C38325848 /* SkillChatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6669D01A2B4042707848D055 /* SkillChatTests.swift */; };
 		FCD1BCAFF700F71A9827AE1A /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29004FF6077CB2BC5601C144 /* ChatView.swift */; };
+		F03855E032A610E5CB998B38 /* ChatRoleEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */; };
 		2A710799622FABDCDBBED4BA /* ConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D68661087EB73F6D699CE5B /* ConversationsView.swift */; };
 		DF10F0AB1CC31E26D87134C0 /* LiteRTEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C1 /* LiteRTEngine.swift */; };
 		DF10F0AB1CC31E26D87134C2 /* CLiteRTLM.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C3 /* CLiteRTLM.xcframework */; };
@@ -140,6 +141,7 @@
 		23D7C953216EA0E826433DC9 /* GenerationSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GenerationSettings.swift; sourceTree = "<group>"; };
 		26D5878FB85BCDD1E3883874 /* CoreKiwix.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; name = CoreKiwix.xcframework; path = Vendor/CoreKiwix.xcframework; sourceTree = SOURCE_ROOT; };
 		29004FF6077CB2BC5601C144 /* ChatView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatRoleEditor.swift; sourceTree = "<group>"; };
 		6D68661087EB73F6D699CE5B /* ConversationsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ConversationsView.swift; sourceTree = "<group>"; };
 		299AB2D62063EC7A9370F525 /* ZIMBridge.mm */ = {isa = PBXFileReference; includeInIndex = 1; path = ZIMBridge.mm; sourceTree = "<group>"; };
 		2D802355D6DCB876C28FA9C5 /* LocalPrompt.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LocalPrompt.swift; sourceTree = "<group>"; };
@@ -377,6 +379,7 @@
 			isa = PBXGroup;
 			children = (
 				29004FF6077CB2BC5601C144 /* ChatView.swift */,
+				F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */,
 				6D68661087EB73F6D699CE5B /* ConversationsView.swift */,
 				68EA9AA19AE9B402EA4B83F3 /* MessageView.swift */,
 				DAE409E6BA2D0B17DB84C945 /* ModelsView.swift */,
@@ -595,6 +598,7 @@
 				F7B7CB4FB9679A44285B03EF /* OpenAIResponses.swift in Sources */,
 				8A7A451BA25171790752C451 /* CloudDiscovery.swift in Sources */,
 				FCD1BCAFF700F71A9827AE1A /* ChatView.swift in Sources */,
+				F03855E032A610E5CB998B38 /* ChatRoleEditor.swift in Sources */,
 				2A710799622FABDCDBBED4BA /* ConversationsView.swift in Sources */,
 				C23FDF50D99E178284DA0564 /* MessageView.swift in Sources */,
 				50DBB76729FE86AA3075CE51 /* ModelsView.swift in Sources */,
@@ -682,7 +686,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 38;
+				CURRENT_PROJECT_VERSION = 42;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -718,7 +722,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 38;
+				CURRENT_PROJECT_VERSION = 42;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",
@@ -750,7 +754,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = SuperGem/SuperGem.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 38;
+				CURRENT_PROJECT_VERSION = 42;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -786,7 +790,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 38;
+				CURRENT_PROJECT_VERSION = 42;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",

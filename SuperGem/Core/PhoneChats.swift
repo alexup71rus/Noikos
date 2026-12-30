@@ -170,6 +170,7 @@ final class PhoneChats: ObservableObject {
         let files: [Attachment]
         let skill: String?
         let group: ToolGroup?
+        let role: ChatRole
         var title: String?
     }
 
@@ -281,6 +282,7 @@ final class PhoneChats: ObservableObject {
         if activeRow == nil {
             chat.selectedSkill = nil
             chat.selectedGroup = nil
+            chat.selectDraftRole(chat.roles.defaultRole)
             return
         }
         await open(nil)
@@ -307,7 +309,8 @@ final class PhoneChats: ObservableObject {
                 folders[outgoing.id] = slot.map { ArchivedChatLocation(folder: $0) }
                 if hasDraft {
                     drafts[outgoing.id] = Draft(text: chat.draft, files: chat.attachments,
-                                                skill: chat.selectedSkill, group: chat.selectedGroup, title: title)
+                                                skill: chat.selectedSkill, group: chat.selectedGroup,
+                                                role: chat.roles.selected, title: title)
                 }
             }
             if let selected {
@@ -334,6 +337,7 @@ final class PhoneChats: ObservableObject {
         if let draft = drafts.removeValue(forKey: activeID) {
             if next.items.isEmpty && !next.hasUnavailableHistory && next.historyRecoveryNotice == nil { title = draft.title }
             next.draft = draft.text
+            next.selectDraftRole(draft.role)
             next.attachments = draft.files.map { file in
                 guard file.photos != nil else { return file }
                 var restored = file

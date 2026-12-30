@@ -32,9 +32,9 @@ enum EvaluationRunner {
     static let context = 4096
     static let answerLimit = 512
 
-    static func prompt(_ dialogue: Dialogue, tools: [ToolSpec], remote: Bool,
+    static func prompt(_ dialogue: Dialogue, tools: [ToolSpec],
                        generate: @escaping Generate) async throws -> [Turn] {
-        let system = ChatGuidance(model: .init(catalogName: nil, remote: remote)).instruction(tools: tools)
+        let system = ChatGuidance(roleID: ChatRole.assistant.rawValue).instruction(tools: tools)
         let history = dialogue.history.enumerated().map { ($0.offset, $0.element) }
         var memory = ContextMemory()
         switch dialogue.mode {
@@ -58,9 +58,9 @@ enum EvaluationRunner {
         return memory.prompt(system: system, history: visible, current: [dialogue.current])
     }
 
-    static func run(_ dialogue: Dialogue, remote: Bool, generate: @escaping Generate) async throws -> Evaluation {
+    static func run(_ dialogue: Dialogue, generate: @escaping Generate) async throws -> Evaluation {
         let tools = try dialogue.declarations()
-        var turns = try await prompt(dialogue, tools: tools, remote: remote, generate: generate)
+        var turns = try await prompt(dialogue, tools: tools, generate: generate)
         var row = Evaluation(dialogue)
         row.compressed = dialogue.mode == .compress
         // Every successful round consumes at least one expected call. Never

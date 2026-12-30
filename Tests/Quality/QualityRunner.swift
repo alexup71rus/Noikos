@@ -108,7 +108,7 @@ final class QualityRunner {
             samples = []
             var row = Evaluation(dialogue)
             do {
-                row = try await EvaluationRunner.run(dialogue, remote: backend.remote, generate: generate)
+                row = try await EvaluationRunner.run(dialogue, generate: generate)
             } catch LocalEngineError.invalidToolCall, LocalEngineError.invalidToolArguments,
                     LocalEngineError.emptyReply, LocalEngineError.outputLimitReached {
                 row.detail = "Некорректный вызов, пустой или незавершённый ответ"
