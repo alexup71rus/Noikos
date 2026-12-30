@@ -21,7 +21,7 @@ NOIKOS_BUNDLE_ID = com.example.noikos
 
 ```sh
 git clone https://github.com/alexup71rus/Noikos-Search.git ../NoikosSearch
-git -C ../NoikosSearch checkout da20e236dd5d6a053c71598622170b17aec96819
+git -C ../NoikosSearch checkout aafb3b5114fe63c736e556e4d15c2005906b7eeb
 ./Scripts/bootstrap.sh
 ```
 
