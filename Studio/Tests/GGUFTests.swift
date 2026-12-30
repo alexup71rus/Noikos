@@ -118,7 +118,7 @@ enum GGUFTests {
         try expect(try StudioAdapter.read(from: adapterURL) == combined, "exclusive write preserves an existing destination")
 
         guard let alphaKey = combined.range(of: Data("adapter.lora.alpha".utf8)) else {
-            throw SuperGemError("GGUF test failed. Missing adapter alpha.")
+            throw NoikosError("GGUF test failed. Missing adapter alpha.")
         }
         var wrongAlpha = combined
         let alphaOffset = alphaKey.upperBound + MemoryLayout<UInt32>.size
@@ -334,7 +334,7 @@ enum GGUFTests {
     private static func verifyNativeAdapter(_ url: URL, rank: Int, projection: String = "ffn_down",
                                             pairs: [(block: Int, a: [Float], b: [Float])]) throws {
         guard let context = gguf_init_from_file(url.path, gguf_init_params(no_alloc: true, ctx: nil)) else {
-            throw SuperGemError("GGUF test failed. llama.cpp could not read the adapter.")
+            throw NoikosError("GGUF test failed. llama.cpp could not read the adapter.")
         }
         defer { gguf_free(context) }
 
@@ -472,13 +472,13 @@ enum GGUFTests {
     }
 
     private static func expect(_ condition: @autoclosure () throws -> Bool, _ description: String) throws {
-        guard try condition() else { throw SuperGemError("GGUF test failed. \(description)") }
+        guard try condition() else { throw NoikosError("GGUF test failed. \(description)") }
     }
 
     private static func rejected(_ description: String, _ operation: () throws -> Void) throws {
         do { try operation() }
-        catch is SuperGemError { return }
+        catch is NoikosError { return }
         catch is StudioAdapter.Failure { return }
-        throw SuperGemError("GGUF test failed. Expected rejection for \(description).")
+        throw NoikosError("GGUF test failed. Expected rejection for \(description).")
     }
 }

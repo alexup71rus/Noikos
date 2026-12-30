@@ -1,6 +1,6 @@
 import XCTest
 import UIKit
-@testable import SuperGem
+@testable import Noikos
 
 private final class PhotoReadLog: @unchecked Sendable {
     private let lock = NSLock()
@@ -430,7 +430,7 @@ final class ChatStoreTests: XCTestCase {
         func payload(for profile: RemoteProfile) throws -> String {
             chat.prepareContext(for: profile)
             let history = chat.memory.historicalTurns(chat.items + [current, ChatItem(user: false)], vision: false)
-            let turns = chat.memory.prompt(system: "SuperGem", history: history, current: [current.turn(vision: false)])
+            let turns = chat.memory.prompt(system: "Noikos", history: history, current: [current.turn(vision: false)])
             let request = try RemoteEngine.request(profile: profile, key: nil, messages: turns, tools: [])
             return String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         }
@@ -981,7 +981,7 @@ private final class SwitchedModelFixture: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let body = #"{"data":[{"id":"new-local-id","owned_by":"supergem","name":"Локальная модель"}]}"#
+        let body = #"{"data":[{"id":"new-local-id","owned_by":"noikos","name":"Локальная модель"}]}"#
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))

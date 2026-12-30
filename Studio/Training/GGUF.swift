@@ -44,7 +44,7 @@ struct StudioGGUF {
         }
         let version = try header.integer(UInt32.self)
         guard version == 2 || version == 3 else {
-            throw SuperGemError("Поддерживаются только файлы GGUF v2 и v3 с порядком байтов little-endian.")
+            throw NoikosError("Поддерживаются только файлы GGUF v2 и v3 с порядком байтов little-endian.")
         }
         let tensorCount = try header.count(upTo: 65_536)
         let keyCount = try header.count(upTo: 65_536)
@@ -71,7 +71,7 @@ struct StudioGGUF {
                 integers[key] = try header.integer(UInt32.self)
             case "split.count":
                 guard type == 2, try header.integer(UInt16.self) == 1 else {
-                    throw SuperGemError("Модель разделена на части. Для обучения нужен один полный GGUF.")
+                    throw NoikosError("Модель разделена на части. Для обучения нужен один полный GGUF.")
                 }
             default:
                 if key.hasSuffix(".attention.sliding_window_pattern"), type == 9 {
@@ -183,10 +183,10 @@ struct StudioGGUF {
     private func headLayout() throws -> HeadLayout {
         try Task.checkCancellation()
         guard kind == "model", ModelFamily.studioFamily(architecture: architecture) != nil, blockCount > 0 else {
-            throw SuperGemError("Для обучения нужен GGUF совместимой текстовой модели LFM2, LFM3, Qwen3, Qwen3.5, Gemma 3 или Gemma 4.")
+            throw NoikosError("Для обучения нужен GGUF совместимой текстовой модели LFM2, LFM3, Qwen3, Qwen3.5, Gemma 3 или Gemma 4.")
         }
         guard isCausal, architecture == "qwen35" || nextTokenLayers == 0, expertCount == 0, !hasFoldedWeights else {
-            throw SuperGemError("В GGUF используется неподдерживаемая схема MoE, MTP, внимания или преобразования весов.")
+            throw NoikosError("В GGUF используется неподдерживаемая схема MoE, MTP, внимания или преобразования весов.")
         }
 
         let block = "blk.\(blockCount - 1)."
@@ -201,39 +201,39 @@ struct StudioGGUF {
               let output = tensors[outputName + ".weight"], output.canDecode,
               output.shape.count == 2, output.shape[0] == down.shape[1],
               let epsilon, epsilon.isFinite, epsilon > 0 else {
-            throw SuperGemError("В GGUF отсутствует совместимый выходной слой или его размеры не совпадают.")
+            throw NoikosError("В GGUF отсутствует совместимый выходной слой или его размеры не совпадают.")
         }
         let inputSize = down.shape[0]
         let hiddenSize = down.shape[1]
         let vocabularySize = output.shape[1]
         guard inputSize <= 65_536, hiddenSize <= 65_536, vocabularySize <= 1_048_576,
               !isLFM || hiddenSize * vocabularySize <= 268_435_456 else {
-            throw SuperGemError("Выходной слой модели слишком велик для обучения в Studio.")
+            throw NoikosError("Выходной слой модели слишком велик для обучения в Studio.")
         }
         if let post, post.shape != [hiddenSize] || !post.canDecode {
-            throw SuperGemError("Нормализация последнего блока FFN не совпадает с выходным слоем.")
+            throw NoikosError("Нормализация последнего блока FFN не совпадает с выходным слоем.")
         }
         if !isLFM {
             let gemma = architecture == "gemma3" || architecture == "gemma4"
             guard tensors[block + "ffn_gate_inp.weight"] == nil, (post != nil) == gemma else {
-                throw SuperGemError("В GGUF отсутствует совместимый плотный FFN последнего блока.")
+                throw NoikosError("В GGUF отсутствует совместимый плотный FFN последнего блока.")
             }
             if projection == "proj" {
                 guard inputSize == Int(perLayerWidth), tensors["per_layer_token_embd.weight"] != nil,
                       tensors[block + "inp_gate.weight"]?.shape == [hiddenSize, inputSize] else {
-                    throw SuperGemError("В GGUF отсутствует совместимая проекция послойных эмбеддингов Gemma 4.")
+                    throw NoikosError("В GGUF отсутствует совместимая проекция послойных эмбеддингов Gemma 4.")
                 }
             } else {
                 guard tensors[block + "ffn_gate.weight"]?.shape == [hiddenSize, inputSize],
                       tensors[block + "ffn_up.weight"]?.shape == [hiddenSize, inputSize] else {
-                    throw SuperGemError("В GGUF отсутствует совместимый плотный FFN последнего блока.")
+                    throw NoikosError("В GGUF отсутствует совместимый плотный FFN последнего блока.")
                 }
             }
         }
         for name in [outputName, "output", downName] {
             guard tensors[name + ".bias"] == nil, tensors[name + ".scale"] == nil,
                   tensors[name + ".input_scale"] == nil else {
-                throw SuperGemError("В выходном слое или FFN используются дополнительные параметры матричного умножения.")
+                throw NoikosError("В выходном слое или FFN используются дополнительные параметры матричного умножения.")
             }
         }
         let layerScale: Tensor?
@@ -284,7 +284,7 @@ struct StudioGGUF {
 
     var supportsTwoBlocks: Bool { tailDimensions != nil }
 
-    #if SUPERGEM_STUDIO
+    #if NOIKOS_STUDIO
     var trainingOptions: TrainingOptions? {
         guard let layout = try? headLayout() else { return nil }
         return TrainingOptions(header: self, hidden: layout.output.shape[0], width: layout.inputSize)
@@ -331,7 +331,7 @@ struct StudioGGUF {
     func trainingHead(blocks: Int = 1) throws -> LoRAHead {
         let layout = try headLayout()
         guard blocks == 1 || blocks == 2 && supportsTwoBlocks else {
-            throw SuperGemError("Для этой модели доступен режим с одним блоком. Проверьте выбор в настройках обучения.")
+            throw NoikosError("Для этой модели доступен режим с одним блоком. Проверьте выбор в настройках обучения.")
         }
         let output = layout.output
         let hiddenSize = output.shape[0]
@@ -386,7 +386,7 @@ struct StudioGGUF {
         guard url.isFileURL else { throw StudioAdapter.Failure.invalid }
         let data = try StudioAdapter.read(from: url)
         if let expectedDigest, Data(SHA256.hash(data: data)) != expectedDigest {
-            throw SuperGemError("Файл LoRA изменился после обучения. Верните исходный файл или выберите другую версию.")
+            throw NoikosError("Файл LoRA изменился после обучения. Верните исходный файл или выберите другую версию.")
         }
         _ = try StudioAdapter.validate(data, against: base)
         return try data.withUnsafeBytes { bytes in
@@ -400,7 +400,7 @@ struct StudioGGUF {
                   gguf_get_n_tensors(header) == Int64(targets.count * 2),
                   Set(targets.map(\.key)).count == targets.count,
                   alpha >= 0, gguf_get_val_f32(header, alpha) == Float(rank) else {
-                throw SuperGemError("Ранг, масштаб или набор проекций исходного адаптера не совпадают с параметрами обучения.")
+                throw NoikosError("Ранг, масштаб или набор проекций исходного адаптера не совпадают с параметрами обучения.")
             }
             func weights(_ index: Int64) throws -> [Float] {
                 let start = gguf_get_data_offset(header) + gguf_get_tensor_offset(header, index)
@@ -436,21 +436,21 @@ struct StudioGGUF {
               previous == nil || projection == "ffn_down" && (architecture == "lfm2" || architecture == "lfm3"),
               block >= 0, block <= Int(Int32.max), previous == nil || block > 0,
               [4, 8, 16, 32].contains(rank) else {
-            throw SuperGemError("Некорректные данные для экспорта LoRA.")
+            throw NoikosError("Некорректные данные для экспорта LoRA.")
         }
 
         var targets: [StudioAdapter.Target] = []
         var weights: [String: LoRAWeights] = [:]
         func appendPair(block: Int, a: [Float], b: [Float]) throws {
             guard a.count.isMultiple(of: rank), b.count.isMultiple(of: rank) else {
-                throw SuperGemError("Некорректные данные для экспорта LoRA.")
+                throw NoikosError("Некорректные данные для экспорта LoRA.")
             }
             let target = StudioAdapter.Target(layer: block, projection: projection, input: a.count / rank, output: b.count / rank)
             targets.append(target)
             weights[target.key] = LoRAWeights(a: a, b: b, previous: nil)
         }
         if let previous {
-            guard previous.b.count == b.count else { throw SuperGemError("Размеры выходов слоёв LoRA не совпадают.") }
+            guard previous.b.count == b.count else { throw NoikosError("Размеры выходов слоёв LoRA не совпадают.") }
             try appendPair(block: block - 1, a: previous.a, b: previous.b)
         }
         try appendPair(block: block, a: a, b: b)
@@ -475,7 +475,7 @@ struct StudioGGUF {
               let first = ordered.first?.layer, let last = ordered.last?.layer,
               (0...Int(Int32.max)).contains(first), (0...Int(Int32.max)).contains(last),
               last - first < TrainingOptions.maximumBlocks else {
-            throw SuperGemError("Некорректные данные для экспорта LoRA.")
+            throw NoikosError("Некорректные данные для экспорта LoRA.")
         }
 
         var tensors: [(name: String, width: Int, height: Int, weights: [Float])] = []
@@ -485,7 +485,7 @@ struct StudioGGUF {
                   (1...65_536).contains(target.input), (1...65_536).contains(target.output),
                   let factors = weights[target.key], factors.previous == nil,
                   factors.a.count == target.input * rank, factors.b.count == target.output * rank else {
-                throw SuperGemError("Некорректные данные для экспорта LoRA.")
+                throw NoikosError("Некорректные данные для экспорта LoRA.")
             }
             tensors.append((target.key + ".lora_a", target.input, rank, factors.a))
             tensors.append((target.key + ".lora_b", rank, target.output, factors.b))
@@ -521,14 +521,14 @@ struct StudioGGUF {
         }
         header.append(Data(count: try padded(header.count, to: 32) - header.count))
         guard offset <= TrainingOptions.maximumBytes - header.count else {
-            throw SuperGemError("Файл адаптера превышает 16 МБ.")
+            throw NoikosError("Файл адаптера превышает 16 МБ.")
         }
 
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).gguf")
         let fd = temporary.withUnsafeFileSystemRepresentation { path in
             path.map { Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) } ?? -1
         }
-        guard fd >= 0 else { throw SuperGemError("Не удалось создать файл адаптера GGUF.") }
+        guard fd >= 0 else { throw NoikosError("Не удалось создать файл адаптера GGUF.") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try handle.write(contentsOf: header)
@@ -545,7 +545,7 @@ struct StudioGGUF {
                     : Darwin.renamex_np(temporaryPath, destinationPath, UInt32(RENAME_EXCL))
             }
         }
-        guard status == 0 else { throw SuperGemError("Не удалось сохранить адаптер GGUF.") }
+        guard status == 0 else { throw NoikosError("Не удалось сохранить адаптер GGUF.") }
     }
 
     private static func writeWeights(_ weights: [Float], to handle: FileHandle) throws {
@@ -556,7 +556,7 @@ struct StudioGGUF {
             let count = min(chunkSize, weights.count - start)
             for i in 0..<count {
                 let value = Float16(weights[start + i])
-                guard value.isFinite else { throw SuperGemError("Веса адаптера выходят за допустимый диапазон F16.") }
+                guard value.isFinite else { throw NoikosError("Веса адаптера выходят за допустимый диапазон F16.") }
                 buffer[i] = value.bitPattern.littleEndian
             }
             try buffer.withUnsafeBytes { bytes in
@@ -578,7 +578,7 @@ struct StudioGGUF {
         func decode(from file: GGUFFile, dataOffset: Int, rows requested: Range<Int>? = nil) throws -> [Float] {
             let convert = ggml_get_type_traits(type).pointee.to_float
             guard canDecode else {
-                throw SuperGemError("В GGUF используется неподдерживаемый тип весов для обучения.")
+                throw NoikosError("В GGUF используется неподдерживаемый тип весов для обучения.")
             }
             let width = shape[0]
             let rowCount = shape.count == 1 ? 1 : shape[1]
@@ -603,7 +603,7 @@ struct StudioGGUF {
                     }
                     initializedCount += elements
                     guard UnsafeBufferPointer(start: destination, count: elements).allSatisfy(\.isFinite) else {
-                        throw SuperGemError("GGUF содержит некорректные числовые веса.")
+                        throw NoikosError("GGUF содержит некорректные числовые веса.")
                     }
                 }
             }
@@ -611,8 +611,8 @@ struct StudioGGUF {
     }
 }
 
-private func headerError() -> SuperGemError {
-    SuperGemError("Повреждённый или неподдерживаемый заголовок GGUF.")
+private func headerError() -> NoikosError {
+    NoikosError("Повреждённый или неподдерживаемый заголовок GGUF.")
 }
 
 private func checkedProduct(_ a: Int, _ b: Int) throws -> Int {
@@ -629,7 +629,7 @@ private func padded(_ size: Int, to alignment: Int) throws -> Int {
 
 // The descriptor and stat snapshot are immutable. pread does not share a seek position.
 private final class GGUFFile: @unchecked Sendable {
-    static let changedError = SuperGemError("Файл GGUF изменился во время чтения. Выберите его заново.")
+    static let changedError = NoikosError("Файл GGUF изменился во время чтения. Выберите его заново.")
 
     let status: stat
     var size: Int { Int(status.st_size) }
@@ -640,11 +640,11 @@ private final class GGUFFile: @unchecked Sendable {
         let descriptor = url.withUnsafeFileSystemRepresentation { path in
             path.map { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC) } ?? -1
         }
-        guard descriptor >= 0 else { throw SuperGemError("Не удалось открыть файл GGUF.") }
+        guard descriptor >= 0 else { throw NoikosError("Не удалось открыть файл GGUF.") }
         var status = stat()
         guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG, status.st_size >= 0 else {
             Darwin.close(descriptor)
-            throw SuperGemError("Для GGUF нужен обычный файл.")
+            throw NoikosError("Для GGUF нужен обычный файл.")
         }
         fd = descriptor
         self.status = status
@@ -671,7 +671,7 @@ private final class GGUFFile: @unchecked Sendable {
             try Task.checkCancellation()
             let n = pread(fd, buffer.advanced(by: read), count - read, off_t(offset + read))
             if n < 0, errno == EINTR { continue }
-            guard n > 0 else { throw SuperGemError("Не удалось полностью прочитать файл GGUF.") }
+            guard n > 0 else { throw NoikosError("Не удалось полностью прочитать файл GGUF.") }
             read += n
         }
     }

@@ -47,14 +47,14 @@ enum CacheTests {
                     let incoming = total - reused
                     guard incoming > 0, processed == (incoming > 256 ? incoming : nil),
                           i == 0 ? (reused == 0 && total > 512) : (incoming < 256 && reused * 4 >= total * 3) else {
-                        throw SuperGemError("\(mode), turn \(i + 1): reused \(reused)/\(total), pending \(incoming)")
+                        throw NoikosError("\(mode), turn \(i + 1): reused \(reused)/\(total), pending \(incoming)")
                     }
                     costs.append(incoming)
                     messages.append(Turn(role: "assistant", text: response.text, calls: response.calls))
                 }
                 print("PASS", mode, "tokens processed", costs)
             }
-            guard await engine.weightLoadCount == 1 else { throw SuperGemError("Reloaded weights during conversation") }
+            guard await engine.weightLoadCount == 1 else { throw NoikosError("Reloaded weights during conversation") }
         } catch {
             await engine.unload()
             throw error

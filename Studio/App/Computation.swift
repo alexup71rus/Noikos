@@ -90,7 +90,7 @@ import Observation
                         do {
                             self.progress = 1
                             if mode == .learning {
-                                guard let summary = self.trained, let onTrained else { throw SuperGemError("Движок не вернул данные обучения.") }
+                                guard let summary = self.trained, let onTrained else { throw NoikosError("Движок не вернул данные обучения.") }
                                 self.status = "Адаптер сохранён"
                                 try onTrained(summary)
                             } else { self.status = "Сравнение готово" }
@@ -127,9 +127,9 @@ import Observation
         guard !busy else { return }
         state.attempt {
             let mix = state.trainingMix
-            if let blocker = state.trainingBlocker(mix) { throw SuperGemError(blocker.message) }
+            if let blocker = state.trainingBlocker(mix) { throw NoikosError(blocker.message) }
             guard let model = state.trainingModel, let dataset = mix.sources.first?.dataset else {
-                throw SuperGemError("Проверьте модель и выбранные наборы.")
+                throw NoikosError("Проверьте модель и выбранные наборы.")
             }
             let store = try state.database()
             let parent = state.startingVersion
@@ -181,7 +181,7 @@ import Observation
         state.attempt {
             guard FileManager.default.isReadableFile(atPath: model.path),
                   FileManager.default.isReadableFile(atPath: trial.adapter.path) else {
-                throw SuperGemError("Нет доступа к весам модели или адаптеру.")
+                throw NoikosError("Нет доступа к весам модели или адаптеру.")
             }
             try start(.compare(model, trial), as: .testing, state: state)
         }

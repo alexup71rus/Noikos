@@ -3,7 +3,7 @@ import Foundation
 enum StudioInference {
     static func compare(url: URL, trial: Trial, send: @escaping StudioSink) async throws {
         guard trial.messages.last?.role == .user || trial.messages.last?.role == .tool else {
-            throw SuperGemError("Задайте запрос для проверки.")
+            throw NoikosError("Задайте запрос для проверки.")
         }
         let engine = LocalEngine()
         let tools = try StudioRecord.blank(tools: trial.tools).checkedTools()

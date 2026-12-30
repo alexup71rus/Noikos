@@ -11,7 +11,7 @@ enum StudioWorker {
         var buffer = Data()
         while buffer.count < count {
             guard let part = try FileHandle.standardInput.read(upToCount: min(65_536, count - buffer.count)), !part.isEmpty else {
-                throw SuperGemError("Задание передано не полностью.")
+                throw NoikosError("Задание передано не полностью.")
             }
             buffer.append(part)
         }
@@ -29,7 +29,7 @@ enum StudioWorker {
     static func run() async -> Int32 {
         do {
             let length = try read(4).withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self).littleEndian) }
-            guard length > 0, length <= limit else { throw SuperGemError("Задание превышает 128 МБ. Разделите набор на части.") }
+            guard length > 0, length <= limit else { throw NoikosError("Задание превышает 128 МБ. Разделите набор на части.") }
             let job = try JSONDecoder().decode(StudioJob.self, from: read(length))
             DispatchQueue.global(qos: .utility).async {
                 // All further bytes and EOF mean the parent has stopped the job.
@@ -59,11 +59,11 @@ final class WorkerConnection: @unchecked Sendable {
     private let request = Pipe()
     private let reply = Pipe()
     private let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
-                                                                reason: "Локальное вычисление SuperGem Studio")
+                                                                reason: "Локальное вычисление Noikos Studio")
     deinit { ProcessInfo.processInfo.endActivity(activity) }
 
     func start(_ job: StudioJob, onEvent: @escaping @MainActor (StudioEvent) -> Void) throws {
-        guard let binary = Bundle.main.executableURL else { throw SuperGemError("Не найден файл движка Studio.") }
+        guard let binary = Bundle.main.executableURL else { throw NoikosError("Не найден файл движка Studio.") }
         process.executableURL = binary
         process.arguments = [StudioWorker.flag]
         process.standardInput = request
@@ -76,7 +76,7 @@ final class WorkerConnection: @unchecked Sendable {
             var end: StudioEvent?
             do {
                 let body = try JSONEncoder().encode(job)
-                guard body.count <= StudioWorker.limit else { throw SuperGemError("Задание превышает 128 МБ. Разделите набор на части.") }
+                guard body.count <= StudioWorker.limit else { throw NoikosError("Задание превышает 128 МБ. Разделите набор на части.") }
                 var len = UInt32(body.count).littleEndian
                 try request.fileHandleForWriting.write(contentsOf: withUnsafeBytes(of: &len) { Data($0) })
                 try request.fileHandleForWriting.write(contentsOf: body)
@@ -84,7 +84,7 @@ final class WorkerConnection: @unchecked Sendable {
                 let decoder = JSONDecoder()
                 while let data = try reply.fileHandleForReading.read(upToCount: 65_536), !data.isEmpty {
                     rest.append(data)
-                    guard rest.count <= StudioWorker.limit else { throw SuperGemError("Слишком большой ответ локального движка.") }
+                    guard rest.count <= StudioWorker.limit else { throw NoikosError("Слишком большой ответ локального движка.") }
                     while let i = rest.firstIndex(of: 10) {
                         let event = try decoder.decode(StudioEvent.self, from: rest[..<i])
                         rest.removeSubrange(...i)

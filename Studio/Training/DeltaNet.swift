@@ -29,7 +29,7 @@ struct DeltaNet {
         guard rows > 0, (1...65_536).contains(keyHeads), (1...65_536).contains(valueHeads),
               valueHeads.isMultiple(of: keyHeads), (1...1024).contains(dimension), (1...32).contains(kernel),
               epsilon.isFinite, epsilon > 0 else {
-            throw SuperGemError("Несовместимые параметры рекуррентного блока Qwen3.5.")
+            throw NoikosError("Несовместимые параметры рекуррентного блока Qwen3.5.")
         }
         let keyWidth = keyHeads * dimension
         let valueWidth = valueHeads * dimension
@@ -40,7 +40,7 @@ struct DeltaNet {
               alpha.count.isMultiple(of: valueHeads), alpha.count / valueHeads == rows, beta.count == alpha.count,
               convolution.count == kernel * channels, decay.count == valueHeads,
               decay.allSatisfy({ $0.isFinite && $0 <= 0 }), bias.count == valueHeads, norm.count == dimension else {
-            throw SuperGemError("Несовместимые размеры тензоров рекуррентного блока Qwen3.5.")
+            throw NoikosError("Несовместимые размеры тензоров рекуррентного блока Qwen3.5.")
         }
         self.qkv = qkv
         self.gate = gate
@@ -97,7 +97,7 @@ struct DeltaNet {
 
     func backward(_ gradient: [Float]) throws -> (qkv: [Float], gate: [Float], alpha: [Float], beta: [Float]) {
         guard gradient.count == output.count else {
-            throw SuperGemError("Несовместимый градиент рекуррентного блока Qwen3.5.")
+            throw NoikosError("Несовместимый градиент рекуррентного блока Qwen3.5.")
         }
 
         let projections = try Self.prepare(qkv, rows: rows, channels: channels, keyWidth: keyWidth,

@@ -9,7 +9,7 @@ enum MetalTrainingTests {
     static func run(_ url: URL) throws {
         let header = try StudioGGUF(url: url)
         guard let options = header.trainingOptions, options.maxBlocks >= 4 else {
-            throw SuperGemError("Expected a supported model with at least four trainable blocks")
+            throw NoikosError("Expected a supported model with at least four trainable blocks")
         }
         if header.architecture == "qwen35" { try autoreleasepool { try delta() } }
         try autoreleasepool { try decoder(header, options) }
@@ -27,7 +27,7 @@ enum MetalTrainingTests {
             error += d * d
             norm += Double(x) * Double(x)
         }
-        guard norm.isFinite, norm > 0, error.isFinite else { throw SuperGemError("Empty or invalid derivative") }
+        guard norm.isFinite, norm > 0, error.isFinite else { throw NoikosError("Empty or invalid derivative") }
         return sqrt(error / norm)
     }
 
@@ -42,7 +42,7 @@ enum MetalTrainingTests {
     private static func check(_ cpu: Float, _ gpu: Float, _ worst: Double, _ metal: MetalTraining) throws {
         print("Loss", cpu, gpu, "max relative L2", worst, "Metal passes", metal.passes, "fallbacks", metal.fallbacks)
         guard metal.passes > 0, metal.fallbacks == 0, abs(cpu - gpu) < 0.0001, worst < 0.0001 else {
-            throw SuperGemError("CPU and Metal diverged")
+            throw NoikosError("CPU and Metal diverged")
         }
     }
 
@@ -93,7 +93,7 @@ enum MetalTrainingTests {
                                     (expected.alpha,actual.alpha), (expected.beta,actual.beta)] {
             let error = try relative(reference, result.read())
             print("DeltaNet relative L2", error)
-            guard error < 0.0001 else { throw SuperGemError("DeltaNet mismatch") }
+            guard error < 0.0001 else { throw NoikosError("DeltaNet mismatch") }
         }
     }
 
@@ -103,7 +103,7 @@ enum MetalTrainingTests {
         let model = try FrozenTrainingModel(header: header, head: head, limit: 4096)
         let cpu = try DecoderSuffix(header: header, head: head, targets: targets)
         let gpu = try DecoderSuffix(header: header, head: head, targets: targets, useMetal: true)
-        guard let metal = gpu.metal else { throw SuperGemError("Metal decoder unavailable") }
+        guard let metal = gpu.metal else { throw NoikosError("Metal decoder unavailable") }
         let fixed = try factors(targets)
         let phrase = try model.tokenize("Red mugs, green umbrellas. Да, проверка. ")
         let prompt = Array(repeating: phrase, count: 4096 / phrase.count + 1).joined()
@@ -142,16 +142,16 @@ enum MetalTrainingTests {
             accelerated.append(y.0)
             for t in targets {
                 guard let l = x.1[t.key], let r = y.1[t.key], r.b != fixed[t.key]?.b,
-                      try compare(l,r) < 0.001 else { throw SuperGemError("Update mismatch for \(t.key)") }
+                      try compare(l,r) < 0.001 else { throw NoikosError("Update mismatch for \(t.key)") }
             }
         }
-        guard metal.fallbacks == 0, metal.passes == trials + 2 else { throw SuperGemError("Missing Metal passes") }
+        guard metal.fallbacks == 0, metal.passes == trials + 2 else { throw NoikosError("Missing Metal passes") }
         print("Median step, seconds", seq.prefix.count, "+", seq.target.count,
               "CPU", times.sorted()[trials / 2], "Metal", accelerated.sorted()[trials / 2])
         // Exercise sliced KV groups and activation recomputation, including
         // an unaligned length so that the trailing padding has no labels.
         let long = TrainingSequence(sourceIndex: 0, prefix: Array(prompt.prefix(qwen ? 882 : 2427)), target: Array(reply.prefix(131)))
-        guard long.target.count == 131 else { throw SuperGemError("Missing second vocabulary tile") }
+        guard long.target.count == 131 else { throw NoikosError("Missing second vocabulary tile") }
         let boundary = try model.boundary(long, before: cpu.first, reference: false)
         let plain = try cpu.evaluate(boundary, adapters: fixed, derivatives: true)
         let grouped = try gpu.evaluate(boundary, adapters: fixed, derivatives: true)
@@ -166,19 +166,19 @@ enum MetalTrainingTests {
 
     private static func fallback(_ metal: MetalTraining) throws {
         let miss: MetalMatrix? = try metal.encode { try $0.empty(1, metal.math.scratchLimit / 4 + 1) }
-        guard miss == nil, metal.active, metal.fallbacks == 1 else { throw SuperGemError("Broken capacity fallback") }
+        guard miss == nil, metal.active, metal.fallbacks == 1 else { throw NoikosError("Broken capacity fallback") }
         let gradient: [Float] = [0.2, -0.5, 0.01]
         var cpu = AdamParameters([0.5, -0.4, 0.3]), gpu = cpu
         for i in 1...4 {
             if i == 3 {
                 let _: Bool? = try metal.encode { _ in throw MetalTrainingError.device }
-                guard !metal.active else { throw SuperGemError("Device failure ignored") }
+                guard !metal.active else { throw NoikosError("Device failure ignored") }
             }
             let update = AdamUpdate(iteration: i, learningRate: 0.001)
             let g = i.isMultiple(of: 2) ? gradient.reversed().map { -$0 } : gradient
             cpu = try cpu.applying(g, update: update)
             gpu = try AdamParameters.applying([(gpu,g)], update: update, metal: metal)[0]
-            guard try relative(cpu.values, gpu.values) < 1e-6 else { throw SuperGemError("Lost Adam state") }
+            guard try relative(cpu.values, gpu.values) < 1e-6 else { throw NoikosError("Lost Adam state") }
         }
     }
 
@@ -186,7 +186,7 @@ enum MetalTrainingTests {
         let head = try header.trainingHead(blocks: blocks)
         let model = try FrozenTrainingModel(header: header, head: head, limit: 1024)
         guard let metal = try MetalTraining.compactEngine(header: header, head: head) else {
-            throw SuperGemError("Metal compact training unavailable")
+            throw NoikosError("Metal compact training unavailable")
         }
         let targets = try options.targets(blocks: blocks, projections: [])
         let fixed = try factors(targets)
@@ -216,10 +216,10 @@ enum MetalTrainingTests {
             let x = LoRAWeights(a: cpu.a, b: cpu.b, previous: cpu.previous)
             let y = LoRAWeights(a: gpu.a, b: gpu.b, previous: gpu.previous)
             guard metal.fallbacks == 0, metal.passes == 3, try compare(x, y) < 0.001 else {
-                throw SuperGemError("Compact step mismatch")
+                throw NoikosError("Compact step mismatch")
             }
         }
-        guard metal.passes > 0 else { throw SuperGemError("No compact samples") }
+        guard metal.passes > 0 else { throw NoikosError("No compact samples") }
     }
 
     private static func roundTrip(_ url: URL, _ options: TrainingOptions) throws {
@@ -247,7 +247,7 @@ enum MetalTrainingTests {
         let reference = try model.reference(seq, before: decoder.first, adapter: file)
         let loaded = try decoder.evaluate(reference, adapters: saved, derivatives: false, check: true)
         guard decoder.metal?.passes == 1, abs(loaded.loss - result.after) < 0.001 else {
-            throw SuperGemError("Adapter reload mismatch")
+            throw NoikosError("Adapter reload mismatch")
         }
         print("PASS Metal round trip", result.before, "->", loaded.loss)
     }

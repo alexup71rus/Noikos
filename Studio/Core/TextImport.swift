@@ -142,10 +142,10 @@ enum TextImport {
                 if calls.isEmpty, let focus { calls.append(StudioCall(name: focus.name)) }
                 guard let call = calls.indices.last,
                       let tool = row.tools.first(where: { $0.name == calls[call].name }) else {
-                    throw SuperGemError("Укажите функцию из каталога перед полем \(key).")
+                    throw NoikosError("Укажите функцию из каталога перед полем \(key).")
                 }
                 guard !hasArguments, named[key] == nil else {
-                    throw SuperGemError("Задайте \(key) один раз. Для вызова можно использовать отдельные поля или один объект JSON.")
+                    throw NoikosError("Задайте \(key) один раз. Для вызова можно использовать отдельные поля или один объект JSON.")
                 }
                 named[key] = try parameter(value, key: key, tool: tool)
                 calls[call].arguments = try StudioJSON.encode(named)
@@ -154,9 +154,9 @@ enum TextImport {
             if field == .arguments {
                 if calls.isEmpty, let focus { calls.append(StudioCall(name: focus.name)) }
                 guard let call = calls.indices.last else {
-                    throw SuperGemError("Укажите «Функция» перед аргументами или выберите функцию в Studio.")
+                    throw NoikosError("Укажите «Функция» перед аргументами или выберите функцию в Studio.")
                 }
-                guard !hasArguments, named.isEmpty else { throw SuperGemError("Укажите имя следующей функции перед её аргументами.") }
+                guard !hasArguments, named.isEmpty else { throw NoikosError("Укажите имя следующей функции перед её аргументами.") }
                 calls[call].arguments = unfenced(value, languages: ["", "json"])
                 hasArguments = true
                 continue
@@ -169,7 +169,7 @@ enum TextImport {
                 named.removeAll()
             }
             if userTime != nil, field != .user {
-                throw SuperGemError("Укажите «Время» рядом с запросом.")
+                throw NoikosError("Укажите «Время» рядом с запросом.")
             }
             switch field {
             case .system:
@@ -180,11 +180,11 @@ enum TextImport {
                 userTime = nil
             case .time:
                 guard let timestamp = WireFormat.parseTimestamp(value) else {
-                    throw SuperGemError("Укажите «Время» в формате ISO 8601.")
+                    throw NoikosError("Укажите «Время» в формате ISO 8601.")
                 }
                 if let index = row.messages.indices.last, row.messages[index].role == .user {
                     guard row.messages[index].sentAt == nil else {
-                        throw SuperGemError("Для запроса можно указать одно время.")
+                        throw NoikosError("Для запроса можно указать одно время.")
                     }
                     row.messages[index].sentAt = timestamp.date
                     row.messages[index].utcOffset = timestamp.utcOffset
@@ -193,7 +193,7 @@ enum TextImport {
                 }
             case .result:
                 guard let call = awaitingResults.popFirst() else {
-                    throw SuperGemError("Укажите вызов функции перед его результатом.")
+                    throw NoikosError("Укажите вызов функции перед его результатом.")
                 }
                 row.messages.append(StudioMessage(role: .tool, text: value, resultFor: call.id))
             case .answer:
@@ -202,14 +202,14 @@ enum TextImport {
                 break
             }
         }
-        if userTime != nil { throw SuperGemError("После «Время» добавьте запрос.") }
+        if userTime != nil { throw NoikosError("После «Время» добавьте запрос.") }
         if !calls.isEmpty { row.messages.append(StudioMessage(role: .assistant, calls: calls)) }
     }
 
     private static func parameter(_ value: String, key: String, tool: StudioTool) throws -> Any {
         let schema = try tool.spec().schema
         let properties = schema["properties"] as? [String: StudioJSON.Object] ?? [:]
-        guard let rule = properties[key] else { throw SuperGemError("У \(tool.name) нет параметра \(key).") }
+        guard let rule = properties[key] else { throw NoikosError("У \(tool.name) нет параметра \(key).") }
         if rule["type"] as? String == "string" { return value == "\"\"" ? "" : value }
         if rule["type"] as? String == "boolean" {
             if ["да", "true"].contains(value.lowercased()) { return true }
@@ -217,7 +217,7 @@ enum TextImport {
         }
         let raw = rule["type"] as? String == "number" ? value.replacingOccurrences(of: ",", with: ".") : value
         guard let parsed = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed) else {
-            throw SuperGemError("Проверьте значение поля \(key) у \(tool.name).")
+            throw NoikosError("Проверьте значение поля \(key) у \(tool.name).")
         }
         return parsed
     }

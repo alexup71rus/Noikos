@@ -149,7 +149,7 @@ enum PhoneChat {
                                      previousID: prior?.id,
                                      modelSHA256: reply.modelSHA256)
             var row = StudioRecord(id: question.id, messages: messages, included: false,
-                                   created: question.createdAt, origin: "SuperGem · iPhone", phone: origin)
+                                   created: question.createdAt, origin: "Noikos · iPhone", phone: origin)
             // Recover definitions from Studio. Older chats contain the calls
             // and newly introduced functions, without the whole tool menu.
             row.resolveTools(available: definitions)
@@ -176,7 +176,7 @@ enum PhoneChat {
                         let position = combined.messages.count - messages.count + j
                         let visible = combined.visibleTools(before: position, from: specs)
                         let prompt = try combined.promptMessages(before: position, visible: visible).map { try $0.turn() }
-                        guard let expected = step.fingerprint, ChatReplay.fingerprint(prompt, tools: visible) == expected else {
+                        guard let expected = step.fingerprint, ChatReplay.matchesFingerprint(expected, prompt: prompt, tools: visible) else {
                             row.issue = "Контекст отличается от iPhone. Проверьте историю, результаты и инструменты перед обучением."
                             break
                         }
@@ -206,7 +206,7 @@ struct PhoneImport {
         let owners = try library.owners(of: records.map(\.id))
         let targets = Set(owners.values)
         guard targets.count <= 1 else {
-            throw SuperGemError("Части чата уже есть в разных наборах. Существующие записи сохранены без изменений.")
+            throw NoikosError("Части чата уже есть в разных наборах. Существующие записи сохранены без изменений.")
         }
         self.records = records
         existingDataset = targets.first

@@ -1,5 +1,5 @@
 import XCTest
-@testable import SuperGem
+@testable import Noikos
 
 final class KiwixTests: XCTestCase {
     func testTitleMatchKeepsInflectedPhrasesTogether() {

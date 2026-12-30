@@ -35,7 +35,7 @@ struct LoRAHead: Sendable {
         if let outputReader {
             let block = try outputReader(rows)
             guard block.count == rows.count * hiddenSize else {
-                throw SuperGemError("Не удалось прочитать все веса выходного слоя.")
+                throw NoikosError("Не удалось прочитать все веса выходного слоя.")
             }
             return try block.withUnsafeBufferPointer { try consume($0.baseAddress!) }
         }
@@ -83,7 +83,7 @@ final class LoRAOptimizer {
               head.postNorm.map({ $0.count == head.hiddenSize }) ?? true,
               head.epsilon.isFinite, head.epsilon > 0,
               learningRate.isFinite, learningRate > 0 else {
-            throw SuperGemError("Некорректные размеры или параметры LoRA.")
+            throw NoikosError("Некорректные размеры или параметры LoRA.")
         }
         try Self.checkFinite(head.output)
         try Self.checkFinite(head.finalNorm)
@@ -98,7 +98,7 @@ final class LoRAOptimizer {
         if let tail = head.tail {
             try tail.check(hidden: head.hiddenSize, width: head.inputSize)
             guard let count = Self.elementCount(rank, tail.previousWidth) else {
-                throw SuperGemError("Некорректные размеры параметров LoRA.")
+                throw NoikosError("Некорректные размеры параметров LoRA.")
             }
             previousCount = count
         } else {
@@ -109,7 +109,7 @@ final class LoRAOptimizer {
             guard weights.a.count == inputCount, weights.b.count == adapterOutputCount,
                   weights.previous?.a.count == previousCount,
                   weights.previous.map({ $0.b.count == adapterOutputCount }) ?? true else {
-                throw SuperGemError("Размеры исходных весов LoRA не совпадают с параметрами обучения.")
+                throw NoikosError("Размеры исходных весов LoRA не совпадают с параметрами обучения.")
             }
             try Self.checkFinite(weights.a)
             try Self.checkFinite(weights.b)
@@ -144,7 +144,7 @@ final class LoRAOptimizer {
         guard let gradient = result.gradient else { return result.loss }
 
         let currentRate = rate ?? learningRate
-        guard currentRate.isFinite, currentRate > 0 else { throw SuperGemError("Проверьте скорость обучения.") }
+        guard currentRate.isFinite, currentRate > 0 else { throw NoikosError("Проверьте скорость обучения.") }
         let update = AdamUpdate(iteration: iteration + 1, learningRate: currentRate)
         var changes = [(inputProjection, gradient.a), (outputProjection, gradient.b)]
         if let earlier = gradient.previous, let previousA, let previousB {
@@ -218,7 +218,7 @@ final class LoRAOptimizer {
               batch.residuals.count == hiddenCount,
               batch.targets.count == batch.count,
               batch.targets.allSatisfy({ $0 >= 0 && Int($0) < head.vocabularySize }) else {
-            throw SuperGemError("Некорректные размеры пакета LoRA или номера токенов.")
+            throw NoikosError("Некорректные размеры пакета LoRA или номера токенов.")
         }
         try Self.checkFinite(batch.inputs)
         try Self.checkFinite(batch.projected)
@@ -424,12 +424,12 @@ final class LoRAOptimizer {
 
     static func checkLogits(_ squaredError: Double, vocabulary: Int) throws {
         guard squaredError / Double(vocabulary) <= 0.35 * 0.35 else {
-            throw SuperGemError("Выходной слой Studio не воспроизводит логиты базовой модели. Обучение остановлено.")
+            throw NoikosError("Выходной слой Studio не воспроизводит логиты базовой модели. Обучение остановлено.")
         }
     }
 
-    static func nonFiniteError() -> SuperGemError {
-        SuperGemError("При обучении LoRA появились бесконечные значения или NaN.")
+    static func nonFiniteError() -> NoikosError {
+        NoikosError("При обучении LoRA появились бесконечные значения или NaN.")
     }
 
     static func checkFinite(_ values: [Float]) throws {

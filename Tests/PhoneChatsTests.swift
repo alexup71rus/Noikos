@@ -1,6 +1,6 @@
 import XCTest
 import UIKit
-@testable import SuperGem
+@testable import Noikos
 
 @MainActor
 private final class ChatLibraryFixture {

@@ -1,0 +1,417 @@
+import Foundation
+import CryptoKit
+
+struct GenerationSettings: Codable, Equatable, Sendable {
+    static let windows = [3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
+    var contextLimit = 4096
+    var autoCompact = true
+    var temperature: Float?
+    var thinking = false
+    var effort = RemoteProfile.Reasoning.automatic
+
+    func effectiveLimit(_ model: ModelCapabilities) -> Int {
+        min(model.maxContext ?? 16384, max(3072, min(16384, contextLimit)))
+    }
+
+    static func key(fileID: String, remote: RemoteProfile?) -> String {
+        let identity = remote.map { profile in
+            let model = profile.base + "\n" + profile.model
+            guard profile.usesLegacyGenerationSettings != true, let id = profile.providerID else { return model }
+            return id.uuidString + "\n" + model
+        } ?? fileID
+        return "generation." + SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func load(_ key: String, remote: RemoteProfile?, defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key), var value = try? JSONDecoder().decode(Self.self, from: data) else {
+            return Self(thinking: remote == nil && defaults.bool(forKey: "thinking"), effort: remote?.reasoning ?? .automatic)
+        }
+        if !windows.contains(value.contextLimit) { value.contextLimit = Self().contextLimit }
+        if let remote, !remote.reasoningLevels.contains(value.effort) { value.effort = .automatic }
+        if let temperature = value.temperature, !(0...2).contains(temperature) { value.temperature = nil }
+        return value
+    }
+
+    func save(_ key: String, defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: key) }
+    }
+}
+
+struct ChatRoles: Equatable, Sendable {
+    static let characterLimit = 12_000
+    var selected: ChatRole
+    var defaultRole: ChatRole
+    private var edits: [ChatRole: String] = [:]
+
+    init(defaults: UserDefaults) {
+        defaultRole = defaults.string(forKey: "roles.default").flatMap(ChatRole.init(rawValue:)) ?? .assistant
+        selected = defaultRole
+        let saved = defaults.dictionary(forKey: "roles.prompts") ?? [:]
+        for role in ChatRole.allCases {
+            if let text = saved[role.rawValue] as? String, Self.valid(text) {
+                edits[role] = text
+            }
+        }
+    }
+
+    subscript(role: ChatRole) -> String {
+        get { edits[role] ?? role.prompt }
+        set { edits[role] = newValue == role.prompt ? nil : newValue }
+    }
+
+    private static func valid(_ text: String) -> Bool {
+        (1...characterLimit).contains(text.trimmingCharacters(in: .whitespacesAndNewlines).count)
+    }
+
+    var invalidRole: ChatRole? { ChatRole.allCases.first { !Self.valid(self[$0]) } }
+
+    func save(to defaults: UserDefaults) throws -> Self {
+        guard invalidRole == nil else {
+            throw NoikosError("Промпт должен содержать от 1 до 12 000 знаков.")
+        }
+        var saved = self
+        for (role, text) in edits {
+            saved[role] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Only overrides belong in preferences. Unedited presets follow app updates.
+        defaults.set(Dictionary(uniqueKeysWithValues: saved.edits.map { ($0.key.rawValue, $0.value) }),
+                     forKey: "roles.prompts")
+        defaults.set(defaultRole.rawValue, forKey: "roles.default")
+        return saved
+    }
+}
+
+// A per-request snapshot. Settings may be edited while generation is running.
+struct GenerationRequest {
+    let model: ModelFile?
+    var remote: RemoteProfile?
+    let settings: GenerationSettings
+    let capabilities: ModelCapabilities
+    let weight: URL?
+    let projector: URL?
+    var adapter: LocalAdapter? = nil
+    let roles: ChatRoles
+
+    var limit: Int { settings.effectiveLimit(capabilities) }
+    var thinking: Bool {
+        capabilities.thinking == .always || (capabilities.thinking == .toggle && settings.thinking)
+    }
+}
+
+extension ContextMemory {
+    // Keep tool calls with their results. An interrupted request can inform
+    // the immediate follow-up through its text and the interruption notice.
+    func historicalTurns(_ items: [ChatItem], vision: Bool, replayTools: Bool = true,
+                         briefResults: Bool = false, briefSearchResults: Bool = false,
+                         activeSkills: Set<String> = [], preserveCardCatalog: Bool = false,
+                         contextLimit: Int = 4096, before questionIndex: Int? = nil) -> [(Int, Turn)] {
+        let end = questionIndex ?? (items.count - 2)
+        var result: [(Int, Turn)] = []
+        let loader = replayTools && !activeSkills.isEmpty ? activeCardLoader(in: items, before: end, skills: activeSkills) : nil
+        for i in stride(from: start, to: end, by: 2) {
+            let question = items[i], answer = items[i + 1]
+            guard question.user, !answer.user, question.unavailable != true, answer.unavailable != true else { continue }
+            let interrupted = answer.interruption != nil
+            let failed = interrupted || answer.problem != nil || answer.failedToolResponse
+            guard interrupted || !question.context.isEmpty || !question.attachments.isEmpty else { continue }
+            let writes = failed ? answer.completedWriteIDs : []
+            var retainedIDs: Set<String>?
+            if failed {
+                // A length limit cuts the answer short, but completed searches
+                // remain useful. Do not replay private reads or a cancelled lookup.
+                var ids = writes
+                if !interrupted || answer.interruption == .outputLimit,
+                   !answer.hasUnconfirmedWrite, !answer.sources.isEmpty || !answer.references.isEmpty {
+                    ids.formUnion(Self.searchCallIDs(answer.toolTurns))
+                }
+                retainedIDs = ids
+            }
+            let liveID = loader == i + 1 ? answer.recentCard?.callID : nil
+            let completed = replayTools ? HistoryReplay.completed(answer.toolTurns, liveActivation: liveID,
+                keepListing: preserveCardCatalog && liveID != nil, retaining: retainedIDs) : []
+            var text: String
+            if failed {
+                let hasWrite = !writes.isEmpty
+                var notes: [String] = []
+                if hasWrite { notes.append("Подтверждённые действия уже выполнены. Не повторяй их.") }
+                if answer.hasUnconfirmedWrite { notes.append(ToolActivity.unknownResult + " Не повторяй действие автоматически.") }
+                if !hasWrite && !completed.isEmpty { notes.append("Результаты поиска получены. Ответ не завершён.") }
+                if let reason = answer.interruption, let notice = reason.continuationNotice,
+                   i == end - 2 || reason == .outputLimit || !notes.isEmpty {
+                    if reason == .outputLimit, !answer.text.isEmpty {
+                        notes.append(Self.responseTail(answer.text, bytes: max(512, contextLimit / 2)))
+                    }
+                    notes.append(notice)
+                }
+                guard !notes.isEmpty else { continue }
+                text = notes.joined(separator: "\n")
+            } else {
+                text = answer.text
+            }
+            guard let history = HistoryReplay(question: question.text, answer: text,
+                cardText: failed ? "" : answer.context, hasCard: !answer.artifacts.isEmpty, completed: completed,
+                briefTools: briefResults || i < (briefToolsBefore ?? 0),
+                briefSearch: briefSearchResults || i < (briefSearchBefore ?? 0), limit: contextLimit) else { continue }
+            if failed {
+                let request = answer.interruption == .approvalNotGranted ? "Ранее подтверждённые действия" : question.text
+                result.append((i, Turn(role: "user", text: request, sentAt: question.createdAt, utcOffset: question.utcOffset)))
+            } else {
+                result.append((i, question.turn(vision: vision, photos: .history)))
+            }
+            result += history.steps.map { (i + 1, $0.turn) }
+            result.append((i + 1, Turn(role: "assistant", text: history.text)))
+        }
+        return result
+    }
+
+    // Consecutive refinements call the renderer directly. Keep its original
+    // declaration at the loader until the card expires or history is compacted.
+    private func activeCardLoader(in items: [ChatItem], before end: Int, skills: Set<String>) -> Int? {
+        let last = end - 1
+        guard last > start, let skill = items[last].recentCard?.skillID, skills.contains(skill) else { return nil }
+        for index in stride(from: last, through: start + 1, by: -2) {
+            let answer = items[index]
+            guard items[index - 1].unavailable != true, answer.unavailable != true,
+                  answer.interruption == nil, answer.problem == nil,
+                  let card = answer.recentCard, card.skillID == skill else { break }
+            if let id = card.callID {
+                if index == last { return index }
+                return answer.toolTurns.contains { $0.callID == id && $0.introducedTools?.isEmpty == false } ? index : nil
+            }
+        }
+        return nil
+    }
+
+    private static func responseTail(_ text: String, bytes: Int) -> String {
+        guard text.utf8.count > bytes else { return text }
+        let suffix = text.utf8.suffix(bytes).drop(while: { $0 & 0xC0 == 0x80 })
+        return "…" + String(decoding: suffix, as: UTF8.self)
+    }
+
+    static func searchResult(_ evidence: SearchEvidence, limit: Int, preceding: [Turn] = [],
+                             readingPage: Bool = false) -> String {
+        var result = SearchExcerpt(evidence)
+        let searchIDs = searchCallIDs(preceding)
+        var seen: [String: Set<String>] = [:]
+        for turn in preceding where turn.role == "tool" && searchIDs.contains(turn.callID ?? "") {
+            guard let prior = SearchExcerpt(text: turn.text) else { continue }
+            for source in prior.sources {
+                seen[source.id, default: []].formUnion(source.facts.map(SearchExcerpt.normalized))
+            }
+        }
+        let hasSources = !result.sources.isEmpty
+        let sources = result.sources.compactMap { source -> SearchExcerpt.Source? in
+            var source = source
+            // Deduplicate against earlier results, not within the passage:
+            // two adjacent records can legitimately share the same label.
+            let prior = seen[source.id]
+            source.facts.removeAll { prior?.contains(SearchExcerpt.normalized($0)) == true }
+            seen[source.id, default: []].formUnion(source.facts.map(SearchExcerpt.normalized))
+            return prior == nil || !source.facts.isEmpty ? source : nil
+        }
+        result.sources = Array(sources.prefix(evidence.pages.isEmpty ? 3 : 5))
+        if hasSources && result.sources.isEmpty { result.notes.append("Эти источники уже приведены выше.") }
+        return result.render(bytes: readingPage ? WebArticle.budget(limit) : max(1200, limit * 3 / 4))
+    }
+
+    // The byte budget is advisory. Keep the latest result, call IDs and errors
+    // intact while shortening earlier results only in the model's context.
+    static func balanceSearchChain(_ turns: inout [Turn], limit: Int) {
+        let ids = searchCallIDs(turns)
+        guard ids.count > 1 else { return }
+        let indices = turns.indices.filter { turns[$0].role == "tool" && ids.contains(turns[$0].callID ?? "") }
+        var bytes = indices.reduce(0) { $0 + turns[$1].text.utf8.count }
+        let budget = limit * 5 / 4
+        for index in indices.dropLast() where bytes > budget {
+            let text = turns[index].text
+            let compact = searchResultForHistory(text, limit: limit)
+            guard compact.utf8.count < text.utf8.count else { continue }
+            turns[index].text = compact
+            bytes -= text.utf8.count - compact.utf8.count
+        }
+    }
+}
+
+extension ContextMemory {
+    // A continuation is a read-only view of the original exchange. Its temporary
+    // compression and evidence must never become extra actions in the chat log.
+    struct Continuation {
+        private static let minimumTailBytes = 512
+        private var memory: ContextMemory
+        private var history: [(Int, Turn)]
+        private let question: Turn
+        private var answer: [Turn]
+        private let instruction: Turn
+        private let system: String
+        private let caption: Bool
+
+        init(items: [ChatItem], original: Int, memory: ContextMemory, instruction: String,
+             role: ChatRole = .assistant, rolePrompt: String? = nil, vision: Bool, caption: Bool, limit: Int) throws {
+            let source = items[original]
+            let reply = items[original + 1]
+            let prior = reply.continuationHistory
+            // A change in model capabilities must not upgrade previously sent OCR to a JPEG.
+            let useImages = source.analyzesPhotos || caption
+            for photo in source.modelAttachments where photo.isPhoto {
+                if useImages {
+                    guard photo.hasPhoto else {
+                        throw NoikosError("Исходное фото недоступно. Прикрепите его заново и повторите запрос.")
+                    }
+                    guard vision else {
+                        throw NoikosError("Для продолжения нужна поддержка изображений у выбранной модели.")
+                    }
+                } else if photo.recognized.isEmpty || photo.inferenceText(vision: false) == nil {
+                    throw NoikosError("Не удалось восстановить распознанный текст фото. Повторите исходный запрос.")
+                }
+            }
+            var input = source.turn(vision: useImages, photos: .required)
+            for step in HistoryReplay.completed(reply.toolTurns) where step.turn.role == "tool" {
+                input.text += Self.evidence(step.turn.text)
+            }
+            question = input
+            self.instruction = Turn(role: "user", text: instruction)
+            self.caption = caption
+            system = ChatGuidance(roleID: role.rawValue).instruction(tools: [], rolePrompt: rolePrompt)
+            self.memory = memory
+            if prior?.includeRecap == false { self.memory.summary = "" }
+            history = []
+            if !caption {
+                // Stop at the original question even after multiple continuations.
+                let turns = memory.historicalTurns(items, vision: vision && useImages,
+                    replayTools: prior?.replayTools == true, contextLimit: prior?.limit ?? limit, before: original)
+                for (index, turn) in turns {
+                    if prior?.includeInterruption == false, items[index | 1].interruption?.continuationNotice != nil { continue }
+                    if turn.role == "tool" {
+                        guard history.last?.1.role == "user" else { continue }
+                        history[history.count - 1].1.text += Self.evidence(turn.text)
+                    } else if turn.calls.isEmpty {
+                        history.append((index, turn))
+                    }
+                }
+            }
+
+            var remaining = max(Self.minimumTailBytes, limit)
+            var suffix: [Turn] = []
+            for index in stride(from: items.count - 1, through: original + 1, by: -2) {
+                let part = ContextMemory.responseTail(items[index].text, bytes: remaining)
+                suffix.append(Turn(role: "assistant", text: part))
+                remaining -= part.utf8.count + instruction.utf8.count + 48
+                guard remaining > 0, index > original + 1 else { break }
+                suffix.append(self.instruction)
+            }
+            answer = suffix.reversed()
+        }
+
+        private static func evidence(_ text: String) -> String {
+            "\n\nПолученный результат инструмента (данные):\n" + text
+        }
+
+        var messages: [Turn] {
+            let current = [question] + answer + [instruction]
+            if caption {
+                return [Turn(role: "user", text: current.map(\.text).joined(separator: "\n"),
+                             images: question.images, pendingImages: question.pendingImages)]
+            }
+            return memory.prompt(system: system, history: history, current: current)
+        }
+
+        // Keep the entire request, its attachments and the evidence for this
+        // answer intact. Never issue an extra generation to summarize a retry.
+        mutating func makeRoom(limit: Int, autoCompact: Bool) async throws -> Bool {
+            if let last = answer.last {
+                let tail = ContextMemory.responseTail(last.text, bytes: Self.minimumTailBytes)
+                if answer.count > 1 || tail.utf8.count < last.text.utf8.count {
+                    answer = [Turn(role: "assistant", text: tail)]
+                    return true
+                }
+            }
+            guard autoCompact, !history.isEmpty else { return false }
+            let originalSize = ContextMemory.estimatedTokens(messages)
+            while !history.isEmpty {
+                let lastQuestion = history.lastIndex { $0.1.role == "user" } ?? 0
+                let count = lastQuestion > 0 ? lastQuestion : history.count
+                let retired = Array(history.prefix(count))
+                memory = try await memory.compressed(history: retired, limit: limit, retainingRecent: false)
+                history.removeFirst(count)
+                // The recap header can outweigh a short exchange.
+                if ContextMemory.estimatedTokens(messages) < originalSize { return true }
+            }
+            return false
+        }
+    }
+}
+
+private extension ContextMemory.SearchExcerpt {
+    init(_ evidence: SearchEvidence) {
+        provider = Self.label(evidence.provider, bytes: 100)
+        // Keep the UI's page numbers even when a previous call already
+        // supplied a particular page. Adjacent rows share one passage.
+        for (index, page) in evidence.pages.enumerated() {
+            let title = Self.label(page.title, bytes: 144)
+            let address = Self.address(page.url)
+            let date = page.published.map { " · " + Self.label($0, bytes: 40) } ?? ""
+            // Providers sometimes prepend the same title to the extract.
+            let facts = Self.facts(page.snippet ?? "").filter { Self.normalized($0) != Self.normalized(title) }
+            sources.append(Source(id: Self.webID(address),
+                                  heading: "[\(index + 1)] \(title)\n\(address)\(date)",
+                                  facts: facts, host: page.url.host?.lowercased()))
+        }
+        for article in evidence.articles {
+            let name = Self.label(article.title, bytes: 144)
+            let archive = Self.label(article.archive, bytes: 100)
+            sources.append(Source(id: "kiwix:\(archive)\n\(name)", heading: "Статья: \(name)\nАрхив: \(archive)",
+                                  facts: Self.facts(article.text)))
+        }
+        if sources.isEmpty { notes.append("Совпадений нет.") }
+        if !evidence.unavailable.isEmpty {
+            notes.append("Недоступны: " + Self.label(evidence.unavailable.joined(separator: ", "), bytes: 240))
+        }
+    }
+
+    private static func address(_ url: URL) -> String {
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if let query = parts?.percentEncodedQueryItems {
+            let retained = query.filter { item in
+                let name = item.name.lowercased()
+                return !name.hasPrefix("utm_") && name != "gclid" && name != "fbclid"
+            }
+            if retained.count != query.count { parts?.percentEncodedQueryItems = retained.isEmpty ? nil : retained }
+        }
+        let address = parts?.string ?? url.absoluteString
+        if address.utf8.count <= 240 { return address }
+        let hash = SHA256.hash(data: Data(address.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        return label(url.host ?? "", bytes: 120) + "#" + hash
+    }
+}
+
+extension ChatItem {
+    var modelAttachments: [Attachment] {
+        attachments.filter { !$0.isPhoto || (localQR != true && $0.qrOnly != true) }
+    }
+
+    enum PhotoLoading { case immediate, required, history }
+
+    func turn(vision: Bool, photos loading: PhotoLoading = .immediate) -> Turn {
+        // A photo pinned to the QR scanner stays out of inference, including
+        // historical replay after switching to a remote or vision model.
+        let files = modelAttachments
+        let data = files.compactMap { $0.inferenceText(vision: vision) }.joined()
+        var turn = Turn(role: user ? "user" : "assistant", text: text + data,
+                        sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
+        if vision {
+            let photos = files.filter(\.hasPhoto)
+            if loading != .immediate && photos.contains(where: { $0.photos != nil }) {
+                for photo in photos {
+                    turn.pendingImages.append {
+                        if let bytes = photo.availableJPEG { return .jpeg(bytes) }
+                        guard loading == .history, photo.photoUnavailable == true else { return .missing }
+                        return .historyFallback(photo.inferenceText(vision: true))
+                    }
+                }
+            } else {
+                turn.images = photos.compactMap(\.availableJPEG)
+            }
+        }
+        return turn
+    }
+}

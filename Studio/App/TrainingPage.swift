@@ -302,7 +302,7 @@ struct TrainingPage: View {
             if let model = state.trainingModel,
                settings.projections != [model.defaultTrainingProjection] ||
                settings.blocks > (model.supportsLegacyTwoBlocks ? 2 : 1) {
-                Text("Для этой LoRA на iPhone нужна сборка SuperGem 31 или новее.").muted()
+                Text("Для этой LoRA на iPhone нужна сборка Noikos 31 или новее.").muted()
             }
         }
     }

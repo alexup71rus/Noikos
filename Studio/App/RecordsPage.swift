@@ -29,7 +29,7 @@ struct RecordsPage: View {
             Divider()
             if state.isStarter(current) {
                 EmptyPanel("rectangle.stack.badge.plus", "Добавьте первые примеры",
-                           "Подключите iPhone кабелем и дождитесь ответа SuperGem или перетащите сюда файл с диалогами.") {
+                           "Подключите iPhone кабелем и дождитесь ответа Noikos или перетащите сюда файл с диалогами.") {
                     Button("Открыть файл…") { state.acceptFiles(openRecords()) }.controlSize(.large)
                     Button { state.sheet = .phoneImport } label: {
                         Label("Забрать чат с iPhone", systemImage: "iphone")

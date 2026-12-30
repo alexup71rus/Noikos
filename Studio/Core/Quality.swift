@@ -199,24 +199,24 @@ struct QualityTurnResult {
     static func checkCalls(_ calls: [ToolCall], tools: [ToolSpec]) throws {
         guard calls.count <= LocalOutput.maximumCalls else { throw LocalEngineError.invalidToolCall }
         guard calls.filter({ $0.name == SkillCatalogSpecs.creation.name }).count <= 1 else {
-            throw SuperGemError("В одном ответе можно подготовить один черновик навыка.")
+            throw NoikosError("В одном ответе можно подготовить один черновик навыка.")
         }
         for call in calls {
             guard let tool = tools.first(where: { $0.name == call.name }) else {
                 throw LocalEngineError.unavailableTool(call.name, tools: tools)
             }
             guard call.arguments.keys.allSatisfy(StudioJSON.validName) else {
-                throw SuperGemError("Проверьте имена аргументов функции \(call.name).")
+                throw NoikosError("Проверьте имена аргументов функции \(call.name).")
             }
             try SkillSchema.validate(call.arguments, against: tool.schema, path: call.name)
             for key in tool.schema["required"] as? [String] ?? [] {
                 if let value = call.arguments[key] as? String, value.clean.isEmpty {
-                    throw SuperGemError("Заполните поле «\(key)» у функции \(call.name).")
+                    throw NoikosError("Заполните поле «\(key)» у функции \(call.name).")
                 }
             }
         }
         guard let counts = signatures(calls), counts.values.allSatisfy({ $0 == 1 }) else {
-            throw SuperGemError("В одном ответе есть повторный вызов функции с теми же аргументами.")
+            throw NoikosError("В одном ответе есть повторный вызов функции с теми же аргументами.")
         }
     }
 

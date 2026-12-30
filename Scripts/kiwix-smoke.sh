@@ -24,8 +24,8 @@ slice=Vendor/CoreKiwix.xcframework/macos-arm64_x86_64
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 xcrun --sdk macosx clang++ -c -std=c++17 -fobjc-arc -Wall -Wextra \
     -I "$slice/Headers" -I "$sdk/usr/include/libxml2" \
-    SuperGem/Kiwix/ZIMBridge.mm -o "$fixtures/ZIMBridge.o"
-xcrun --sdk macosx swiftc -import-objc-header SuperGem/Kiwix/ZIMBridge.h \
-    SuperGem/Kiwix/ZIMReader.swift Tests/KiwixSmoke.swift "$fixtures/ZIMBridge.o" \
+    Noikos/Kiwix/ZIMBridge.mm -o "$fixtures/ZIMBridge.o"
+xcrun --sdk macosx swiftc -import-objc-header Noikos/Kiwix/ZIMBridge.h \
+    Noikos/Kiwix/ZIMReader.swift Tests/KiwixSmoke.swift "$fixtures/ZIMBridge.o" \
     "$slice/merged.a" -lc++ -lxml2 -o "$fixtures/kiwix-smoke"
 "$fixtures/kiwix-smoke" "$fixtures" "$@"

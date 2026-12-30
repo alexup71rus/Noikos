@@ -1,17 +1,19 @@
-[SuperGem](../README.md) / [Руководство](README.md)
+[Noikos](../README.md) / [Руководство](README.md)
 
 # Сборка и установка
 
 ## На iPhone
 
-Для сборки нужны macOS, Xcode и iPhone с iOS 18 или новее. Из корня проекта выполните `Scripts/bootstrap.sh`, затем откройте `SuperGem.xcodeproj`. Скрипт скачивает закреплённые версии llama.cpp, [LiteRT-LM 0.20.1](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1) и CoreKiwix и проверяет SHA-256. Xcode получает ZIPFoundation через Swift Package Manager.
+Для сборки нужны macOS, Xcode и iPhone с iOS 18 или новее. Из корня проекта выполните `Scripts/bootstrap.sh`, затем откройте `Noikos.xcodeproj`. Скрипт скачивает закреплённые версии llama.cpp, [LiteRT-LM 0.20.1](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1) и CoreKiwix и проверяет SHA-256. Xcode получает ZIPFoundation через Swift Package Manager.
 
 Для установки на свой iPhone задайте команду подписи Apple и уникальный Bundle ID в Xcode или создайте рядом с `Signing.xcconfig` файл `Signing.local.xcconfig`. Git игнорирует локальный файл. Замените оба значения своими.
 
 ```xcconfig
 DEVELOPMENT_TEAM = YOURTEAMID
-SUPERGEM_BUNDLE_ID = com.example.supergem
+NOIKOS_BUNDLE_ID = com.example.noikos
 ```
+
+При обновлении оставьте прежние команду подписи и Bundle ID. Значение по умолчанию `com.khodyrev.supergem` сохраняет доступ к контейнеру, Связке ключей и фоновым загрузкам Kiwix. Существующий `Signing.local.xcconfig` с `SUPERGEM_BUNDLE_ID` продолжает работать. При наличии обеих настроек приоритет у `NOIKOS_BUNDLE_ID`.
 
 ## На симуляторе
 
@@ -43,7 +45,7 @@ Scripts/quality.sh --compare .build/before.json .build/after.json
 
 #### Как читать результаты
 
-В [сценариях с инструментами](../Tests/Quality/ToolDialogues.swift) и [сценариях с историей](../Tests/Quality/HistoryDialogues.swift) заданы предыдущие реплики, доступные инструменты и ожидаемые действия. Используются инструкции SuperGem, схемы инструментов и алгоритм сжатия истории. Текущее время в каждом сценарии зафиксировано на 30 декабря 2026 года, 23:55 UTC+05:00. Эталоны и правила оценки остаются на Mac. Модель получает синтетический результат только после совпадения имени инструмента и аргументов. Доступа к файлам пользователя, напоминаниям и внешним сервисам инструментов нет.
+В [сценариях с инструментами](../Tests/Quality/ToolDialogues.swift) и [сценариях с историей](../Tests/Quality/HistoryDialogues.swift) заданы предыдущие реплики, доступные инструменты и ожидаемые действия. Используются инструкции Noikos, схемы инструментов и алгоритм сжатия истории. Текущее время в каждом сценарии зафиксировано на 30 декабря 2026 года, 23:55 UTC+05:00. Эталоны и правила оценки остаются на Mac. Модель получает синтетический результат только после совпадения имени инструмента и аргументов. Доступа к файлам пользователя, напоминаниям и внешним сервисам инструментов нет.
 
 - Успех требует правильной последовательности вызовов и прохождения всех проверок ответа. Точность выбора и точность аргументов считаются по ожидаемым шагам. Лишние вызовы и случаи, где следовало обойтись без инструментов, учитываются отдельно.
 - При неожиданном вызове проверка диалога останавливается. В JSON остаются фактические аргументы. Удастся ли модели исправить ошибку на следующем шаге, этот сценарий не показывает.
@@ -55,13 +57,13 @@ Scripts/quality.sh --compare .build/before.json .build/after.json
 
 Обычный прогон в Xcode через **Product → Test** работает на чистом симуляторе. Устанавливать модели, адаптеры и архивы Kiwix для него не нужно.
 
-Для отдельной проверки на устройстве выберите один метод из [IntegrationTests.swift](../Tests/IntegrationTests.swift). Укажите идентификатор устройства, включите `SUPERGEM_INTEGRATION` и передайте имя метода через `-only-testing`. Если нужных файлов нет, выбранный тест завершится с ошибкой.
+Для отдельной проверки на устройстве выберите один метод из [IntegrationTests.swift](../Tests/IntegrationTests.swift). Укажите идентификатор устройства, включите `NOIKOS_INTEGRATION` и передайте имя метода через `-only-testing`. Если нужных файлов нет, выбранный тест завершится с ошибкой.
 
 ```sh
-xcodebuild test -project SuperGem.xcodeproj -scheme SuperGem -configuration Debug \
+xcodebuild test -project Noikos.xcodeproj -scheme Noikos -configuration Debug \
   -destination "platform=iOS,id=$DEVICE_ID" \
-  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) SUPERGEM_INTEGRATION' \
-  -only-testing:SuperGemTests/IntegrationTests/testQwenReusesPrefixAfterToolExchange
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) NOIKOS_INTEGRATION' \
+  -only-testing:NoikosTests/IntegrationTests/testQwenReusesPrefixAfterToolExchange
 ```
 
 | Сценарий | Что подготовить в тестовой установке |
@@ -79,7 +81,7 @@ data=$(xcrun simctl get_app_container "$SIMULATOR_ID" "$BUNDLE_ID" data) &&
   cp .build/kiwix-smoke/climate.zim "$data/Library/Caches/climate.zim"
 ```
 
-В команде `xcodebuild` укажите `-destination "platform=iOS Simulator,id=$SIMULATOR_ID"` и `-only-testing:SuperGemTests/IntegrationTests/testKiwixImportSearchAndQuiz`.
+В команде `xcodebuild` укажите `-destination "platform=iOS Simulator,id=$SIMULATOR_ID"` и `-only-testing:NoikosTests/IntegrationTests/testKiwixImportSearchAndQuiz`.
 
 ### Дополнительные проверки на Mac
 
@@ -90,6 +92,6 @@ data=$(xcrun simctl get_app_container "$SIMULATOR_ID" "$BUNDLE_ID" data) &&
 
 ## Лицензия
 
-Код SuperGem распространяется по [лицензии MIT](../LICENSE). Если вы распространяете форк, копию или существенную часть проекта, сохраните текст лицензии и уведомление об авторстве `alexup71rus`.
+Код Noikos распространяется по [лицензии MIT](../LICENSE). Если вы распространяете форк, копию или существенную часть проекта, сохраните текст лицензии и уведомление об авторстве `alexup71rus`.
 
-Зависимости, модели и архивы Kiwix имеют собственные лицензии. Условия библиотек собраны в [SuperGem/Licenses](../SuperGem/Licenses). [Шаблон Google для Gemma 4 E2B и E4B](../SuperGem/Engines/Gemma4Template/README.md) и его лицензия Apache 2.0 входят в ресурсы приложения. Перед распространением собранного приложения проверьте требования GPL для [компонентов CoreKiwix](../SuperGem/Licenses/CoreKiwix.txt).
+Зависимости, модели и архивы Kiwix имеют собственные лицензии. Условия библиотек собраны в [Noikos/Licenses](../Noikos/Licenses). [Шаблон Google для Gemma 4 E2B и E4B](../Noikos/Engines/Gemma4Template/README.md) и его лицензия Apache 2.0 входят в ресурсы приложения. Перед распространением собранного приложения проверьте требования GPL для [компонентов CoreKiwix](../Noikos/Licenses/CoreKiwix.txt).

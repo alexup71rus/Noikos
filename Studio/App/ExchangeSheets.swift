@@ -120,7 +120,7 @@ struct TemplateSheet: View {
                 copyText(text)
                 copied = true
                 Task { try? await Task.sleep(for: .seconds(2)); copied = false }
-            } else if try saveFile(Data(text.utf8), named: forModel ? "Инструменты SuperGem.txt" : "Примеры SuperGem.txt") { dismiss() }
+            } else if try saveFile(Data(text.utf8), named: forModel ? "Инструменты Noikos.txt" : "Примеры Noikos.txt") { dismiss() }
         } catch { self.error = error.localizedDescription }
     }
 }
@@ -305,7 +305,7 @@ struct InputSheet: View {
         work = Task {
             let parser = Task.detached(priority: .userInitiated) { () throws -> [StudioRecord] in
                 if files.isEmpty {
-                    guard input.utf8.count <= 64 * 1_048_576 else { throw SuperGemError("Добавляйте текст частями до 64 МБ.") }
+                    guard input.utf8.count <= 64 * 1_048_576 else { throw NoikosError("Добавляйте текст частями до 64 МБ.") }
                     return StudioExchange.imported(input, catalog: tools, focus: tool)
                 }
                 var records = [StudioRecord]()
@@ -314,7 +314,7 @@ struct InputSheet: View {
                     try Task.checkCancellation()
                     let raw = try StudioExchange.load(url)
                     bytes += raw.utf8.count
-                    guard bytes <= 64 * 1_048_576 else { throw SuperGemError("Добавляйте файлы частями до 64 МБ.") }
+                    guard bytes <= 64 * 1_048_576 else { throw NoikosError("Добавляйте файлы частями до 64 МБ.") }
                     records += StudioExchange.imported(raw, catalog: tools, focus: tool, origin: url.lastPathComponent)
                 }
                 return records
@@ -323,7 +323,7 @@ struct InputSheet: View {
             do {
                 let examples = try await withTaskCancellationHandler(operation: { try await parser.value }, onCancel: { parser.cancel() })
                 try Task.checkCancellation()
-                guard !examples.isEmpty else { throw SuperGemError("Нет примеров. Заполните поля или выберите другой файл.") }
+                guard !examples.isEmpty else { throw NoikosError("Нет примеров. Заполните поля или выберите другой файл.") }
                 limit = examples.count
                 parsed = examples
             } catch { self.error = error.localizedDescription }

@@ -80,7 +80,7 @@ struct AdaptersPage: View {
     private func reveal(_ item: AdapterVersion) {
         state.attempt {
             let url = try state.database().adapter(item.id)
-            guard FileManager.default.fileExists(atPath: url.path) else { throw SuperGemError("Файл адаптера был перемещён или удалён.") }
+            guard FileManager.default.fileExists(atPath: url.path) else { throw NoikosError("Файл адаптера был перемещён или удалён.") }
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
     }
@@ -369,11 +369,11 @@ private struct VersionDetail: View {
             let scale = Float(state.probe.scale)
             if state.probe.rowID != nil {
                 guard let target = comparisonTarget else {
-                    throw SuperGemError("Для сравнения выберите доступный ответ с полной историей.")
+                    throw NoikosError("Для сравнения выберите доступный ответ с полной историей.")
                 }
                 trial = try target.dialog.trial(before: target.index, adapter: url, scale: scale)
             } else {
-                guard !state.probe.text.clean.isEmpty else { throw SuperGemError("Укажите запрос или выберите ответ для сравнения.") }
+                guard !state.probe.text.clean.isEmpty else { throw NoikosError("Укажите запрос или выберите ответ для сравнения.") }
                 let tools = state.catalog.filter { state.probe.tools.contains($0.name) }
                 let system = try ChatGuidance().instruction(tools: tools.map { try $0.spec() })
                 trial = Trial(messages: [.init(role: .system, text: system),

@@ -22,11 +22,11 @@ import Foundation
             let target = try prompt.trainingCompletion(assistant)
             let textTarget = try prompt.trainingCompletion(Turn(role: "assistant", text: text))
             guard prefix.hasSuffix(format.prefixEnd), target == format.toolTarget, textTarget == text + format.textEnd else {
-                throw SuperGemError("Wrong thinking-off training format for \(format.family.rawValue)")
+                throw NoikosError("Wrong thinking-off training format for \(format.family.rawValue)")
             }
             if format.family == .gemma4 {
                 let history = try prompt.render(system: [], conversation: [user, assistant], tools: [tool])
-                guard history == prefix + target else { throw SuperGemError("Gemma 4 target differs from conversation format") }
+                guard history == prefix + target else { throw NoikosError("Gemma 4 target differs from conversation format") }
             }
             if format.family == .lfm3 || format.family == .qwen35 {
                 let value = "  ключ\n параметр  "
@@ -35,7 +35,7 @@ import Foundation
                 var decoder = LocalOutput(prompt: prompt, tools: [tool])
                 for byte in body.utf8 { try decoder.append([byte]) { _ in } }
                 guard try decoder.finish(emit: { _ in }).calls.first?.arguments["key"] as? String == value else {
-                    throw SuperGemError("XML tool argument lost whitespace")
+                    throw NoikosError("XML tool argument lost whitespace")
                 }
             }
             var output = LocalOutput(prompt: prompt, tools: [tool])
@@ -44,7 +44,7 @@ import Foundation
             guard output.stopped, reply.text.trimmingCharacters(in: .whitespacesAndNewlines) == text,
                   reply.calls.count == 1, reply.calls.first?.name == tool.name,
                   reply.calls.first?.arguments["key"] as? String == "A" else {
-                throw SuperGemError("Wrong parsed training completion for \(format.family.rawValue)")
+                throw NoikosError("Wrong parsed training completion for \(format.family.rawValue)")
             }
         }
     }
@@ -56,7 +56,7 @@ import Foundation
             do {
                 try connection.start(job) { event in
                     switch event {
-                    case .failed(let reason): pending.resume(throwing: SuperGemError(reason))
+                    case .failed(let reason): pending.resume(throwing: NoikosError(reason))
                     case .done: pending.resume(returning: events)
                     case .progress(let message, _): print(message)
                     case .token: break
@@ -72,12 +72,12 @@ import Foundation
         let probe = UUID().uuidString
         let obj = ["prompt": probe, "completion": UUID().uuidString]
         let sourceText = try StudioJSON.encode(obj)
-        guard var row = WireFormat.parse(sourceText).first, row.suitable else { throw SuperGemError("Invalid input row") }
+        guard var row = WireFormat.parse(sourceText).first, row.suitable else { throw NoikosError("Invalid input row") }
         // Exercise the same edit/serialize/load path with opaque local test tokens.
         row.messages[0].text = UUID().uuidString
         let bytes = try WireFormat.jsonl([row])
         let source = WireFormat.parse(String(decoding: bytes, as: UTF8.self))
-        guard source.count == 1, source.first?.title == row.title else { throw SuperGemError("Lost edits") }
+        guard source.count == 1, source.first?.title == row.title else { throw NoikosError("Lost edits") }
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gguf")
         defer { try? FileManager.default.removeItem(at: path) }
         let validation = StudioRecord(messages: [.init(role: .user, text: UUID().uuidString),
@@ -87,18 +87,18 @@ import Foundation
         guard case let .trained(s)? = finished.last, s.steps > 0,
               let selected = s.selectedEpoch, let scores = s.validationPerEpoch, scores.count == 2,
               s.validationBefore?.isFinite == true, scores.indices.contains(selected - 1),
-              scores[selected - 1] == scores.min() else { throw SuperGemError("Missing or incorrect epoch selection") }
+              scores[selected - 1] == scores.min() else { throw NoikosError("Missing or incorrect epoch selection") }
         let query = Trial(messages: [.init(role: .user, text: probe)], tools: [], adapter: path, scale: 1)
         let answers = try await runJob(.compare(base, query))
         guard case .comparison(false, _)? = answers.first, case .comparison(true, _)? = answers.last else {
-            throw SuperGemError("Comparison failed")
+            throw NoikosError("Comparison failed")
         }
         let holdout = StudioRecord(messages: [.init(role: .user, text: probe), .init(role: .assistant, text: UUID().uuidString)])
         let reports = try await runJob(.evaluate(model: base, adapter: path, records: [holdout]))
         guard case let .evaluated(report)? = reports.last, report.records == 1, report.textTurns == 1,
               report.toolScenarios == 0, report.noCallTurns == 1,
               [report.before, report.after].allSatisfy({ $0.validTurns + $0.invalidTurns == 1 && $0.textSimilarity != nil }) else {
-            throw SuperGemError("Missing before/after quality report")
+            throw NoikosError("Missing before/after quality report")
         }
         if let export { try FileManager.default.copyItem(at: path, to: export) }
         print("PASS import -> edit -> JSONL -> training -> compare -> evaluate", s.tokens, s.steps, s.before, s.after)

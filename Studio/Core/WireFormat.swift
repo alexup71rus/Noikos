@@ -41,10 +41,10 @@ enum WireFormat {
     static func tools(from array: [Object]) throws -> [StudioTool] {
         try array.map {
             let item = $0["function"] as? Object ?? $0
-            guard let name = item["name"] as? String else { throw SuperGemError("У функции отсутствует имя.") }
+            guard let name = item["name"] as? String else { throw NoikosError("У функции отсутствует имя.") }
             let parameters: Object
             if let raw = item["parameters"] ?? item["schema"] {
-                guard let object = raw as? Object else { throw SuperGemError("Проверьте схему функции \(name).") }
+                guard let object = raw as? Object else { throw NoikosError("Проверьте схему функции \(name).") }
                 parameters = object
             } else { parameters = ["type": "object", "properties": Object()] }
             return try StudioTool(name: name, summary: item["description"] as? String ?? "",
@@ -59,7 +59,7 @@ enum WireFormat {
         let rows: [Object]
         if let list = value as? [Object] ?? (value as? Object)?["tools"] as? [Object] { rows = list }
         else if let one = value as? Object { rows = [one] }
-        else { throw SuperGemError("Нужно описание функции или массив описаний.") }
+        else { throw NoikosError("Нужно описание функции или массив описаний.") }
         let result = try tools(from: rows)
         _ = try StudioRecord.blank(tools: result).checkedTools()
         return result
@@ -81,6 +81,7 @@ enum WireFormat {
                     object["utc_offset_seconds"] = m.utcOffset ?? TimeZone.current.secondsFromGMT(for: date)
                 }
             }
+            // These extension keys are part of the interchange format read by older versions.
             if let card = m.cardFallback { object["supergem_card_fallback"] = card.rawValue }
             if let generation = m.generation {
                 object["supergem_generation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(generation))
@@ -124,14 +125,14 @@ enum WireFormat {
     static func decode(_ value: Object, defaults: [StudioTool], origin: String?, catalog: [String: StudioTool] = [:]) throws -> StudioRecord {
         var schemas = defaults
         if let defined = value["tools"] {
-            guard let items = defined as? [Object] else { throw SuperGemError("Поле tools должно содержать массив функций.") }
+            guard let items = defined as? [Object] else { throw NoikosError("Поле tools должно содержать массив функций.") }
             schemas = try tools(from: items)
         }
         if let raw = value["available_tools"] {
-            guard let names = raw as? [String] else { throw SuperGemError("В available_tools нужен массив имён функций.") }
+            guard let names = raw as? [String] else { throw NoikosError("В available_tools нужен массив имён функций.") }
             var included = Set(schemas.map(\.name))
             for name in names where included.insert(name).inserted {
-                guard let tool = catalog[name] else { throw SuperGemError("В каталоге нет функции \(name).") }
+                guard let tool = catalog[name] else { throw NoikosError("В каталоге нет функции \(name).") }
                 schemas.append(tool)
             }
         }
@@ -142,57 +143,57 @@ enum WireFormat {
                   let a = (value["assistant"] ?? value["completion"] ?? value["output"] ?? value["answer"] ?? value["response"]) as? String {
             data = [["role": "user", "content": p], ["role": "assistant", "content": a]]
         } else {
-            throw SuperGemError("Нужно поле messages или пара prompt и completion.")
+            throw NoikosError("Нужно поле messages или пара prompt и completion.")
         }
         var pending: [String] = []
         var row = StudioRecord(messages: [], tools: schemas, origin: origin)
         for msg in data {
             guard let role = (msg["role"] as? String).flatMap(MessageRole.init) else {
-                throw SuperGemError("Допустимые роли — system, user, assistant и tool.")
+                throw NoikosError("Допустимые роли — system, user, assistant и tool.")
             }
             let content = msg["content"] ?? msg["text"]
             var text = ""
             if let s = content as? String { text = s }
             else if let content, !(content is NSNull) {
-                guard role == .tool else { throw SuperGemError("Для текста нужно строковое поле content.") }
+                guard role == .tool else { throw NoikosError("Для текста нужно строковое поле content.") }
                 text = try StudioJSON.encode(content)
             }
             var message = StudioMessage(role: role, text: text)
-            if let raw = msg["supergem_card_fallback"] as? String, role == .tool {
+            if let raw = (msg["supergem_card_fallback"] ?? msg["noikos_card_fallback"]) as? String, role == .tool {
                 message.cardFallback = StudioMessage.CardFallback(rawValue: raw)
             }
-            if let raw = msg["supergem_generation"] {
-                guard role == .assistant, let obj = raw as? Object else { throw SuperGemError("Проверьте параметры шага SuperGem.") }
+            if let raw = msg["supergem_generation"] ?? msg["noikos_generation"] {
+                guard role == .assistant, let obj = raw as? Object else { throw NoikosError("Проверьте параметры шага Noikos.") }
                 message.generation = try JSONDecoder().decode(ChatGeneration.self, from: JSONSerialization.data(withJSONObject: obj))
                 message.generation?.fingerprint = nil
             }
-            if let raw = msg["supergem_guidance"] {
-                guard role == .assistant, let obj = raw as? Object else { throw SuperGemError("Проверьте контекст ответа SuperGem.") }
+            if let raw = msg["supergem_guidance"] ?? msg["noikos_guidance"] {
+                guard role == .assistant, let obj = raw as? Object else { throw NoikosError("Проверьте контекст ответа Noikos.") }
                 message.guidance = try JSONDecoder().decode(ChatGuidance.self, from: JSONSerialization.data(withJSONObject: obj))
             }
             if let raw = msg["utc_offset_seconds"] {
                 guard role == .user, let offset = raw as? Int, (-64800...64800).contains(offset) else {
-                    throw SuperGemError("Проверьте часовой пояс запроса.")
+                    throw NoikosError("Проверьте часовой пояс запроса.")
                 }
                 message.utcOffset = offset
             }
             if let raw = msg["available_tools"] {
                 guard role == .assistant, let names = raw as? [String] else {
-                    throw SuperGemError("В available_tools ответа нужен массив имён функций.")
+                    throw NoikosError("В available_tools ответа нужен массив имён функций.")
                 }
                 message.availableTools = names
             }
             if let raw = msg["sent_at"] as? String {
-                guard let timestamp = parseTimestamp(raw) else { throw SuperGemError("Проверьте sent_at в формате ISO 8601.") }
+                guard let timestamp = parseTimestamp(raw) else { throw NoikosError("Проверьте sent_at в формате ISO 8601.") }
                 message.sentAt = timestamp.date
                 // Studio exports the instant in UTC and stores the original offset separately.
                 if role == .user, message.utcOffset == nil { message.utcOffset = timestamp.utcOffset }
             }
             if let calls = msg["tool_calls"], !(calls is NSNull) {
-                guard let list = calls as? [Object] else { throw SuperGemError("В tool_calls нужен массив вызовов.") }
+                guard let list = calls as? [Object] else { throw NoikosError("В tool_calls нужен массив вызовов.") }
                 message.calls = try list.map {
                     let fn = $0["function"] as? Object ?? $0
-                    guard let name = fn["name"] as? String else { throw SuperGemError("У вызова нет имени.") }
+                    guard let name = fn["name"] as? String else { throw NoikosError("У вызова нет имени.") }
                     let raw = fn["arguments"] ?? Object()
                     let args = try (raw as? String) ?? StudioJSON.encode(raw, pretty: true)
                     let call = StudioCall(id: ($0["id"] as? String) ?? UUID().uuidString, name: name, arguments: args)
@@ -206,7 +207,7 @@ enum WireFormat {
                 message.resultFor = msg["tool_call_id"] as? String ?? (pending.count == 1 ? pending[0] : nil)
                 if let id = message.resultFor { pending.removeAll { $0 == id } }
                 if let raw = msg["introduced_tools"] {
-                    guard let names = raw as? [String] else { throw SuperGemError("В introduced_tools нужен массив имён функций.") }
+                    guard let names = raw as? [String] else { throw NoikosError("В introduced_tools нужен массив имён функций.") }
                     message.introduced = names
                 }
             }
@@ -225,7 +226,7 @@ enum WireFormat {
         }
         func single(_ obj: Any) -> StudioRecord {
             do {
-                guard let row = obj as? Object else { throw SuperGemError("Пример должен быть объектом JSON.") }
+                guard let row = obj as? Object else { throw NoikosError("Пример должен быть объектом JSON.") }
                 return try decode(row, defaults: defaults, origin: origin, catalog: catalog)
             } catch {
                 return draft((try? StudioJSON.encode(obj, pretty: true)) ?? raw, error.localizedDescription)

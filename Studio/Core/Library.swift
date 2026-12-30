@@ -66,6 +66,34 @@ struct LibraryIndex: Codable, Equatable {
             currentModel = models.first(where: { $0.canTrain && $0.available })?.id
         }
     }
+
+    mutating func refreshModels(using paths: StudioModelPaths) {
+        var movedPaths = [String: String]()
+        for i in models.indices {
+            let old = models[i].id
+            models[i].relocate(using: paths)
+            models[i].refreshCapabilities()
+            if old != models[i].id { movedPaths[old] = models[i].id }
+        }
+        if !movedPaths.isEmpty {
+            var unique = [ModelReference]()
+            for model in models {
+                if let i = unique.firstIndex(where: { $0.id == model.id }) {
+                    if model.managed { unique[i] = model }
+                } else {
+                    unique.append(model)
+                }
+            }
+            models = unique
+            if let selected = currentModel, let moved = movedPaths[selected] { currentModel = moved }
+            for i in datasets.indices {
+                if let selected = datasets[i].modelPath, let moved = movedPaths[selected] {
+                    datasets[i].modelPath = moved
+                }
+            }
+        }
+        selectAvailableModel()
+    }
 }
 
 /// One private DB per library. Each edit updates only the changed examples, even in a large dataset.
@@ -75,14 +103,15 @@ final class StudioLibrary {
     private let db: OpaquePointer
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let modelPaths: StudioModelPaths
 
     static var location: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SuperGem Studio", isDirectory: true)
+        StudioStorage.location(in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
     }
 
-    init(root: URL) throws {
+    init(root: URL, modelPaths: StudioModelPaths = StudioModelPaths()) throws {
         self.root = root
+        self.modelPaths = modelPaths
         let manager = FileManager.default
         for dir in [root, root.appendingPathComponent("Adapters", isDirectory: true)] {
             try manager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -91,7 +120,7 @@ final class StudioLibrary {
         var handle: OpaquePointer?
         guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let handle else {
             if let handle { sqlite3_close(handle) }
-            throw SuperGemError("Не удалось открыть локальную библиотеку Studio.")
+            throw NoikosError("Не удалось открыть локальную библиотеку Studio.")
         }
         db = handle
         sqlite3_busy_timeout(db, 3_000)
@@ -108,8 +137,8 @@ final class StudioLibrary {
 
     deinit { sqlite3_close_v2(db) }
 
-    private var error: SuperGemError {
-        SuperGemError("Не удалось прочитать или сохранить библиотеку. \(String(cString: sqlite3_errmsg(db)))")
+    private var error: NoikosError {
+        NoikosError("Не удалось прочитать или сохранить библиотеку. \(String(cString: sqlite3_errmsg(db)))")
     }
 
     private func execute(_ sql: String) throws {
@@ -129,7 +158,7 @@ final class StudioLibrary {
 
     private func write<T: Encodable>(_ value: T, _ statement: OpaquePointer) throws {
         let data = try encoder.encode(value)
-        guard data.count <= StudioWorker.limit else { throw SuperGemError("Размер одной записи превышает 128 МБ.") }
+        guard data.count <= StudioWorker.limit else { throw NoikosError("Размер одной записи превышает 128 МБ.") }
         try data.withUnsafeBytes { bytes in
             guard sqlite3_bind_blob(statement, 1, bytes.baseAddress, Int32(data.count), nil) == SQLITE_OK,
                   sqlite3_step(statement) == SQLITE_DONE, sqlite3_reset(statement) == SQLITE_OK,
@@ -149,10 +178,9 @@ final class StudioLibrary {
         try statement("SELECT body FROM library WHERE id = 1") { result in
             if var index = try read(LibraryIndex.self, result) {
                 guard index.datasets.contains(where: { $0.id == index.active }) else {
-                    throw SuperGemError("Не найден выбранный набор данных. Библиотека сохранена без изменений.")
+                    throw NoikosError("Не найден выбранный набор данных. Библиотека сохранена без изменений.")
                 }
-                for i in index.models.indices { index.models[i].refreshCapabilities() }
-                index.selectAvailableModel()
+                index.refreshModels(using: modelPaths)
                 for i in index.datasets.indices where index.datasets[i].usesSingleBlockDefaults == nil {
                     if index.datasets[i].configuration == TrainingSettings(blocks: 2) {
                         index.datasets[i].configuration.blocks = 1
@@ -162,6 +190,7 @@ final class StudioLibrary {
                 // Old editable datasets inherit new defaults. Preserve the actual
                 // training recipe of adapters written before holdout support.
                 for i in index.versions.indices {
+                    index.versions[i].model.relocate(using: modelPaths)
                     index.versions[i].model.refreshCapabilities()
                     guard index.versions[i].validationCount == nil else { continue }
                     index.versions[i].settings.validationPercent = 0
@@ -172,7 +201,8 @@ final class StudioLibrary {
             // The installer can supply local paths to the project's existing weights on first use.
             if let paths = try? String(contentsOf: root.appendingPathComponent("Models.txt"), encoding: .utf8) {
                 index.addModels(paths.split(whereSeparator: \.isNewline).compactMap {
-                    try? ModelReference(URL(fileURLWithPath: String($0)))
+                    let url = URL(fileURLWithPath: String($0))
+                    return try? ModelReference(modelPaths.relocated(url) ?? url)
                 })
             }
             try save(index)
@@ -275,7 +305,7 @@ final class StudioLibrary {
                     try bind(row.id, stmt, 2)
                     try bind(dataset, stmt, 3)
                     try write(row, stmt)
-                    guard sqlite3_changes(db) == 1 else { throw SuperGemError("Идентификатор примера из другого набора.") }
+                    guard sqlite3_changes(db) == 1 else { throw NoikosError("Идентификатор примера из другого набора.") }
                 }
             }
         }

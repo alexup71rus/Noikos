@@ -1,6 +1,6 @@
 import WebKit
 import XCTest
-@testable import SuperGem
+@testable import Noikos
 
 final class ArtifactTests: XCTestCase {
     @MainActor func testArtifactPagesReuseAndRestoreStateWithinLimit() async throws {
@@ -69,13 +69,15 @@ final class ArtifactTests: XCTestCase {
             """)
     }
 
-    @MainActor private func waitForCard(_ web: WKWebView) async throws {
-        for _ in 0..<150 {
+    @MainActor private func waitForCard(_ web: WKWebView, ready: String = "document.getElementById('entry') !== null") async throws {
+        // Cold simulator WebContent launches can exceed six seconds during a clean build.
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
             if web.isUserInteractionEnabled, !web.isLoading,
-               (try? await web.evaluateJavaScript("document.getElementById('entry') !== null")) as? Bool == true { return }
+               (try? await web.evaluateJavaScript(ready)) as? Bool == true { return }
         }
-        throw SuperGemError("The test card did not load.")
+        throw NoikosError("The test card did not become ready: \(ready)")
     }
 
     @MainActor private func editCard(_ web: WKWebView) async throws -> [String] {
@@ -88,7 +90,7 @@ final class ArtifactTests: XCTestCase {
             actions.postMessage({type:'input', path:[0], value:entry.value, key:''});
             document.getElementById('roll').click();
             actions.postMessage({type:'click', path:[1], value:'', key:''});
-            """, arguments: [:], in: nil, contentWorld: .world(name: "SuperGemArtifactState"))
+            """, arguments: [:], in: nil, contentWorld: .world(name: "NoikosArtifactState"))
         let changed = try await cardState(web)
         XCTAssertEqual(changed.first, "changed")
         XCTAssertFalse(changed.last?.isEmpty ?? true)
@@ -124,7 +126,7 @@ final class ArtifactTests: XCTestCase {
         do {
             _ = try await chat.openCard("recipes")
             XCTFail("Disabled skill was opened")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         XCTAssertEqual(chat.draft, "Сохранить черновик")
         XCTAssertFalse(chat.toolsEnabled)
         XCTAssertTrue(chat.items.isEmpty)
@@ -228,10 +230,7 @@ final class ArtifactTests: XCTestCase {
             let card = try skill.render(["mode": "dice", "count": 12, "sides": sides])
             let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
             web.loadHTMLString(card.html, baseURL: nil)
-            for _ in 0..<150 {
-                try await Task.sleep(for: .milliseconds(40))
-                if !web.isLoading, try await web.evaluateJavaScript("document.querySelectorAll('.die').length") as? Int == 12 { break }
-            }
+            try await waitForCard(web, ready: "document.querySelectorAll('.die').length === 12")
             let query = sides == 6 ? "[...document.querySelectorAll('.pips')].map(e => e.childElementCount)"
                                    : "[...document.querySelectorAll('.die-number')].map(e => Number(e.textContent))"
             let faces = try await web.evaluateJavaScript(query) as? [Int]
@@ -277,11 +276,7 @@ final class ArtifactTests: XCTestCase {
         func open(_ arguments: [String: Any]) async throws {
             let card = try recipes.render(arguments)
             web.loadHTMLString(card.html, baseURL: nil)
-            for _ in 0..<150 {
-                try await Task.sleep(for: .milliseconds(40))
-                if !web.isLoading, try await web.evaluateJavaScript("document.getElementById('results')?.children.length > 0") as? Bool == true { return }
-            }
-            XCTFail("Recipe card failed to load")
+            try await waitForCard(web, ready: "document.getElementById('results')?.children.length > 0")
         }
 
         try await open([:])

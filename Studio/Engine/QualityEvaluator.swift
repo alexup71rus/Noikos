@@ -2,7 +2,7 @@ import Foundation
 
 enum QualityEvaluator {
     static func evaluate(model: URL, adapter: URL, records: [StudioRecord], send: @escaping StudioSink) async throws -> QualityReport {
-        guard !records.isEmpty else { throw SuperGemError("Нет отложенных сценариев для оценки качества.") }
+        guard !records.isEmpty else { throw NoikosError("Нет отложенных сценариев для оценки качества.") }
         var assistantTurns = 0
         var toolTurns = 0
         var toolScenarios = 0
@@ -11,10 +11,10 @@ enum QualityEvaluator {
         for (index, row) in records.enumerated() {
             try Task.checkCancellation()
             guard row.suitable, (try? row.check()) != nil else {
-                throw SuperGemError("Проверьте структуру отложенного сценария \(index + 1).")
+                throw NoikosError("Проверьте структуру отложенного сценария \(index + 1).")
             }
             let targets = row.targets
-            guard !targets.isEmpty else { throw SuperGemError("В сценарии \(index + 1) нет самостоятельных ответов модели.") }
+            guard !targets.isEmpty else { throw NoikosError("В сценарии \(index + 1) нет самостоятельных ответов модели.") }
             assistantTurns += targets.count
             let calls = targets.count { !row.messages[$0].calls.isEmpty }
             toolTurns += calls
@@ -92,7 +92,7 @@ enum QualityEvaluator {
                 } catch LocalEngineError.emptyReply, LocalEngineError.outputLimitReached {
                     reply = nil
                 } catch LocalEngineError.promptTooLong {
-                    throw SuperGemError("Отложенный сценарий \(rowIndex + 1), сообщение \(index + 1), не помещается в контекст модели.")
+                    throw NoikosError("Отложенный сценарий \(rowIndex + 1), сообщение \(index + 1), не помещается в контекст модели.")
                 }
                 let result = QualityTurnResult.score(expected: expected, reply: reply, tools: visible,
                                                      final: index == turns.count - 1,

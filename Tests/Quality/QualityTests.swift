@@ -3,17 +3,17 @@ import Foundation
 enum QualityTests {
     static func validate(_ suite: [Dialogue]) async throws {
         guard !suite.isEmpty, Set(suite.map(\.id)).count == suite.count else {
-            throw SuperGemError("Пустой набор или повтор идентификатора.")
+            throw NoikosError("Пустой набор или повтор идентификатора.")
         }
         // Standalone builds use the same resource as the app. A missing file
         // would silently switch to the legacy instructions for older exports.
-        let defaults = try Data(contentsOf: URL(fileURLWithPath: "SuperGem/Core/ChatDefaults.json"))
+        let defaults = try Data(contentsOf: URL(fileURLWithPath: "Noikos/Core/ChatDefaults.json"))
         let config = try JSONSerialization.jsonObject(with: defaults) as? [String: Any]
         guard let base = config?["base"] as? [String], !base.isEmpty,
               ChatRole.allCases.allSatisfy({ !$0.prompt.isEmpty }),
               ChatGuidance(roleID: ChatRole.assistant.rawValue).instruction(tools: [])
                 .hasPrefix(base.joined(separator: "\n")) else {
-            throw SuperGemError("Не удалось загрузить инструкции SuperGem.")
+            throw NoikosError("Не удалось загрузить инструкции Noikos.")
         }
         let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
         for dialogue in suite {
@@ -21,10 +21,10 @@ enum QualityTests {
             let check = try dialogue.check(dialogue.example)
             guard !dialogue.require.isEmpty, check.missing.isEmpty, check.unsupported.isEmpty,
                   Set(dialogue.tools).count == tools.count else {
-                throw SuperGemError("\(dialogue.id) — эталон не соответствует проверкам \(check)")
+                throw NoikosError("\(dialogue.id) — эталон не соответствует проверкам \(check)")
             }
             for step in dialogue.steps {
-                guard let spec = tools.first(where: { $0.name == step.name }) else { throw SuperGemError(dialogue.id) }
+                guard let spec = tools.first(where: { $0.name == step.name }) else { throw NoikosError(dialogue.id) }
                 try SkillSchema.validate(step.arguments, against: spec.schema)
                 try SkillSchema.validate(step.arguments.merging(step.optional) { a, _ in a }, against: spec.schema)
             }
@@ -35,24 +35,24 @@ enum QualityTests {
                 guard request.url == OpenAIResponses.endpoint, let body = request.httpBody,
                       let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any],
                       obj["store"] as? Bool == false, obj["model"] as? String == "gpt-6-luna" else {
-                    throw SuperGemError(dialogue.id)
+                    throw NoikosError(dialogue.id)
                 }
                 if limit < EvaluationRunner.answerLimit {
-                    guard dialogue.mode == .compress, visible.isEmpty else { throw SuperGemError(dialogue.id) }
+                    guard dialogue.mode == .compress, visible.isEmpty else { throw NoikosError(dialogue.id) }
                     return Reply(text: "Синтетическое резюме")
                 }
                 if dialogue.mode == .switchModel {
                     guard messages.count == 2, !messages.contains(where: { $0.text.contains("БЕРЕГ-719") }) else {
-                        throw SuperGemError("Утечка истории")
+                        throw NoikosError("Утечка истории")
                     }
                 }
                 if dialogue.mode == .compress {
                     guard messages.first?.text.contains("Синтетическое резюме") == true,
-                          messages.count < dialogue.history.count else { throw SuperGemError("Сводка не передана") }
+                          messages.count < dialogue.history.count else { throw NoikosError("Сводка не передана") }
                 }
                 if stepIndex > 0 {
                     guard messages.last?.role == "tool", messages.last?.text == dialogue.steps[stepIndex-1].result else {
-                        throw SuperGemError("Пропущен результат инструмента")
+                        throw NoikosError("Пропущен результат инструмента")
                     }
                 }
                 if stepIndex == dialogue.steps.count { return Reply(text: dialogue.example) }
@@ -60,7 +60,7 @@ enum QualityTests {
                 stepIndex += 1
                 return Reply(text: "", calls: [ToolCall(name: step.name, arguments: step.arguments)])
             }
-            guard row.status == .passed else { throw SuperGemError("Ошибка проверки \(dialogue.id)") }
+            guard row.status == .passed else { throw NoikosError("Ошибка проверки \(dialogue.id)") }
         }
     }
 
@@ -75,7 +75,7 @@ enum QualityTests {
         do {
             try await budget.reserve { _ in preconditionFailure("Лишний запрос") }
             preconditionFailure("Превышен лимит")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         precondition(waits == [.seconds(5), .seconds(5)])
         precondition((try? RequestBudget(limit: 2, delay: 0)) == nil)
         let query = Dialogue("negative", question: "Погода в Томске", tools: ["weather", "exchange_rates"],
@@ -143,7 +143,7 @@ enum QualityTests {
                 case 3:
                     precondition(options.maxOutputTokens != EvaluationRunner.answerLimit)
                     return Reply(text: "Краткая история")
-                case 4: throw SuperGemError("HTTP 429")
+                case 4: throw NoikosError("HTTP 429")
                 default: preconditionFailure("Повтор после ошибки")
                 }
             })

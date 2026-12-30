@@ -11,12 +11,12 @@ struct ManualTemplate {
 
     func document() throws -> String {
         guard (1...limit).contains(count) else {
-            throw SuperGemError("Для выбранных функций укажите количество от 1 до \(limit).")
+            throw NoikosError("Для выбранных функций укажите количество от 1 до \(limit).")
         }
         let forms = tools.isEmpty ? [TextImport.template(focus: nil)] : try tools.map { try form(for: $0) }
         let bytes = forms.reduce(0) { $0 + $1.utf8.count + 5 }
         guard bytes <= 64 * 1_048_576 / count else {
-            throw SuperGemError("Шаблон больше 64 МБ. Уменьшите количество примеров или функций.")
+            throw NoikosError("Шаблон больше 64 МБ. Уменьшите количество примеров или функций.")
         }
         return forms.flatMap { Array(repeating: $0, count: count) }.joined(separator: "\n---\n")
     }
@@ -65,10 +65,10 @@ struct ExportTemplate {
 
     // A description of the exchange format, with no sample data or prefilled task.
     func document() throws -> String {
-        guard (1...10_000).contains(count) else { throw SuperGemError("Укажите количество от 1 до 10 000.") }
+        guard (1...10_000).contains(count) else { throw NoikosError("Укажите количество от 1 до 10 000.") }
         let quantity = perTool && !tools.isEmpty ? "по \(count) на каждый инструмент, всего \(count * tools.count)" : "\(count) всего"
         var parts = [
-            "SuperGem Studio · Шаблон набора данных",
+            "Noikos Studio · Шаблон набора данных",
             "Задание\n" + task.clean,
             "Количество примеров — " + quantity + ".",
             """
@@ -140,7 +140,7 @@ extension StudioRecord {
     /// The prompt used for comparison stops immediately before the selected answer.
     func trial(before index: Int, adapter: URL, scale: Float) throws -> Trial {
         guard messages.indices.contains(index), isTarget(index) else {
-            throw SuperGemError("Выберите ответ, перед которым нужно остановить диалог.")
+            throw NoikosError("Выберите ответ, перед которым нужно остановить диалог.")
         }
         let byName = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         let specs = visibleTools(before: index, from: try checkedTools())
@@ -168,12 +168,12 @@ enum StudioExchange {
     static func load(_ file: URL) throws -> String {
         let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard file.isFileURL, info.isRegularFile == true, let count = info.fileSize, count <= 64 * 1_048_576 else {
-            throw SuperGemError("Выберите текстовый файл до 64 МБ. Большой набор можно добавить частями.")
+            throw NoikosError("Выберите текстовый файл до 64 МБ. Большой набор можно добавить частями.")
         }
         let bytes = try Data(contentsOf: file)
         if let source = String(data: bytes, encoding: .utf8), !source.contains("\0") { return source }
         if bytes.starts(with: [255, 254]) || bytes.starts(with: [254, 255]),
            let source = String(data: bytes, encoding: .utf16), !source.contains("\0") { return source }
-        throw SuperGemError("Сохраните текст в UTF-8 или UTF-16 с меткой порядка байтов.")
+        throw NoikosError("Сохраните текст в UTF-8 или UTF-16 с меткой порядка байтов.")
     }
 }

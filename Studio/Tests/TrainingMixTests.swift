@@ -246,6 +246,6 @@ enum TrainingMixTests {
     }
 
     private static func expect(_ condition: Bool, _ detail: String) throws {
-        guard condition else { throw SuperGemError("Training mix failed: " + detail) }
+        guard condition else { throw NoikosError("Training mix failed: " + detail) }
     }
 }

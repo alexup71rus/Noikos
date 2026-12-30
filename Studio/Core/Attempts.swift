@@ -154,11 +154,11 @@ extension StudioRecord {
         guard var attempt else { return }
         refreshIssue()
         if decision.acceptsResponse {
-            if let issue { throw SuperGemError(issue) }
+            if let issue { throw NoikosError(issue) }
             if attempt.failure != nil {
                 guard decision == .edited, let original = attempt.originalMessages,
                       !sameAnswers(as: original) else {
-                    throw SuperGemError("Исправьте ответ или вызов функции перед включением в обучение.")
+                    throw NoikosError("Исправьте ответ или вызов функции перед включением в обучение.")
                 }
             }
             attempt.failure = nil

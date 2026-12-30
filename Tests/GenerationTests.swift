@@ -1,7 +1,7 @@
 import XCTest
 import Combine
 import CryptoKit
-@testable import SuperGem
+@testable import Noikos
 
 final class GenerationTests: XCTestCase {
     func testOutputLimitReleasesOnlyCompleteNonToolJSON() throws {
@@ -439,7 +439,7 @@ final class GenerationTests: XCTestCase {
 
     func testResponsesFollowUpPreservesOriginalUserTimesAndInputPrefix() throws {
         let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
-        let initial = [Turn(role: "system", text: "Ты SuperGem.", sentAt: try localTime(hour: 2)),
+        let initial = [Turn(role: "system", text: "Ты Noikos.", sentAt: try localTime(hour: 2)),
                        Turn(role: "user", text: "Первый вопрос", sentAt: try localTime(hour: 5, minute: 59))]
         let followUp = [Turn(role: "assistant", text: "Ответ", sentAt: try localTime(hour: 5, minute: 59)),
                         Turn(role: "user", text: "Утро", sentAt: try localTime(hour: 6)),
@@ -453,7 +453,7 @@ final class GenerationTests: XCTestCase {
         let next = try requestMessages(profile, initial + followUp)
         XCTAssertEqual(first as NSArray, Array(next.prefix(first.count)) as NSArray)
         XCTAssertEqual(next.compactMap { $0["content"] as? String }, [
-            "Ты SuperGem.", "[1 мая 2026, ночь]\nПервый вопрос", "Ответ", "[1 мая 2026, утро]\nУтро",
+            "Ты Noikos.", "[1 мая 2026, ночь]\nПервый вопрос", "Ответ", "[1 мая 2026, утро]\nУтро",
             "То же утро", "[1 мая 2026, день]\nДень", "[1 мая 2026, вечер]\nВечер", "До полуночи",
             "[2 мая 2026, ночь]\nПолночь", "[3 мая 2026, ночь]\nНовая дата, та же часть суток"
         ])
@@ -468,9 +468,9 @@ final class GenerationTests: XCTestCase {
         let history = [(0, first), (1, Turn(role: "assistant", text: "Ранний ответ")),
                        (2, retained), (3, Turn(role: "assistant", text: "Оставленный ответ"))]
         let memory = ContextMemory()
-        let original = memory.prompt(system: "Ты SuperGem.", history: history, current: [current])
+        let original = memory.prompt(system: "Ты Noikos.", history: history, current: [current])
         let compacted = try await memory.compressed(history: history, limit: 4096) { _ in "Резюме" }
-        let replay = compacted.prompt(system: "Ты SuperGem.", history: history.filter { $0.0 >= compacted.start },
+        let replay = compacted.prompt(system: "Ты Noikos.", history: history.filter { $0.0 >= compacted.start },
                                       current: [current])
         func userText(_ messages: [Turn]) throws -> [String] {
             try requestMessages(profile, messages).filter { $0["role"] as? String == "user" }
@@ -912,7 +912,7 @@ extension GenerationTests {
 
     @MainActor private func waitForReply(_ chat: ChatSession) async throws {
         for _ in 0..<500 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
-        guard !chat.busy else { throw SuperGemError("Чат не завершил ответ за 5 секунд.") }
+        guard !chat.busy else { throw NoikosError("Чат не завершил ответ за 5 секунд.") }
     }
 
     @MainActor func testAuthoredSkillRestrictsToolsAndRespectsSourceToggle() async throws {
@@ -1101,7 +1101,7 @@ extension GenerationTests {
         let tool = ToolSpec(name: "web_search", summary: "Search", schema: ["type": "object"])
         let image = Data([1])
         let current = Turn(role: "user", text: "  Describe. <|eot_id|> \(marker)  ", images: [image], sentAt: Date())
-        let actual = try prompt.render(system: [Turn(role: "system", text: "SuperGem tools")],
+        let actual = try prompt.render(system: [Turn(role: "system", text: "Noikos tools")],
                                        conversation: [Turn(role: "user", text: "Earlier", images: [image]), current],
                                        tools: [tool])
         let expected = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
@@ -1524,7 +1524,7 @@ extension GenerationTests {
             try stream.accept(frame) { _ in XCTFail("Expected the leading tag check to buffer whitespace") }
         }
         XCTAssertThrowsError(try stream.accept(frame) { _ in XCTFail("Streamed oversized output") }) {
-            XCTAssertEqual(($0 as? SuperGemError)?.message, "Слишком большой ответ.")
+            XCTAssertEqual(($0 as? NoikosError)?.message, "Слишком большой ответ.")
         }
         let answer = #"{"choices":[{"delta":{"content":"A"}}]}"#
         var visibleBytes = 0
@@ -1543,7 +1543,7 @@ extension GenerationTests {
         XCTAssertThrowsError(try stream.accept(Data(boundary.utf8), options: options) { _ in
             XCTFail("Streamed oversized output")
         }) {
-            XCTAssertEqual(($0 as? SuperGemError)?.message, "Слишком большой ответ.")
+            XCTAssertEqual(($0 as? NoikosError)?.message, "Слишком большой ответ.")
         }
         let answer = #"{"choices":[{"delta":{"content":"A"}}]}"#
         var visible = ""
@@ -1599,7 +1599,7 @@ extension GenerationTests {
             #"{"n\u0061me":"lookup","arguments":{}}"#
         ] {
             var output = LocalOutput(prompt: prompt, tools: [tool], latestUserText: "Узнай погоду")
-            #if SUPERGEM_STUDIO
+            #if NOIKOS_STUDIO
             output.reviewToolCalls = true
             #endif
             var emitted = ""
@@ -1815,9 +1815,22 @@ extension GenerationTests {
 }
 
 extension GenerationTests {
+    func testReplayRecognizesEarlierBuiltInPromptsWithoutRewritingHistory() throws {
+        let question = Turn(role: "user", text: "Noikos и SuperGem")
+        let previous = [Turn(role: "system", text: "Ты SuperGem. Роль Noikos."), question]
+        let tool = ToolSpec.object("reminder_list", "Показать напоминания SuperGem.")
+        let digest = try XCTUnwrap(ChatReplay.fingerprint(previous, tools: [tool]))
+        let current = [Turn(role: "system", text: "Ты Noikos. Роль Noikos."), question]
+        let menu = [NativeSkillDefinition.reminderList.spec]
+        XCTAssertTrue(ChatReplay.matchesFingerprint(digest, prompt: current, tools: menu))
+        XCTAssertFalse(ChatReplay.matchesFingerprint(digest, prompt: [current[0]], tools: menu))
+        XCTAssertFalse(ChatReplay.matchesFingerprint(digest, prompt: current, tools: []))
+        XCTAssertEqual(current[1].text, question.text)
+    }
+
     func testDesktopProviderImportAcceptsOnlyCanonicalPrivateEndpoints() throws {
         let key = String(repeating: "aF", count: 32)
-        func payload(_ base: String, format: String = "supergem.provider.v1", key override: String? = nil,
+        func payload(_ base: String, format: String = "noikos.provider.v1", key override: String? = nil,
                      name: String = "Домашний Mac", model: String? = nil) throws -> String {
             var data = ["format": format, "name": name, "base": base, "key": override ?? key]
             data["model"] = model
@@ -1848,7 +1861,9 @@ extension GenerationTests {
 
         let base = "http://192.168.1.12:12478/v1"
         XCTAssertNotNil(DesktopProviderConnection.parse(try payload(base)))
-        XCTAssertNil(DesktopProviderConnection.parse(try payload(base, format: "supergem.provider.v2")))
+        XCTAssertEqual(DesktopProviderConnection.parse(try payload(base, format: "supergem.provider.v1"))?.key, key)
+        XCTAssertNil(DesktopProviderConnection.parse(try payload("http://example.org/v1", format: "supergem.provider.v1")))
+        XCTAssertNil(DesktopProviderConnection.parse(try payload(base, format: "noikos.provider.v2")))
         XCTAssertNil(DesktopProviderConnection.parse(try payload(base, key: String(repeating: "z", count: 64))))
         XCTAssertNil(DesktopProviderConnection.parse(try payload(base, key: String(key.dropLast()))))
         XCTAssertNil(DesktopProviderConnection.parse(try payload(base, name: " ")))
@@ -1914,7 +1929,7 @@ extension GenerationTests {
             do {
                 _ = try await CloudDiscovery.list(base: base, key: "fixture", configuration: CloudDiscoveryProtocol.configuration())
                 XCTFail("Accepted invalid endpoint \(base)")
-            } catch is SuperGemError {}
+            } catch is NoikosError {}
         }
     }
 }

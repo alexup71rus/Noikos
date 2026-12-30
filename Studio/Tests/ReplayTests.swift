@@ -35,7 +35,7 @@ enum ReplayTests {
         guard try StudioAdapter.read(from: path) == original, summary.adapterDigest?.count == 32,
               resumed.adapterDigest?.count == 32, resumed.adapterDigest != summary.adapterDigest,
               resumed.steps > 0, resumed.tokens == summary.tokens else {
-            throw SuperGemError("Warm start changed the source file or skipped training")
+            throw NoikosError("Warm start changed the source file or skipped training")
         }
         let sequences: [TrainingSequence] = try autoreleasepool {
             let engine = try FrozenTrainingModel(header: header, head: header.trainingHead(), limit: 2048)
@@ -43,7 +43,7 @@ enum ReplayTests {
         }
         guard sequences.count == 2, sequences[0].prefix.count > 128, sequences[1].target.count > 128,
               sequences.reduce(0, { $0 + $1.target.count }) == summary.tokens else {
-            throw SuperGemError("Expected a multi-batch prompt and two masked completions")
+            throw NoikosError("Expected a multi-batch prompt and two masked completions")
         }
         var params = llama_model_default_params()
         params.n_gpu_layers = -1
@@ -58,7 +58,7 @@ enum ReplayTests {
         let after = try loss(model: model, weights: weights, sequences: sequences)
         print("Training", summary.before, "->", summary.after, " | real GGUF", before, "->", after)
         guard after < before - 0.001, abs(summary.before - before) < 0.01,
-              abs(summary.after - after) < 0.01 else { throw SuperGemError("Mismatch after loading exported LoRA") }
+              abs(summary.after - after) < 0.01 else { throw NoikosError("Mismatch after loading exported LoRA") }
         guard let nextInput = fopen(next.path, "rb") else { throw StudioAdapter.Failure.load }
         defer { fclose(nextInput) }
         guard let nextWeights = llama_adapter_lora_init_from_file_ptr(model, nextInput) else {
@@ -69,7 +69,7 @@ enum ReplayTests {
         print("Warm start (\(blocks) blocks)", resumed.before, "->", resumed.after, " | real GGUF", after, "->", nextLoss)
         guard abs(resumed.before - after) < min(0.01, (before - after) / 2),
               abs(resumed.after - nextLoss) < 0.01 else {
-            throw SuperGemError("Warm-start losses do not match the saved LoRA versions loaded by llama.cpp")
+            throw NoikosError("Warm-start losses do not match the saved LoRA versions loaded by llama.cpp")
         }
     }
 

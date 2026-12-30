@@ -107,13 +107,13 @@ final class StudioDownloads {
         try Task.checkCancellation()
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard hasModelsDirectory else { throw SuperGemError("Папка моделей Studio недоступна.") }
+        guard hasModelsDirectory else { throw NoikosError("Папка моделей Studio недоступна.") }
         let asset = model.weight
         let destination = asset.localURL(in: directory)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         if let values = try? destination.resourceValues(forKeys: keys) {
             guard values.isRegularFile == true, values.isSymbolicLink == false else {
-                throw SuperGemError("Путь к файлу модели уже занят.")
+                throw NoikosError("Путь к файлу модели уже занят.")
             }
             try await verify(asset, at: destination)
             try Task.checkCancellation()
@@ -124,12 +124,12 @@ final class StudioDownloads {
         let partial = staging.partialURL(for: model, sha256: asset.sha256)
         if let values = try? partial.resourceValues(forKeys: keys),
            values.isRegularFile != true || values.isSymbolicLink != false {
-            throw SuperGemError("Путь к файлу загрузки уже занят.")
+            throw NoikosError("Путь к файлу загрузки уже занят.")
         }
         let offset = staging.savedBytes(for: asset, in: model)
         if let available = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage, available < asset.size - offset {
-            throw SuperGemError("Недостаточно места для загрузки модели.")
+            throw NoikosError("Недостаточно места для загрузки модели.")
         }
         progress = Double(offset) / Double(asset.size)
         try await staging.fetch(asset, for: &model, offset: offset, configuration: configuration) { [weak self] bytes in

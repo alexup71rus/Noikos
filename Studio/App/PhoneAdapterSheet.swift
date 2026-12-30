@@ -23,7 +23,7 @@ struct PhoneAdapterSheet: View {
                     }
                 } else if finished {
                     Label("Передано и проверено · \(sent.count) из \(adapters.count)", systemImage: "checkmark.circle")
-                    Text("В SuperGem выберите ту же базовую модель и включите адаптер в меню LoRA над чатом. Удалить копию с iPhone можно в «Параметрах модели» → LoRA. Копия на Mac сохранится.").muted()
+                    Text("В Noikos выберите ту же базовую модель и включите адаптер в меню LoRA над чатом. Удалить копию с iPhone можно в «Параметрах модели» → LoRA. Копия на Mac сохранится.").muted()
                 } else if !choices.isEmpty {
                     Picker("iPhone по USB", selection: $selected) {
                         if selected == nil { Text("Выберите iPhone").tag(PhoneTransfer.Device?.none) }
@@ -82,9 +82,9 @@ struct PhoneAdapterSheet: View {
                     if choices.count == 1 { selected = choices.first }
                 case .send:
                     guard let selected else { return }
-                    guard let bundle = Bundle.main.object(forInfoDictionaryKey: "SuperGemPhoneBundleID") as? String,
+                    guard let bundle = Bundle.main.object(forInfoDictionaryKey: "NoikosPhoneBundleID") as? String,
                           !bundle.isEmpty else {
-                        throw SuperGemError("Переустановите Studio из проекта SuperGem с настроенной подписью.")
+                        throw NoikosError("Переустановите Studio из проекта Noikos с настроенной подписью.")
                     }
                     let pending = adapters.filter { !sent.contains($0.id) }
                     try await PhoneTransfer.sendAdapters(pending, to: selected, bundleID: bundle) { id in

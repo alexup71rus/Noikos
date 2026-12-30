@@ -14,14 +14,14 @@ import SwiftUI
         defer { try? FileManager.default.removeItem(at: location) }
         do {
             try await Task.sleep(for: .milliseconds(700))
-            guard let window = NSApp.windows.first(where: { $0.title == "SuperGem Studio" }) ?? NSApp.mainWindow else {
-                throw SuperGemError("No window")
+            guard let window = NSApp.windows.first(where: { $0.title == "Noikos Studio" }) ?? NSApp.mainWindow else {
+                throw NoikosError("No window")
             }
             if let dark = env["STUDIO_DARK"] { NSApp.appearance = NSAppearance(named: dark == "1" ? .darkAqua : .aqua) }
             let small = env["STUDIO_SMALL"] == "1"
             window.setContentSize(small ? CGSize(width: 1020, height: 640) : CGSize(width: 1160, height: 750))
             window.center()
-            guard let path = env["STUDIO_LFM"] else { throw SuperGemError("Set STUDIO_LFM to a full local LFM file") }
+            guard let path = env["STUDIO_LFM"] else { throw NoikosError("Set STUDIO_LFM to a full local LFM file") }
             state.addModels([URL(fileURLWithPath: path)])
             await pause()
             if env["STUDIO_STRUCTURE_ONLY"] == "1" {
@@ -31,7 +31,7 @@ import SwiftUI
                 await pause()
                 let settings = state.effectiveTrainingSettings
                 guard settings.projections == ["ffn_down", "attn_q", "attn_v"],
-                      let options = state.trainingModel?.trainingOptions else { throw SuperGemError("Missing decoder options") }
+                      let options = state.trainingModel?.trainingOptions else { throw NoikosError("Missing decoder options") }
                 try options.validate(blocks: settings.blocks, projections: settings.projections, rank: settings.rank)
                 try snapshot("structure", window)
                 print("PASS structure preview")
@@ -43,9 +43,9 @@ import SwiftUI
             let settings = state.train
             state.train.epochs = 7
             try state.nameSet(UUID().uuidString, create: true)
-            guard state.train == TrainingSettings() else { throw SuperGemError("Settings leaked between sets") }
+            guard state.train == TrainingSettings() else { throw NoikosError("Settings leaked between sets") }
             state.selectSet(original)
-            guard state.train.epochs == 7 else { throw SuperGemError("Did not save settings before switching") }
+            guard state.train.epochs == 7 else { throw NoikosError("Did not save settings before switching") }
             state.train = settings
             try state.saveSettings()
             if env["STUDIO_LIMIT"] == nil {
@@ -80,7 +80,7 @@ import SwiftUI
             }
             let source = "Запрос: \(uuid)\nФункция: fn\nАргументы: {\"n\":2}\nРезультат: 3\nОтвет: \(uuid)"
             var records = StudioExchange.imported(source, catalog: state.catalog)
-            guard records.count == 1, records[0].suitable, records[0].callCount == 1 else { throw SuperGemError("Invalid imported example") }
+            guard records.count == 1, records[0].suitable, records[0].callCount == 1 else { throw NoikosError("Invalid imported example") }
             records += StudioExchange.imported(source.replacingOccurrences(of: uuid, with: UUID().uuidString), catalog: state.catalog)
             records.append(.scenario(tool, full: true))
             try state.add(records)
@@ -98,28 +98,28 @@ import SwiftUI
             state.openTraining()
             await pause()
             state.train.validationPercent = 0
-            guard state.partition.train.count == 2, state.partition.test.isEmpty else { throw SuperGemError("Could not disable evaluation") }
+            guard state.partition.train.count == 2, state.partition.test.isEmpty else { throw NoikosError("Could not disable evaluation") }
             state.train.validationPercent = settings.validationPercent
-            guard state.partition.train.count == 1, state.partition.test.count == 1 else { throw SuperGemError("Unexpected partition") }
-            guard state.effectiveTrainingSettings.blocks == 1 else { throw SuperGemError("New training must start with one block") }
+            guard state.partition.train.count == 1, state.partition.test.count == 1 else { throw NoikosError("Unexpected partition") }
+            guard state.effectiveTrainingSettings.blocks == 1 else { throw NoikosError("New training must start with one block") }
             try snapshot("training", window)
             let runner = state.run
             runner.learn(state)
             try await Task.sleep(for: .milliseconds(80))
             runner.stop()
             try await wait(state)
-            guard state.index.versions.isEmpty, runner.status == "Остановлено" else { throw SuperGemError("Cancellation failed") }
+            guard state.index.versions.isEmpty, runner.status == "Остановлено" else { throw NoikosError("Cancellation failed") }
             if env["STUDIO_LIMIT"] == nil {
                 runner.learn(state)
                 for _ in 0..<1200 where runner.phase == .learning { try await Task.sleep(for: .milliseconds(50)) }
-                guard runner.phase == .evaluating else { throw SuperGemError(state.failure ?? "No evaluation worker") }
+                guard runner.phase == .evaluating else { throw NoikosError(state.failure ?? "No evaluation worker") }
                 runner.stop()
                 try await wait(state)
                 let stopped = StudioState(root: location)
                 guard let saved = stopped.version, saved.settings.blocks == 1, saved.validationCount == 1,
                       saved.quality == nil, saved.qualityIssue == "Проверка остановлена.",
                       try !StudioAdapter.read(from: stopped.database().adapter(saved.id)).isEmpty else {
-                    throw SuperGemError("Cancelled evaluation lost the adapter or recorded a partial score")
+                    throw NoikosError("Cancelled evaluation lost the adapter or recorded a partial score")
                 }
                 state.train.blocks = 2
             }
@@ -129,14 +129,14 @@ import SwiftUI
                   item.settings.blocks == (env["STUDIO_LIMIT"] == nil ? 2 : 1),
                   item.validationCount == 1, item.quality?.records == 1,
                   item.quality?.assistantTurns == 2, item.quality?.toolTurns == 1, item.qualityIssue == nil else {
-                throw SuperGemError(state.version?.qualityIssue ?? "No trained version or evaluation")
+                throw NoikosError(state.version?.qualityIssue ?? "No trained version or evaluation")
             }
             await pause()
             try snapshot("trained", window)
             let reopened = StudioState(root: location)
             guard reopened.ready == records.filter(\.suitable), reopened.index.versions == state.index.versions,
                   reopened.index.customTools.contains(tool) else {
-                throw SuperGemError("Edits or adapter did not survive relaunch")
+                throw NoikosError("Edits or adapter did not survive relaunch")
             }
             let url = try reopened.database().adapter(item.id)
             let actual = try StudioAdapter.read(from: url)
@@ -149,7 +149,7 @@ import SwiftUI
             let trial = Trial(messages: [.init(role: .user, text: uuid)], tools: [], adapter: url, scale: 1)
             runner.compare(state, model: item.model.url, trial: trial)
             try await wait(state)
-            guard !runner.baseline.isEmpty, !runner.adapted.isEmpty else { throw SuperGemError("Missing answers") }
+            guard !runner.baseline.isEmpty, !runner.adapted.isEmpty else { throw NoikosError("Missing answers") }
             await pause()
             try snapshot("adapters", window)
             print("PASS window · import, edit, cancel, train, evaluate, reopen, validate, compare")
@@ -169,7 +169,7 @@ import SwiftUI
         let name = "iPhone · 42"
         try state.importPhone(preview, name: name, target: nil, include: false)
         guard var changed = state.rows.first, state.ready.isEmpty, changed.phone != nil else {
-            throw SuperGemError("Imported without review")
+            throw NoikosError("Imported without review")
         }
         state.sheet = .edit(changed, focus: changed.messages[0].id)
         try await sheet("phone-editor", window: window, state: state)
@@ -180,7 +180,7 @@ import SwiftUI
         let all = try PhoneChat.decode(PhoneChatTests.snapshot(), catalog: state.catalog)
         let more = try PhoneImport(all, library: state.database())
         guard more.existingDataset == state.index.active, more.additions.count == 1 else {
-            throw SuperGemError("Continuation not recognized")
+            throw NoikosError("Continuation not recognized")
         }
         try state.importPhone(more, name: "", target: nil, include: false)
         let duplicate = try PhoneImport(all, library: state.database())
@@ -191,7 +191,7 @@ import SwiftUI
               restored.rows[0].phone?.originalMessages == first[0].messages, restored.rows[0].suitable,
               !restored.rows[1].included, restored.ready.count == 1,
               restored.index.current.name == name, state.datasets.map(\.name) == [name] else {
-            throw SuperGemError("Import lost edits or selection")
+            throw NoikosError("Import lost edits or selection")
         }
         state.include([state.rows[1]], value: true)
         var expected = changed.messages + all[1].messages
@@ -200,17 +200,17 @@ import SwiftUI
         }
         expected[expected.count - 1].availableTools = []
         guard state.ready.count == 1, state.ready[0].messages == expected else {
-            throw SuperGemError("Lost first question or tool results")
+            throw NoikosError("Lost first question or tool results")
         }
         let fresh = try PhoneChat.decode(PhoneChatTests.snapshot(pairs: 1, startPair: 5), catalog: state.catalog)
         let another = try PhoneImport(fresh, library: state.database())
-        guard another.existingDataset == nil else { throw SuperGemError("New phone chat is a duplicate") }
+        guard another.existingDataset == nil else { throw NoikosError("New phone chat is a duplicate") }
         try state.importPhone(another, name: "", target: state.index.active, include: true)
         let reopened = StudioState(root: location)
         guard reopened.ready.count == 2, reopened.selection.includedCount == 3,
               reopened.ready[0].messages == expected, reopened.ready[1].messages == fresh[0].messages,
               reopened.partition.train.count == 1, reopened.partition.test.count == 1 else {
-            throw SuperGemError("Independent phone chats merged or selected messages lost")
+            throw NoikosError("Independent phone chats merged or selected messages lost")
         }
         await pause()
         try snapshot("dataset", window)
@@ -218,11 +218,11 @@ import SwiftUI
             state.openTraining()
             state.train.epochs = 1
             state.train.validationPercent = 0
-            guard state.partition.train.count == 2 else { throw SuperGemError("Missing selected chat") }
+            guard state.partition.train.count == 2 else { throw NoikosError("Missing selected chat") }
             state.run.learn(state)
             try await wait(state)
             guard let item = state.version, item.count == 2, item.dataset == state.index.active else {
-                throw SuperGemError("No training on both selected dialogs")
+                throw NoikosError("No training on both selected dialogs")
             }
             try await continuedTraining(state, from: item, window: window)
             try state.update { $0.versions.removeAll { $0.id == item.id } }
@@ -230,7 +230,7 @@ import SwiftUI
         }
         try state.removeCurrentSet()
         guard !StudioState(root: location).index.datasets.contains(where: { $0.name == name }) else {
-            throw SuperGemError("Deleted dataset survived relaunch")
+            throw NoikosError("Deleted dataset survived relaunch")
         }
         print("PASS two phone chats, continuation, duplicate, edited request and reply, selection, restart, search and deletion")
     }
@@ -239,7 +239,7 @@ import SwiftUI
         let store = try state.database()
         let original = try Data(contentsOf: store.adapter(parent.id))
         let previous = try store.history(parent.id)
-        guard previous?.trained.count == 2 else { throw SuperGemError("Missing initial training history") }
+        guard previous?.trained.count == 2 else { throw NoikosError("Missing initial training history") }
         try state.nameSet("iPhone · 43", create: true)
         for n in 10...12 {
             let rows = try PhoneChat.decode(PhoneChatTests.snapshot(pairs: 1, startPair: n), catalog: state.catalog)
@@ -251,9 +251,9 @@ import SwiftUI
         let prior = state.index.datasets.filter { $0.id == parent.dataset }
         state.markForTraining(prior, included: true)
         state.selectSet(parent.dataset)
-        guard state.trainingMix.train.count == 5 else { throw SuperGemError("Editing a set lost the selection") }
+        guard state.trainingMix.train.count == 5 else { throw NoikosError("Editing a set lost the selection") }
         state.selectSet(selected)
-        guard state.trainingMix.train.count == 5 else { throw SuperGemError("Multi-set training dropped a source") }
+        guard state.trainingMix.train.count == 5 else { throw NoikosError("Multi-set training dropped a source") }
         state.openTraining()
         state.train.validationPercent = 20
         await pause()
@@ -265,23 +265,23 @@ import SwiftUI
         state.train.rank = 16
         state.markForTraining([state.index.current], included: false)
         guard state.trainingMix.replayOnly, state.trainingMix.train.count == 2 else {
-            throw SuperGemError("The original set should allow additional epochs")
+            throw NoikosError("The original set should allow additional epochs")
         }
         state.markForTraining([state.index.current], included: true)
         state.markForTraining(prior, included: false)
         guard state.trainingMix.train.count == 3, state.trainingMix.available == 0 else {
-            throw SuperGemError("An excluded set was used for replay")
+            throw NoikosError("An excluded set was used for replay")
         }
         state.markForTraining(prior, included: true)
         state.selectSet(parent.dataset)
         state.selectSet(selected)
-        guard state.startingVersionID == parent.id else { throw SuperGemError("Editing reset the starting adapter") }
+        guard state.startingVersionID == parent.id else { throw NoikosError("Editing reset the starting adapter") }
         state.openTraining()
         let mix = state.trainingMix
         guard mix.ready, mix.sources.count == 2, mix.fresh == 3, mix.repeats == 1, mix.train.count == 4,
               state.effectiveTrainingSettings.rank == parent.settings.rank,
               state.effectiveTrainingSettings.blocks == parent.settings.blocks else {
-            throw SuperGemError("Incorrect resume preview or locked parameters")
+            throw NoikosError("Incorrect resume preview or locked parameters")
         }
         await pause()
         try snapshot("resume", window)
@@ -295,12 +295,12 @@ import SwiftUI
               try Data(contentsOf: store.adapter(parent.id)) == original,
               try store.history(parent.id) == previous,
               try Data(contentsOf: store.adapter(child.id)) != original else {
-            throw SuperGemError("Child publication did not preserve the parent or history")
+            throw NoikosError("Child publication did not preserve the parent or history")
         }
         reopened.openTraining(from: child)
         guard reopened.trainingMix.replayOnly, reopened.trainingMix.train.count == 4,
               reopened.trainingMix.history.trained.count == 5 else {
-            throw SuperGemError("Reopening lost the last training sample or inherited training history")
+            throw NoikosError("Reopening lost the last training sample or inherited training history")
         }
         state.page = .adapters
         await pause()
@@ -316,19 +316,19 @@ import SwiftUI
 
     private static func snapshot(_ name: String, _ window: NSWindow) throws {
         guard let directory = env["STUDIO_FRAMES"] else { return }
-        guard let view = window.contentView else { throw SuperGemError("No content view") }
+        guard let view = window.contentView else { throw NoikosError("No content view") }
         let rect = view.bounds
         window.displayIfNeeded()
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: rect) else { throw SuperGemError("Cannot capture window") }
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: rect) else { throw NoikosError("Cannot capture window") }
         view.cacheDisplay(in: rect, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else { throw SuperGemError("Cannot encode PNG") }
+        guard let png = rep.representation(using: .png, properties: [:]) else { throw NoikosError("Cannot encode PNG") }
         try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
         print(name, Int(rect.width), Int(rect.height))
     }
 
     private static func sheet(_ name: String, window: NSWindow, state: StudioState) async throws {
         await pause()
-        guard let sheet = window.attachedSheet else { throw SuperGemError("Missing sheet " + name) }
+        guard let sheet = window.attachedSheet else { throw NoikosError("Missing sheet " + name) }
         try snapshot(name, sheet)
         state.sheet = nil
         await pause()
@@ -336,11 +336,11 @@ import SwiftUI
 
     private static func wait(_ state: StudioState) async throws {
         for _ in 0..<1200 {
-            if let problem = state.failure { throw SuperGemError(problem) }
+            if let problem = state.failure { throw NoikosError(problem) }
             if !state.run.busy { return }
             try await Task.sleep(for: .milliseconds(100))
         }
-        throw SuperGemError("Worker timeout")
+        throw NoikosError("Worker timeout")
     }
 }
 #endif

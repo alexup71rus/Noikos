@@ -33,13 +33,13 @@ import Foundation
         }
         var history = TrainingHistory()
         if let id = key.parent {
-            guard let version, version.id == id else { throw SuperGemError("Выберите исходную LoRA заново.") }
+            guard let version, version.id == id else { throw NoikosError("Выберите исходную LoRA заново.") }
             if version.recipe != nil {
                 if let previous, previous.0 == id {
                     history = previous.1
                 } else {
                     guard let saved = try store.history(id) else {
-                        throw SuperGemError("Нет истории обучения этой версии. Выберите другую LoRA или начните с базовой модели.")
+                        throw NoikosError("Нет истории обучения этой версии. Выберите другую LoRA или начните с базовой модели.")
                     }
                     previous = (id, saved)
                     history = saved
@@ -50,7 +50,7 @@ import Foundation
                 let split = QualitySplit.partition(source.dialogs, percent: version.settings.validationPercent,
                                                    includeEquivalentPrompts: false)
                 guard version.count == split.train.count, (version.validationCount ?? 0) == split.test.count else {
-                    throw SuperGemError("Старый набор изменился. Для этой LoRA нет точной истории. Снимите галочку с прежнего набора и выберите новые данные.")
+                    throw NoikosError("Старый набор изменился. Для этой LoRA нет точной истории. Снимите галочку с прежнего набора и выберите новые данные.")
                 }
                 history.record(split.train, test: split.test, hashes: source.hashes)
             }

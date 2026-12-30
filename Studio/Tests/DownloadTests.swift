@@ -5,12 +5,12 @@ enum DownloadTests {
     // Opt in explicitly. This only requests Hub metadata, never model weights.
     static func liveCatalog() async throws {
         guard let featured = ModelFile.featured.first(where: { $0.family == .lfm3 && $0.isPriority }) else {
-            throw SuperGemError("В списке нет рекомендуемой LFM.")
+            throw NoikosError("В списке нет рекомендуемой LFM.")
         }
         let repositories = try await StudioCatalog.search("LiquidAI LFM3")
         let files = try await HuggingFace.files(featured.repo)
         guard repositories.contains(featured.repo), files.contains(where: { $0.id == featured.id && $0.size == featured.size }) else {
-            throw SuperGemError("Проверьте ссылку и отпечаток рекомендуемой LFM.")
+            throw NoikosError("Проверьте ссылку и отпечаток рекомендуемой LFM.")
         }
         print("PASS Hugging Face", repositories.count, "repositories,", files.count, "files in", featured.repo)
     }
@@ -39,7 +39,7 @@ enum DownloadTests {
               !StudioCatalog.isAdapter("lora/LFM3-GGUF"),
               !StudioCatalog.isAdapter("a/LFM3-LoRA-merged-GGUF"),
               ModelFile.featured.contains(where: { $0.isLiteRT && $0.isPriority }) else {
-            throw SuperGemError("Studio не переиспользует рекомендуемые модели и поиск Hugging Face.")
+            throw NoikosError("Studio не переиспользует рекомендуемые модели и поиск Hugging Face.")
         }
     }
 
@@ -54,17 +54,17 @@ enum DownloadTests {
         try await wait { downloads.current == nil }
         guard saved == nil, downloads.paused.first?.bytes == Int64(DownloadFixture.prefixLength),
               downloads.paused.first?.model.projector == nil else {
-            throw SuperGemError("Пауза не сохранила частично загруженные веса.")
+            throw NoikosError("Пауза не сохранила частично загруженные веса.")
         }
 
         let reopened = StudioDownloads(root: root, configuration: configuration)
-        guard let paused = reopened.paused.first else { throw SuperGemError("Пауза не восстановилась при открытии.") }
+        guard let paused = reopened.paused.first else { throw NoikosError("Пауза не восстановилась при открытии.") }
         reopened.download(paused.model) { saved = $0 }
         try await wait { reopened.current == nil }
         guard let saved, reopened.paused.isEmpty, reopened.localFile(model) == saved,
               saved.lastPathComponent == model.sha256 + ".gguf",
               try Data(contentsOf: saved) == DownloadFixture.gguf else {
-            throw SuperGemError("Не удалось продолжить загрузку и установить GGUF без проектора.")
+            throw NoikosError("Не удалось продолжить загрузку и установить GGUF без проектора.")
         }
     }
 
@@ -79,14 +79,14 @@ enum DownloadTests {
         let reopened = StudioDownloads(root: root, configuration: configuration)
         guard let paused = reopened.paused.first, paused.model == model,
               paused.bytes == Int64(DownloadFixture.prefixLength) else {
-            throw SuperGemError("Studio не восстановила часть весов перед сменой имени файла.")
+            throw NoikosError("Studio не восстановила часть весов перед сменой имени файла.")
         }
         var saved: URL?
         reopened.download(paused.model) { saved = $0 }
         try await wait { reopened.current == nil }
         guard let saved, reopened.paused.isEmpty, reopened.localFile(model) == saved,
               try Data(contentsOf: saved) == DownloadFixture.gguf else {
-            throw SuperGemError(reopened.error ?? "Studio не докачала веса по новому пути.")
+            throw NoikosError(reopened.error ?? "Studio не докачала веса по новому пути.")
         }
     }
 
@@ -99,20 +99,20 @@ enum DownloadTests {
         downloads.cancel()
         try await wait { downloads.current == nil }
         guard !completed, downloads.paused.isEmpty, downloads.localFile(model) == nil else {
-            throw SuperGemError("Отмена оставила файл модели или загрузку на паузе.")
+            throw NoikosError("Отмена оставила файл модели или загрузку на паузе.")
         }
 
         downloads.download(model) { _ in completed = true }
         try await wait { downloads.progress > 0 }
         downloads.pause()
         try await wait { downloads.current == nil }
-        guard let paused = downloads.paused.first else { throw SuperGemError("Загрузка не появилась в очереди на паузе.") }
+        guard let paused = downloads.paused.first else { throw NoikosError("Загрузка не появилась в очереди на паузе.") }
         let folder = root.appendingPathComponent("Downloads").appendingPathComponent(model.id)
         let unrelated = folder.appendingPathComponent("100")
         try Data([1]).write(to: unrelated)
         downloads.discard(paused)
         guard !completed, downloads.paused.isEmpty, try Data(contentsOf: unrelated) == Data([1]) else {
-            throw SuperGemError("Удаление отложенной загрузки затронуло посторонний файл.")
+            throw NoikosError("Удаление отложенной загрузки затронуло посторонний файл.")
         }
     }
 
@@ -125,14 +125,14 @@ enum DownloadTests {
         downloads.download(corrupt) { saved = $0 }
         try await wait { downloads.current == nil }
         guard saved == nil, downloads.error != nil, downloads.localFile(corrupt) == nil, downloads.paused.isEmpty else {
-            throw SuperGemError("Неверная контрольная сумма не остановила публикацию весов.")
+            throw NoikosError("Неверная контрольная сумма не остановила публикацию весов.")
         }
 
         downloads.download(liteRT) { saved = $0 }
         try await wait { downloads.current == nil }
         guard let existing = saved, existing.pathExtension == "litertlm",
               try Data(contentsOf: existing) == DownloadFixture.liteRT else {
-            throw SuperGemError("Не удалось проверить и установить файл LiteRT.")
+            throw NoikosError("Не удалось проверить и установить файл LiteRT.")
         }
 
         var unrelated = DownloadFixture.liteRT
@@ -142,7 +142,7 @@ enum DownloadTests {
         downloads.download(liteRT) { saved = $0 }
         try await wait { downloads.current == nil }
         guard saved == nil, downloads.error != nil, try Data(contentsOf: existing) == unrelated else {
-            throw SuperGemError("Загрузка перезаписала файл по занятому адресу.")
+            throw NoikosError("Загрузка перезаписала файл по занятому адресу.")
         }
     }
 
@@ -157,7 +157,7 @@ enum DownloadTests {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !complete() {
             guard ContinuousClock.now < deadline else {
-                throw SuperGemError("Истекло время проверки загрузки Studio.")
+                throw NoikosError("Истекло время проверки загрузки Studio.")
             }
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -184,7 +184,7 @@ private final class DownloadFixture: URLProtocol, @unchecked Sendable {
             if let data = try? JSONSerialization.data(withJSONObject: repositories) { send(data, url: url) }
             return
         }
-        if url.path == "/api/models/" + Self.featured.repo {
+        if url.path == "/api/models/" + Self.featured.repo + "/revision/main", url.query == "blobs=true" {
             let model = Self.featured
             let entries: [[String: Any]] = [model.file, "x-adapter.gguf", "x-00001-of-00002.gguf"].map {
                 ["rfilename": $0, "lfs": ["size": model.size, "sha256": model.sha256]]

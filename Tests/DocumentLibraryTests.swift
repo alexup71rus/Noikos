@@ -2,7 +2,7 @@ import Foundation
 import os
 import UIKit
 import XCTest
-@testable import SuperGem
+@testable import Noikos
 
 final class DocumentLibraryTests: XCTestCase {
     @MainActor func testMigrationAndRemovalKeepDefaultLibraryAndPersistSettings() async throws {
@@ -162,7 +162,7 @@ final class DocumentLibraryTests: XCTestCase {
         do {
             _ = try await read()
             XCTFail("Disabled source must not return cached text")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         try documents.setEnabled(true, id: DocumentSource.localID)
         _ = try await read()
         XCTAssertEqual(extractions.withLock { $0 }, 3)
@@ -171,7 +171,7 @@ final class DocumentLibraryTests: XCTestCase {
         do {
             _ = try await read()
             XCTFail("Deleted PDF must not return cached text")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         try writePDF("Restored")
         let restored = try await read()
         XCTAssertTrue((restored["text"] as? String ?? "").contains("Restored"))

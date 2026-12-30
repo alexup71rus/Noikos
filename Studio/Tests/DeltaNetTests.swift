@@ -42,10 +42,10 @@ enum DeltaNetTests {
             -0.058963189, 0.087192171, -0.027797206, -0.004593205, -0.087807237, 0.007370864,
             -0.032946519, 0.043436527, -0.111047991, 0, -0.000369520, -0.082095606
         ]
-        guard pass.output.count == expected.count else { throw SuperGemError("Wrong DeltaNet output size") }
+        guard pass.output.count == expected.count else { throw NoikosError("Wrong DeltaNet output size") }
         for index in expected.indices {
             guard abs(pass.output[index] - expected[index]) < 0.000002 else {
-                throw SuperGemError("DeltaNet forward mismatch at \(index): \(pass.output[index]) vs \(expected[index])")
+                throw NoikosError("DeltaNet forward mismatch at \(index): \(pass.output[index]) vs \(expected[index])")
             }
         }
 
@@ -57,7 +57,7 @@ enum DeltaNetTests {
         }
         for matrix in inputs.indices {
             guard actual[matrix].count == inputs[matrix].count else {
-                throw SuperGemError("Wrong DeltaNet gradient size")
+                throw NoikosError("Wrong DeltaNet gradient size")
             }
             for index in inputs[matrix].indices {
                 var changed = inputs
@@ -68,7 +68,7 @@ enum DeltaNetTests {
                 let numerical = Float((positive - negative) / (2 * Double(step)))
                 let error = abs(actual[matrix][index] - numerical)
                 guard error < 0.0001 + abs(numerical) * 0.002 else {
-                    throw SuperGemError(
+                    throw NoikosError(
                         "DeltaNet gradient mismatch at \(matrix)/\(index): \(actual[matrix][index]) vs \(numerical)"
                     )
                 }

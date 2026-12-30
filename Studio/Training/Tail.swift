@@ -24,7 +24,7 @@ struct LoRATail: Sendable {
               convolution.count == kernel * hidden, inputProjection.count == 3 * hidden * hidden,
               outputProjection.count == hidden * hidden, gate.count == width * hidden,
               up.count == width * hidden, down.count == width * hidden else {
-            throw SuperGemError("Размеры двух последних блоков LFM несовместимы.")
+            throw NoikosError("Размеры двух последних блоков LFM несовместимы.")
         }
     }
 }
@@ -59,7 +59,7 @@ struct TailPass {
               x.inputs.count == span * w.previousWidth, x.projected.count == span * h,
               x.residuals.count == span * h, x.targets.count == rows,
               a.count == rank * w.previousWidth, b.count == rank * h else {
-            throw SuperGemError("Повреждён контекст обучения двух блоков LFM.")
+            throw NoikosError("Повреждён контекст обучения двух блоков LFM.")
         }
         self.rank = rank
         self.b = b

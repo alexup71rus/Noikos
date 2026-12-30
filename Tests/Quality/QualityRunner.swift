@@ -9,14 +9,14 @@ struct RequestBudget {
 
     init(limit: Int, delay: Int = 5) throws {
         guard limit > 0, (5...3600).contains(delay) else {
-            throw SuperGemError("Укажите положительный лимит и паузу от 5 до 3600 секунд.")
+            throw NoikosError("Укажите положительный лимит и паузу от 5 до 3600 секунд.")
         }
         remaining = limit
         self.delay = delay
     }
 
     mutating func reserve(wait: (Duration) async throws -> Void) async throws {
-        guard remaining > 0 else { throw SuperGemError("Лимит запросов исчерпан.") }
+        guard remaining > 0 else { throw NoikosError("Лимит запросов исчерпан.") }
         try await wait(.seconds(delay))
         try Task.checkCancellation()
         remaining -= 1
@@ -80,7 +80,7 @@ final class QualityRunner {
                                              thinking: false, options: options, onText: text)
         #else
         case .gguf:
-            throw SuperGemError("Для GGUF подготовьте llama.cpp через Scripts/bootstrap.sh.")
+            throw NoikosError("Для GGUF подготовьте llama.cpp через Scripts/bootstrap.sh.")
         #endif
         }
     }
@@ -115,7 +115,7 @@ final class QualityRunner {
             } catch {
                 // Transport failures and exhausted budgets are not model judgements.
                 row.status = .error
-                row.detail = (error as? SuperGemError)?.message ?? "Ошибка запуска или соединения (\((error as NSError).code))"
+                row.detail = (error as? NoikosError)?.message ?? "Ошибка запуска или соединения (\((error as NSError).code))"
             }
             row.samples = samples
             results[index] = row
@@ -139,7 +139,7 @@ enum QualityCommand {
     static func main() async {
         do { try await run() }
         catch {
-            let message = (error as? SuperGemError)?.message ?? error.localizedDescription
+            let message = (error as? NoikosError)?.message ?? error.localizedDescription
             FileHandle.standardError.write(Data((message + "\n").utf8))
             exit(1)
         }
@@ -187,7 +187,7 @@ enum QualityCommand {
             print(report.overview)
             return
         }
-        let usage = SuperGemError("""
+        let usage = NoikosError("""
         Scripts/quality.sh [--check | --list]
         Scripts/quality.sh --show PATH | --compare BASELINE CURRENT
         Scripts/quality.sh --join OUTPUT PART1 PART2 ...
@@ -211,14 +211,14 @@ enum QualityCommand {
                   let delay = Int(flags["--delay"] ?? "5") else { throw usage }
             budget = try RequestBudget(limit: limit, delay: delay)
             let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: model)
-            guard profile.usesResponses, profile.tools else { throw SuperGemError("Нужна модель OpenAI Responses с инструментами.") }
+            guard profile.usesResponses, profile.tools else { throw NoikosError("Нужна модель OpenAI Responses с инструментами.") }
             let token: String?
             if flags["--key-stdin"] != nil {
                 guard isatty(STDIN_FILENO) == 0 else { throw usage }
                 token = readLine()
             } else { token = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] }
             guard let key = token, !key.isEmpty else {
-                throw SuperGemError("Для сетевого прогона нужен OPENAI_API_KEY.")
+                throw NoikosError("Для сетевого прогона нужен OPENAI_API_KEY.")
             }
             backend = .openAI(profile, key)
         } else if let file = flags["--gguf"], flags["--max-requests"] == nil, flags["--delay"] == nil, flags["--key-stdin"] == nil {
@@ -231,7 +231,7 @@ enum QualityCommand {
         var lock: Int32 = -1
         if backend.remote {
             lock = open(".build/quality/openai.lock", O_CREAT | O_WRONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW, 0o600)
-            guard lock >= 0 else { throw SuperGemError("Не удалось получить блокировку прогона OpenAI. Проверьте, не идёт ли другой запуск.") }
+            guard lock >= 0 else { throw NoikosError("Не удалось получить блокировку прогона OpenAI. Проверьте, не идёт ли другой запуск.") }
         }
         defer { if lock >= 0 { close(lock) } }
         let runner = QualityRunner(backend: backend, budget: budget)

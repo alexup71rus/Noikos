@@ -266,7 +266,7 @@ struct ToolEditor: View {
                 }
                 Toggle("Учитывать время запроса", isOn: $item.needsTime)
                 if !creating { Text("В сохранённых примерах останется прежняя схема.").muted() }
-                Text("Функция добавится в Studio. Исполнение в SuperGem требует отдельной реализации.").muted()
+                Text("Функция добавится в Studio. Исполнение в Noikos требует отдельной реализации.").muted()
             }.padding(21)
             ModalFooter(error: error) {
                 Button(creating ? "Создать" : "Сохранить") { save() }.mainAction().keyboardShortcut("s")
@@ -280,7 +280,7 @@ struct ToolEditor: View {
         var required = [String]()
         for field in fields {
             let name = field.name.clean
-            guard StudioJSON.validName(name), entries[name] == nil else { throw SuperGemError("Проверьте имена полей и уберите повторы.") }
+            guard StudioJSON.validName(name), entries[name] == nil else { throw NoikosError("Проверьте имена полей и уберите повторы.") }
             var property = ["type": field.kind]
             if !field.summary.clean.isEmpty { property["description"] = field.summary }
             entries[name] = property
@@ -300,7 +300,7 @@ struct ToolEditor: View {
                 item.parameters = data
             } else {
                 let specs = try WireFormat.readTools(data)
-                guard specs.count == 1, var spec = specs.first else { throw SuperGemError("Выберите описание одной функции.") }
+                guard specs.count == 1, var spec = specs.first else { throw NoikosError("Выберите описание одной функции.") }
                 spec.id = item.id
                 item = spec
             }

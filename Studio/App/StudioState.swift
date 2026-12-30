@@ -175,7 +175,7 @@ struct ProbeInput: Equatable {
     }
 
     func database() throws -> StudioLibrary {
-        guard let library else { throw SuperGemError("Библиотека недоступна.") }
+        guard let library else { throw NoikosError("Библиотека недоступна.") }
         return library
     }
 
@@ -238,7 +238,7 @@ struct ProbeInput: Equatable {
     func nameSet(_ name: String, create: Bool) throws {
         guard !name.clean.isEmpty, name.clean.count <= 64,
               !index.datasets.contains(where: { (create || $0.id != index.active) && !isStarter($0) && $0.name.localizedCaseInsensitiveCompare(name.clean) == .orderedSame }) else {
-            throw SuperGemError("Укажите уникальное название не длиннее 64 символов.")
+            throw NoikosError("Укажите уникальное название не длиннее 64 символов.")
         }
         if create {
             try saveSettings()
@@ -281,7 +281,7 @@ struct ProbeInput: Equatable {
     }
 
     func add(_ records: [StudioRecord]) throws {
-        guard let first = records.first else { throw SuperGemError("Нет примеров для добавления.") }
+        guard let first = records.first else { throw NoikosError("Нет примеров для добавления.") }
         try database().save(records, in: index.active)
         rows.append(contentsOf: records)
         if records.contains(where: \.suitable) { includeActiveDataset() }
@@ -358,7 +358,7 @@ struct ProbeInput: Equatable {
     func saveTool(_ tool: StudioTool) throws {
         _ = try tool.spec()
         guard !catalog.contains(where: { $0.id != tool.id && $0.name == tool.name }) else {
-            throw SuperGemError("Такое имя уже есть. Укажите другое имя функции.")
+            throw NoikosError("Такое имя уже есть. Укажите другое имя функции.")
         }
         try update { idx in
             if let i = idx.customTools.firstIndex(where: { $0.id == tool.id }) {
@@ -380,7 +380,7 @@ struct ProbeInput: Equatable {
     func saveSettings() throws {
         guard train != index.current.configuration else { return }
         guard (1...100).contains(train.epochs), (1...TrainingOptions.maximumBlocks).contains(train.blocks), (0...50).contains(train.validationPercent) else {
-            throw SuperGemError("Проверьте число эпох, блоков и долю диалогов для проверки.")
+            throw NoikosError("Проверьте число эпох, блоков и долю диалогов для проверки.")
         }
         try update { idx in
             if let i = idx.datasets.firstIndex(where: { $0.id == idx.active }) { idx.datasets[i].configuration = train }
@@ -593,7 +593,7 @@ extension StudioState {
     }
 
     func importPhone(_ preview: PhoneImport, name: String, target: UUID?, include: Bool) throws {
-        guard !run.busy else { throw SuperGemError("Дождитесь окончания вычисления.") }
+        guard !run.busy else { throw NoikosError("Дождитесь окончания вычисления.") }
         try saveSettings()
         let store = try database()
         var next = index
@@ -603,12 +603,12 @@ extension StudioState {
             return row
         }
         if let id = preview.existingDataset ?? target {
-            guard next.datasets.contains(where: { $0.id == id }) else { throw SuperGemError("Выберите набор.") }
+            guard next.datasets.contains(where: { $0.id == id }) else { throw NoikosError("Выберите набор.") }
             next.select(id)
         } else {
             guard !name.clean.isEmpty, name.clean.count <= 64,
                   !next.datasets.contains(where: { !isStarter($0) && $0.name.localizedCaseInsensitiveCompare(name.clean) == .orderedSame }) else {
-                throw SuperGemError("Укажите уникальное название не длиннее 64 символов.")
+                throw NoikosError("Укажите уникальное название не длиннее 64 символов.")
             }
             var created = Dataset(name: name.clean, starter: false)
             let bases = Set(additions.compactMap { $0.phone?.modelSHA256 })

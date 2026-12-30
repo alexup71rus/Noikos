@@ -1,7 +1,7 @@
-#if SUPERGEM_INTEGRATION
+#if NOIKOS_INTEGRATION
 import XCTest
 import UIKit
-@testable import SuperGem
+@testable import Noikos
 
 /// Run individual scenarios with the corresponding local assets. See docs/build.md.
 final class IntegrationTests: XCTestCase {

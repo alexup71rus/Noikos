@@ -37,7 +37,7 @@ struct CausalAttention {
               geometry.frequency.isFinite, geometry.frequency > 0, geometry.window >= 0,
               epsilon.isFinite, epsilon > 0,
               !jointGate || gate == nil, geometry.usesFactors == (factors != nil) else {
-            throw SuperGemError("Несовместимые параметры механизма внимания.")
+            throw NoikosError("Несовместимые параметры механизма внимания.")
         }
         let queryWidth = heads * d
         let keyWidth = kvHeads * d
@@ -48,7 +48,7 @@ struct CausalAttention {
               gate.map({ $0.count.isMultiple(of: heads) && $0.count / heads == rows }) ?? true,
               qNorm.count == d, kNorm.count == d,
               factors.map({ $0.count == half && $0.allSatisfy { $0.isFinite && $0 > 0 } }) ?? true else {
-            throw SuperGemError("Несовместимые размеры тензоров механизма внимания.")
+            throw NoikosError("Несовместимые размеры тензоров механизма внимания.")
         }
         self.rows = rows
         self.heads = heads
@@ -121,7 +121,7 @@ struct CausalAttention {
     }
 
     func backward(_ gradient: [Float]) throws -> (q: [Float], k: [Float], v: [Float], gate: [Float]?) {
-        guard gradient.count == output.count else { throw SuperGemError("Несовместимый градиент механизма внимания.") }
+        guard gradient.count == output.count else { throw NoikosError("Несовместимый градиент механизма внимания.") }
         let d = dimension
         var coreGradient = gradient
         var gateGradient: [Float]?

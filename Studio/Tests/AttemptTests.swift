@@ -233,6 +233,6 @@ enum AttemptTests {
     }
 
     private static func expect(_ condition: Bool, _ detail: String) throws {
-        guard condition else { throw SuperGemError("Проверка записи чата не пройдена. " + detail) }
+        guard condition else { throw NoikosError("Проверка записи чата не пройдена. " + detail) }
     }
 }

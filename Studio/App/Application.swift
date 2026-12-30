@@ -36,7 +36,7 @@ struct StudioApplication: App {
     private var state: StudioState { delegate.state }
 
     var body: some Scene {
-        Window("SuperGem Studio", id: "studio") {
+        Window("Noikos Studio", id: "studio") {
             StudioRoot(state: state)
                 .environment(state)
                 .environment(\.locale, Locale(identifier: "ru_RU"))
@@ -128,7 +128,7 @@ struct StudioRoot: View {
             .environment(state).environment(\.locale, Locale(identifier: "ru_RU")).tint(Color.brand)
             .background(Color.surface)
         }
-        .alert("SuperGem Studio", isPresented: Binding(get: { state.failure != nil }, set: { if !$0 { state.failure = nil } })) {
+        .alert("Noikos Studio", isPresented: Binding(get: { state.failure != nil }, set: { if !$0 { state.failure = nil } })) {
             Button("Закрыть", role: .cancel) {}
         } message: { Text(state.failure ?? "") }
     }
@@ -143,7 +143,7 @@ struct StudioSidebar: View {
                     Image(nsImage: ns).resizable().scaledToFit().frame(width: 37, height: 40)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("SuperGem").font(.system(size: 17, weight: .bold, design: .rounded))
+                    Text("Noikos").font(.system(size: 17, weight: .bold, design: .rounded))
                     Text("Studio").font(.system(size: 14, weight: .semibold, design: .rounded)).foregroundStyle(Color.brand)
                 }
             }

@@ -9,7 +9,7 @@ struct SkillsSmoke {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let files = FileManager.default
         defer { try? files.removeItem(at: root) }
-        let suite = "SuperGemTests.\(UUID().uuidString)"
+        let suite = "NoikosTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(false, forKey: "tools.weather")
@@ -22,6 +22,7 @@ struct SkillsSmoke {
                                                   "expenses", "game", "loom", "qr", "quiz", "randomizer", "recipes",
                                                   "reminders", "trip", "weather"], "\(library.errors)")
         precondition(library.disabledSkillIDs == ["weather", "currency", "reminders"])
+        precondition(defaults.stringArray(forKey: "noikos.skills.disabled") == ["currency", "reminders", "weather"])
         for id in ["weather", "currency", "reminders"] { library.setEnabled(true, for: id) }
         precondition(SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults).disabledSkillIDs.isEmpty)
         precondition(library.skills.filter(\.instant).map(\.id) == ["beacons", "game", "loom"])

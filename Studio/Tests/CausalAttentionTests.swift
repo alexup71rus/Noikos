@@ -76,10 +76,10 @@ enum CausalAttentionTests {
                 }
             }
         }
-        guard pass.output.count == expected.count else { throw SuperGemError("Wrong attention output size") }
+        guard pass.output.count == expected.count else { throw NoikosError("Wrong attention output size") }
         for index in expected.indices {
             guard abs(Double(pass.output[index]) - expected[index]) < 0.000002 else {
-                throw SuperGemError("Attention forward mismatch at \(index): \(pass.output[index]) vs \(expected[index])")
+                throw NoikosError("Attention forward mismatch at \(index): \(pass.output[index]) vs \(expected[index])")
             }
         }
 
@@ -91,7 +91,7 @@ enum CausalAttentionTests {
         }
         let widths = [queryWidth, keyWidth, keyWidth, heads]
         for matrix in inputs.indices {
-            guard actual[matrix].count == inputs[matrix].count else { throw SuperGemError("Wrong attention gradient size") }
+            guard actual[matrix].count == inputs[matrix].count else { throw NoikosError("Wrong attention gradient size") }
             let width = widths[matrix]
             let coordinates = rows < 32 || inputs[matrix].isEmpty ? Array(inputs[matrix].indices) :
                 [0, 1, 29, 30, 31, 32, 33, 34].flatMap { row in
@@ -106,7 +106,7 @@ enum CausalAttentionTests {
                 let numerical = Float((positive - negative) / (2 * Double(step)))
                 let error = abs(actual[matrix][index] - numerical)
                 guard error < 0.0001 + abs(numerical) * 0.002 else {
-                    throw SuperGemError(
+                    throw NoikosError(
                         "Attention gradient mismatch at \(matrix)/\(index): \(actual[matrix][index]) vs \(numerical)"
                     )
                 }

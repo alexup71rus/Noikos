@@ -205,7 +205,7 @@ enum OptimizerTests {
                 try optimizer.checkFrozenLogits(batch, referenceLogits: $0.baseAddress!)
             }
             throw Failure(message: "accepted inconsistent frozen logits")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         let loss = try optimizer.step(batch, training: false)
         try expect(abs(Double(loss) - log1p(exp(2.0))) < 1e-6, "training baseline uses restored LoRA")
         try expect(optimizer.a == weights.a && optimizer.b == weights.b, "frozen check preserves restored LoRA")
@@ -253,7 +253,7 @@ enum OptimizerTests {
             do {
                 _ = try optimizer.lossAndGradients(batch)
                 throw Failure(message: "accepted malformed or overflowing batch")
-            } catch is SuperGemError {
+            } catch is NoikosError {
                 try expect(optimizer.a == initialA && optimizer.b == initialB, "failed step leaves weights intact")
             }
         }
@@ -271,7 +271,7 @@ enum OptimizerTests {
         do {
             _ = try optimizer.lossAndGradients(batch)
             throw Failure(message: "accepted overflowing gradient")
-        } catch is SuperGemError {
+        } catch is NoikosError {
             try expect(optimizer.a == initialA && optimizer.b == initialB, "overflowing gradient leaves weights intact")
         }
     }

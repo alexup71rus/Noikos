@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import SuperGem
+@testable import Noikos
 
 final class SkillAuthorTests: XCTestCase {
     func testRussianRequestBuildsUsableDraftWithoutModel() throws {
@@ -138,11 +138,37 @@ final class SkillAuthorTests: XCTestCase {
     }
 
     @MainActor
+    func testUpgradeKeepsPreviousSkillChoicesAndOnlyUpdatesUneditedReminderFiles() throws {
+        let bundles = try XCTUnwrap(Bundle.main.url(forResource: "Bundled", withExtension: nil))
+        try withLibrary(bundledDirectory: bundles) { root, defaults, _ in
+            defaults.removeObject(forKey: "noikos.skills.disabled")
+            defaults.removeObject(forKey: "noikos.skills.migratedToolToggles")
+            defaults.set(["currency"], forKey: "supergem.skills.disabled")
+            defaults.set(true, forKey: "supergem.skills.migratedToolToggles")
+            defaults.set(false, forKey: "tools.weather")
+            let files = ["manifest.json", "skill.md"].map { root.appending(path: "reminders/" + $0) }
+            let original = try files.map { try String(contentsOf: $0, encoding: .utf8) }
+            for (file, contents) in zip(files, original) {
+                try contents.replacingOccurrences(of: "Noikos", with: "SuperGem").write(to: file, atomically: true, encoding: .utf8)
+            }
+            let reopened = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
+            XCTAssertEqual(reopened.disabledSkillIDs, ["currency"])
+            XCTAssertEqual(try files.map { try String(contentsOf: $0, encoding: .utf8) }, original)
+            reopened.setEnabled(true, for: "currency")
+            let custom = "Мой текст SuperGem"
+            try custom.write(to: files[1], atomically: true, encoding: .utf8)
+            let next = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
+            XCTAssertTrue(next.disabledSkillIDs.isEmpty)
+            XCTAssertEqual(try String(contentsOf: files[1], encoding: .utf8), custom)
+        }
+    }
+
+    @MainActor
     private func withLibrary(
         bundledDirectory: URL? = nil, _ body: (URL, UserDefaults, SkillLibrary) throws -> Void
     ) throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        let suiteName = "SuperGem.SkillAuthorTests.\(UUID().uuidString)"
+        let suiteName = "Noikos.SkillAuthorTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer {
             try? FileManager.default.removeItem(at: root)

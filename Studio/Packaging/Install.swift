@@ -5,7 +5,8 @@ import Foundation
 @main
 struct StudioInstaller {
     private static let identifier = "local.supergem.studio"
-    private static let appName = "SuperGem Studio.app"
+    private static let appName = "Noikos Studio.app"
+    private static let previousAppName = "SuperGem Studio.app"
     private static let fm = FileManager.default
 
     static func main() {
@@ -14,27 +15,27 @@ struct StudioInstaller {
         do {
             try install(source: paths[0], target: paths[1])
         } catch {
-            fputs("Не удалось установить SuperGem Studio. \(error.localizedDescription)\n", stderr)
+            fputs("Не удалось установить Noikos Studio. \(error.localizedDescription)\n", stderr)
             exit(EXIT_FAILURE)
         }
         do {
-            try seedModels(in: paths[2], support: paths[3])
+            try seedModels(in: paths[2], support: StudioStorage.location(in: paths[3]))
         } catch {
-            fputs("SuperGem Studio установлена. Не удалось подготовить список моделей. \(error.localizedDescription)\n", stderr)
+            fputs("Noikos Studio установлена. Не удалось подготовить список моделей. \(error.localizedDescription)\n", stderr)
             exit(EXIT_FAILURE)
         }
     }
 
     private static func install(source: URL, target: URL) throws {
         guard target.lastPathComponent == appName, Bundle(url: source)?.bundleIdentifier == identifier else {
-            throw SuperGemError("Неверная сборка SuperGem Studio.")
+            throw NoikosError("Неверная сборка Noikos Studio.")
         }
         try ensureClosed()
         _ = try canReplace(target)
 
         let parent = target.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        let staging = parent.appendingPathComponent(".SuperGemStudio-\(UUID().uuidString)", isDirectory: true)
+        let staging = parent.appendingPathComponent(".NoikosStudio-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
 
@@ -46,27 +47,42 @@ struct StudioInstaller {
         try verification.run()
         verification.waitUntilExit()
         guard verification.terminationStatus == 0 else {
-            throw SuperGemError("Проверка подписи пакета завершилась ошибкой.")
+            throw NoikosError("Проверка подписи пакета завершилась ошибкой.")
         }
 
         let replace = try canReplace(target)
+        let previous = parent.appendingPathComponent(previousAppName, isDirectory: true)
+        let previousIsStudio = try isStudio(previous)
         try ensureClosed()
-        let flags = UInt32(replace ? RENAME_SWAP : RENAME_EXCL)
+        if !replace, previousIsStudio {
+            // Keep the installed version available if the subsequent package swap fails.
+            guard Darwin.renamex_np(previous.path, target.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+        }
+        let flags = UInt32(replace || previousIsStudio ? RENAME_SWAP : RENAME_EXCL)
         guard Darwin.renamex_np(next.path, target.path, flags) == 0 else { throw posixError() }
+        if replace, previousIsStudio {
+            let retired = staging.appendingPathComponent(previousAppName, isDirectory: true)
+            guard Darwin.renamex_np(previous.path, retired.path, UInt32(RENAME_EXCL)) == 0 else { throw posixError() }
+        }
     }
 
     private static func ensureClosed() throws {
         guard NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty else {
-            throw SuperGemError("Закройте SuperGem Studio перед обновлением.")
+            throw NoikosError("Закройте Noikos Studio перед обновлением.")
         }
     }
 
     private static func canReplace(_ target: URL) throws -> Bool {
         guard let status = try fileStatus(target) else { return false }
         guard status.st_mode & S_IFMT == S_IFDIR, Bundle(url: target)?.bundleIdentifier == identifier else {
-            throw SuperGemError("Путь уже занят другим объектом: \(target.path)")
+            throw NoikosError("Путь уже занят другим объектом: \(target.path)")
         }
         return true
+    }
+
+    private static func isStudio(_ path: URL) throws -> Bool {
+        guard let status = try fileStatus(path), status.st_mode & S_IFMT == S_IFDIR else { return false }
+        return Bundle(url: path)?.bundleIdentifier == identifier
     }
 
     private static func seedModels(in build: URL, support: URL) throws {

@@ -60,7 +60,7 @@ struct EpochSelection {
     private(set) var best = 0
 
     mutating func record(_ loss: Float) throws {
-        guard loss.isFinite else { throw SuperGemError("Не удалось измерить ошибку на проверочных диалогах.") }
+        guard loss.isFinite else { throw NoikosError("Не удалось измерить ошибку на проверочных диалогах.") }
         validation.append(loss)
         if best == 0 || loss < validation[best - 1] { best = validation.count }
     }
@@ -98,12 +98,12 @@ private enum TrainingEngine {
 enum StudioTrainer {
     static func checkedPartitions(_ job: TrainingJob) throws -> (train: [StudioRecord], validation: [StudioRecord]) {
         let train = job.records.filter { $0.suitable && !$0.targets.isEmpty }
-        guard !train.isEmpty else { throw SuperGemError("Нет выбранных примеров.") }
+        guard !train.isEmpty else { throw NoikosError("Нет выбранных примеров.") }
         let validation = job.validation ?? []
         guard validation.allSatisfy({ $0.suitable && !$0.targets.isEmpty }),
               Set(train.map(\.id)).isDisjoint(with: validation.map(\.id)),
               Set(train.flatMap(QualitySplit.keys)).isDisjoint(with: validation.flatMap(QualitySplit.keys)) else {
-            throw SuperGemError("Проверьте отложенные диалоги. В них не должно быть обучающих примеров или черновиков.")
+            throw NoikosError("Проверьте отложенные диалоги. В них не должно быть обучающих примеров или черновиков.")
         }
         return (train, validation)
     }
@@ -113,12 +113,12 @@ enum StudioTrainer {
         let cfg = job.settings
         guard [4, 8, 16, 32].contains(cfg.rank), (1...100).contains(cfg.epochs),
               (0.000001...0.01).contains(cfg.rate), (1...256).contains(cfg.batch),
-              (512...16_384).contains(cfg.context) else { throw SuperGemError("Проверьте параметры обучения.") }
+              (512...16_384).contains(cfg.context) else { throw NoikosError("Проверьте параметры обучения.") }
         guard !job.name.clean.isEmpty, job.name.utf8.count <= 256, job.name.rangeOfCharacter(from: .controlCharacters) == nil else {
-            throw SuperGemError("Укажите короткое имя адаптера в одну строку.")
+            throw NoikosError("Укажите короткое имя адаптера в одну строку.")
         }
         guard job.target.isFileURL, !FileManager.default.fileExists(atPath: job.target.path) else {
-            throw SuperGemError("Выберите новый файл для адаптера.")
+            throw NoikosError("Выберите новый файл для адаптера.")
         }
         let (data, validation) = try checkedPartitions(job)
         send(.progress("Проверка базовой модели", 0.01))
@@ -290,7 +290,7 @@ enum StudioTrainer {
                     if let frozen = resources.frozen {
                         let blocks = try frozen(sample)
                         guard blocks.flatMap(\.targets) == sample.target else {
-                            throw SuperGemError("Целевые токены изменились.")
+                            throw NoikosError("Целевые токены изменились.")
                         }
                         if needsReplayCheck {
                             // Precomputed features carry no reference logits.
@@ -314,7 +314,7 @@ enum StudioTrainer {
                 try batch.flush(consume: step)
             }
             guard seen == count, seen > 0, cumulative.isFinite else {
-                throw SuperGemError("Не удалось обработать все токены ответа.")
+                throw NoikosError("Не удалось обработать все токены ответа.")
             }
             completed += count
             return Float(cumulative / Double(count))
@@ -372,7 +372,7 @@ enum StudioTrainer {
             changed = final.values.allSatisfy { pair in pair.b.contains { $0 != 0 } }
         }
         guard changed else {
-            throw SuperGemError("Параметры LoRA не изменились после округления до F16. Проверьте шаг обучения.")
+            throw NoikosError("Параметры LoRA не изменились после округления до F16. Проверьте шаг обучения.")
         }
         try FileManager.default.moveItem(at: snapshot(chosen), to: job.target)
         do {

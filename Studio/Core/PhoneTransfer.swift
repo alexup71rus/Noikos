@@ -28,11 +28,11 @@ enum PhoneTransfer {
             case .xcode:
                 "Для отправки установите актуальный Xcode и выберите его в настройках Command Line Tools."
             case .update:
-                "Обновите SuperGem на iPhone до сборки 24 или новее и откройте приложение."
+                "Обновите Noikos на iPhone до сборки 24 или новее и откройте приложение."
             case .appUnavailable:
-                "Studio не может открыть данные SuperGem на iPhone. Установите SuperGem из проекта и откройте приложение."
+                "Studio не может открыть данные Noikos на iPhone. Установите Noikos из проекта и откройте приложение."
             case .openApp:
-                "Откройте SuperGem на iPhone, затем повторите отправку."
+                "Откройте Noikos на iPhone, затем повторите отправку."
             case .interrupted:
                 "Отправка прервана. Проверьте подключение кабелем и повторите."
             case .invalid(let name):
@@ -64,15 +64,15 @@ enum PhoneTransfer {
             case .locked:
                 "Разблокируйте iPhone и повторите импорт."
             case .unavailable:
-                "iPhone или SuperGem недоступен. Проверьте подключение и откройте SuperGem на iPhone."
+                "iPhone или Noikos недоступен. Проверьте подключение и откройте Noikos на iPhone."
             case .xcode:
                 "Для импорта установите актуальный Xcode и выберите его в настройках Command Line Tools."
             case .empty, .fileMissing:
-                "В SuperGem на iPhone пока нет сохранённого чата."
+                "В Noikos на iPhone пока нет сохранённого чата."
             case .unsupported:
-                "Формат чата на iPhone не поддерживается. Проверьте версии SuperGem и SuperGem Studio."
+                "Формат чата на iPhone не поддерживается. Проверьте версии Noikos и Noikos Studio."
             case .interrupted:
-                "Чат не удалось прочитать целиком. Дождитесь окончания ответа в SuperGem и повторите импорт."
+                "Чат не удалось прочитать целиком. Дождитесь окончания ответа в Noikos и повторите импорт."
             }
         }
     }
@@ -338,7 +338,7 @@ enum PhoneTransfer {
 
     private static func temporaryDirectory() throws -> URL {
         try Task.checkCancellation()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SuperGem-" + UUID().uuidString)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Noikos-" + UUID().uuidString)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])

@@ -1,6 +1,6 @@
 import XCTest
 import UIKit
-@testable import SuperGem
+@testable import Noikos
 
 final class ToolRecoveryTests: XCTestCase {
     @MainActor func testSearchResultSurvivesOutputLimitForOrdinaryFollowUp() async throws {
@@ -1523,7 +1523,7 @@ final class ToolRecoveryTests: XCTestCase {
         do {
             _ = try await chat.hub.callSkillMCP(SkillServer(name: "calendar", url: url), tool: "lookup", arguments: [:])
             XCTFail("The connection should no longer be available.")
-        } catch is SuperGemError {}
+        } catch is NoikosError {}
         XCTAssertEqual(calls, 1)
     }
 
@@ -1619,7 +1619,7 @@ final class ToolRecoveryTests: XCTestCase {
                     XCTFail("No fallback to search"); return ""
                 }, webRead: { url in
                     XCTAssertEqual(url.absoluteString, original)
-                    throw SuperGemError("HTTP 403")
+                    throw NoikosError("HTTP 403")
                 })
             }, engine: engine)
             let requests = await engine.requests
@@ -1949,7 +1949,7 @@ private actor ToolRecoveryFixture: ChatInference {
             throw LocalEngineError.outputLimitReached
         case .waitForStop:
             try await Task.sleep(for: .seconds(30))
-            throw SuperGemError("Expected the request to be stopped.")
+            throw NoikosError("Expected the request to be stopped.")
         case let .failure(error): throw error
         case let .overflow(tokens, limit):
             options.onContext(ContextUsage(tokens: tokens, limit: limit))

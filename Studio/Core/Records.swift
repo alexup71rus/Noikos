@@ -16,7 +16,7 @@ enum StudioJSON {
 
     static func object(_ text: String, field: String) throws -> Object {
         guard let value = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? Object else {
-            throw SuperGemError("\(field) должны быть объектом JSON в фигурных скобках.")
+            throw NoikosError("\(field) должны быть объектом JSON в фигурных скобках.")
         }
         return value
     }
@@ -36,14 +36,14 @@ struct StudioTool: Codable, Hashable, Identifiable {
     var needsTime = false
 
     func spec() throws -> ToolSpec {
-        guard StudioJSON.validName(name) else { throw SuperGemError("Проверьте имя функции. Допустимы латинские буквы, цифры, точка, дефис и знак подчёркивания.") }
+        guard StudioJSON.validName(name) else { throw NoikosError("Проверьте имя функции. Допустимы латинские буквы, цифры, точка, дефис и знак подчёркивания.") }
         let schema = try StudioJSON.object(parameters, field: "Параметры \(name)")
         guard schema["type"] as? String == "object", JSONSerialization.isValidJSONObject(schema) else {
-            throw SuperGemError("Для \(name) нужна схема параметров с типом object.")
+            throw NoikosError("Для \(name) нужна схема параметров с типом object.")
         }
         try SkillSchema.check(schema)
         if let fields = schema["properties"] as? StudioJSON.Object, !fields.keys.allSatisfy(StudioJSON.validName) {
-            throw SuperGemError("Проверьте имена аргументов у \(name). Используйте латиницу, цифры, точку, дефис или подчёркивание.")
+            throw NoikosError("Проверьте имена аргументов у \(name). Используйте латиницу, цифры, точку, дефис или подчёркивание.")
         }
         return ToolSpec(name: name, summary: summary, schema: schema, needsMessageTimes: needsTime)
     }
@@ -55,10 +55,10 @@ struct StudioCall: Codable, Equatable, Identifiable {
     var arguments = "{}"
 
     func toolCall() throws -> ToolCall {
-        guard StudioJSON.validName(name) else { throw SuperGemError("Проверьте имя вызываемой функции.") }
+        guard StudioJSON.validName(name) else { throw NoikosError("Проверьте имя вызываемой функции.") }
         let values = try StudioJSON.object(arguments, field: "Аргументы \(name)")
         guard values.keys.allSatisfy(StudioJSON.validName) else {
-            throw SuperGemError("Проверьте имена аргументов функции \(name).")
+            throw NoikosError("Проверьте имена аргументов функции \(name).")
         }
         return ToolCall(id: id, name: name, arguments: values)
     }
@@ -162,7 +162,7 @@ struct StudioRecord: Codable, Equatable, Identifiable {
 
     func checkedTools() throws -> [ToolSpec] {
         let specs = try tools.map { try $0.spec() }
-        guard Set(specs.map(\.name)).count == specs.count else { throw SuperGemError("Имена функций должны быть уникальными.") }
+        guard Set(specs.map(\.name)).count == specs.count else { throw NoikosError("Имена функций должны быть уникальными.") }
         return specs
     }
 
@@ -244,11 +244,11 @@ struct StudioRecord: Codable, Equatable, Identifiable {
 
     // Only structural checks. The user decides whether the actual answer is good.
     func check() throws {
-        guard rawDraft == nil else { throw SuperGemError("Исправьте черновик до обучения.") }
+        guard rawDraft == nil else { throw NoikosError("Исправьте черновик до обучения.") }
         let specs = try checkedTools()
         let names = Set(specs.map(\.name))
         guard (2...256).contains(messages.count), messages.last?.role == .assistant else {
-            throw SuperGemError("Диалог должен завершаться ответом модели или вызовом функции.")
+            throw NoikosError("Диалог должен завершаться ответом модели или вызовом функции.")
         }
         var pending: Set<String> = []
         var all = Set<String>()
@@ -260,22 +260,22 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         var previous: MessageRole?
         for (index, message) in messages.enumerated() {
             let at = "Сообщение \(index + 1)"
-            guard message.role == .assistant || message.calls.isEmpty else { throw SuperGemError("\(at). Вызов функции возможен только в ответе.") }
+            guard message.role == .assistant || message.calls.isEmpty else { throw NoikosError("\(at). Вызов функции возможен только в ответе.") }
             // The phone accepts a completed card without a second, textual answer.
             let cardOnly = previous == .tool && message.role == .assistant && message.generation?.source == .automatic
             guard cardOnly || !message.text.clean.isEmpty || !message.calls.isEmpty else {
-                throw SuperGemError("\(at). Добавьте текст или вызов функции.")
+                throw NoikosError("\(at). Добавьте текст или вызов функции.")
             }
-            guard message.text.utf8.count <= 1_048_576 else { throw SuperGemError("\(at) слишком длинное.") }
+            guard message.text.utf8.count <= 1_048_576 else { throw NoikosError("\(at) слишком длинное.") }
             if !pending.isEmpty && message.role != .tool {
-                throw SuperGemError("\(at). Перед продолжением нужен результат каждого вызова.")
+                throw NoikosError("\(at). Перед продолжением нужен результат каждого вызова.")
             }
             switch message.role {
             case .system:
-                guard index == 0 else { throw SuperGemError("Системная инструкция может быть только в начале диалога.") }
+                guard index == 0 else { throw NoikosError("Системная инструкция может быть только в начале диалога.") }
             case .user:
                 guard previous == nil || previous == .system || previous == .assistant else {
-                    throw SuperGemError("\(at). Проверьте порядок реплик.")
+                    throw NoikosError("\(at). Проверьте порядок реплик.")
                 }
                 requestsJSON = LocalOutput.mentionsJSON(message.text)
                 if phone != nil || messages.dropFirst(index + 1).first?.availableTools != nil {
@@ -286,37 +286,37 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                 rounds = 0
             case .assistant:
                 guard previous == .user || previous == .tool else {
-                    throw SuperGemError("\(at). Перед ответом нужен запрос или результат функции.")
+                    throw NoikosError("\(at). Перед ответом нужен запрос или результат функции.")
                 }
                 let available = visibleTools(before: index, from: specs)
                 if let missing = message.availableTools?.first(where: { !names.contains($0) }) {
-                    throw SuperGemError("\(at). Нет описания доступной функции \(missing). Проверьте меню.")
+                    throw NoikosError("\(at). Нет описания доступной функции \(missing). Проверьте меню.")
                 }
                 if message.calls.isEmpty, !available.isEmpty, ChatGuidance.promisesToolAction(message.text) {
-                    throw SuperGemError("\(at). Модель пообещала действие без вызова функции. Проверьте ответ или добавьте вызов.")
+                    throw NoikosError("\(at). Модель пообещала действие без вызова функции. Проверьте ответ или добавьте вызов.")
                 }
                 if !requestsJSON, LocalOutput.isToolJSON(message.text, tools: available) {
-                    throw SuperGemError("\(at). Вызов функции записан как текст. Перенесите имя и аргументы в «Вызов функции» или исправьте ответ.")
+                    throw NoikosError("\(at). Вызов функции записан как текст. Перенесите имя и аргументы в «Вызов функции» или исправьте ответ.")
                 }
                 guard message.calls.count <= LocalOutput.maximumCalls else {
-                    throw SuperGemError("\(at). SuperGem поддерживает до \(LocalOutput.maximumCalls) вызовов в одном ответе.")
+                    throw NoikosError("\(at). Noikos поддерживает до \(LocalOutput.maximumCalls) вызовов в одном ответе.")
                 }
                 if !message.calls.isEmpty { rounds += 1 }
                 guard rounds <= ToolSpec.maximumRounds,
                       signatures.count + message.calls.count <= ToolSpec.maximumCallsPerRequest else {
-                    throw SuperGemError("\(at). На один запрос доступно до \(ToolSpec.maximumCallsPerRequest) вызовов за \(ToolSpec.maximumRounds) раундов.")
+                    throw NoikosError("\(at). На один запрос доступно до \(ToolSpec.maximumCallsPerRequest) вызовов за \(ToolSpec.maximumRounds) раундов.")
                 }
                 guard message.calls.filter({ $0.name == SkillCatalogSpecs.creation.name }).count <= 1 else {
-                    throw SuperGemError("\(at). В одном сообщении можно создать один черновик навыка.")
+                    throw NoikosError("\(at). В одном сообщении можно создать один черновик навыка.")
                 }
                 for call in message.calls {
                     let parsed = try call.toolCall()
-                    guard !call.id.isEmpty, all.insert(call.id).inserted else { throw SuperGemError("У вызовов должны быть разные идентификаторы.") }
+                    guard !call.id.isEmpty, all.insert(call.id).inserted else { throw NoikosError("У вызовов должны быть разные идентификаторы.") }
                     guard let declared = available.first(where: { $0.name == call.name }) else {
                         if names.contains(call.name) {
-                            throw SuperGemError("\(at). Функция \(call.name) недоступна на этом шаге. Проверьте меню и порядок вызовов.")
+                            throw NoikosError("\(at). Функция \(call.name) недоступна на этом шаге. Проверьте меню и порядок вызовов.")
                         }
-                        throw SuperGemError("Добавьте описание функции \(call.name) в этот пример.")
+                        throw NoikosError("Добавьте описание функции \(call.name) в этот пример.")
                     }
                     try SkillSchema.validate(parsed.arguments, against: declared.schema, path: call.name)
                     if call.name == "web_read", (phone != nil || message.guidance != nil || declared.summary == CoreToolSpecs.webRead.summary),
@@ -325,26 +325,26 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                     }
                     for key in declared.schema["required"] as? [String] ?? [] {
                         if let value = parsed.arguments[key] as? String, value.clean.isEmpty {
-                            throw SuperGemError("\(at). Заполните поле \(key) у \(call.name).")
+                            throw NoikosError("\(at). Заполните поле \(key) у \(call.name).")
                         }
                     }
                     let signature = try call.name + StudioJSON.encode(parsed.arguments)
                     guard signatures.insert(signature).inserted else {
-                        throw SuperGemError("\(at). Повторный вызов \(call.name) с теми же аргументами в ответ на один запрос.")
+                        throw NoikosError("\(at). Повторный вызов \(call.name) с теми же аргументами в ответ на один запрос.")
                     }
                     used.insert(call.name)
                     pending.insert(call.id)
                 }
             case .tool:
                 guard let id = message.resultFor, pending.remove(id) != nil else {
-                    throw SuperGemError("\(at). Выберите вызов, к которому относится результат.")
+                    throw NoikosError("\(at). Выберите вызов, к которому относится результат.")
                 }
                 guard Set(message.introduced).isSubset(of: names) else {
-                    throw SuperGemError("В списке открытых функций есть имя без описания.")
+                    throw NoikosError("В списке открытых функций есть имя без описания.")
                 }
                 for name in message.introduced {
                     guard !used.contains(name), opened.insert(name).inserted else {
-                        throw SuperGemError("\(at). Функция \(name) уже использована или открыта ранее.")
+                        throw NoikosError("\(at). Функция \(name) уже использована или открыта ранее.")
                     }
                 }
             }

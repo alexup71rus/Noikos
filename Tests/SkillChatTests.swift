@@ -1,5 +1,5 @@
 import XCTest
-@testable import SuperGem
+@testable import Noikos
 
 final class SkillChatTests: XCTestCase {
     func testLFMDeferredSchemaKeepsPrefixAndUsesOnlyEnabledFunctions() throws {
@@ -206,7 +206,7 @@ private actor SkillReloadFixture: ChatInference {
                   forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
         if changedDuringGeneration { return Reply(text: "Done.") }
         guard tools.contains(where: { $0.name == "render_fixture" }) else {
-            throw SuperGemError("Fixture renderer was unavailable before reload.")
+            throw NoikosError("Fixture renderer was unavailable before reload.")
         }
         try await change()
         changedDuringGeneration = true

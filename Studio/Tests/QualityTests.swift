@@ -28,7 +28,7 @@ enum QualityTests {
                 // LFM3 separates parallel XML calls with a blank line.
                 let textMatches = target.calls.isEmpty ? reply.text == target.text : reply.text.clean.isEmpty
                 guard score.exactCalls, textMatches else {
-                    throw SuperGemError("Training and inference dialects disagree for \(family.rawValue)")
+                    throw NoikosError("Training and inference dialects disagree for \(family.rawValue)")
                 }
             }
         }
@@ -53,7 +53,7 @@ enum QualityTests {
         let testIDs = Set(result.test.map(\.id))
         let connected = Set([a.id, b.id, c.id, d.id])
         guard testIDs.isDisjoint(with: connected) || connected.isSubset(of: testIDs) else {
-            throw SuperGemError("Quality split leaked connected prompts")
+            throw NoikosError("Quality split leaked connected prompts")
         }
         let reordered = QualitySplit.partition(Array(rows.reversed()), percent: 40)
         let disabled = QualitySplit.partition(rows, percent: 0)
@@ -63,14 +63,14 @@ enum QualityTests {
               disabled.test.isEmpty, disabled.train == rows.filter(\.suitable),
               singleGroup.test.isEmpty, singleGroup.train.count == 4,
               !allPercent.train.isEmpty, !allPercent.test.isEmpty else {
-            throw SuperGemError("Quality split size, eligibility or determinism")
+            throw NoikosError("Quality split size, eligibility or determinism")
         }
         let variants = [row("Где ёлка?"), row("Где елка.")]
         let current = QualitySplit.partition(variants, percent: 50)
         let legacy = QualitySplit.partition(variants, percent: 50, includeEquivalentPrompts: false)
         guard current.train == variants, current.test.isEmpty,
               legacy.train.count == 1, legacy.test.count == 1 else {
-            throw SuperGemError("Legacy split must keep its original grouping")
+            throw NoikosError("Legacy split must keep its original grouping")
         }
     }
 
@@ -106,7 +106,7 @@ enum QualityTests {
               !wrongType.valid, wrongType.exactNames, !wrongType.exactCalls,
               parsed.calls.first?.arguments["extra"] as? Int == 3, !extra.valid, extra.exactNames, !extra.exactCalls,
               mismatched.valid, mismatched.exactNames, !mismatched.exactCalls else {
-            throw SuperGemError("Quality scoring ignores argument types, duplicate counts or comparison keys")
+            throw NoikosError("Quality scoring ignores argument types, duplicate counts or comparison keys")
         }
 
         let text = Turn(role: "assistant", text: "1 1 2")
@@ -133,7 +133,7 @@ enum QualityTests {
               afterResult.textSimilarity == nil, afterResult.toolResultTextSimilarity == 2.0 / 3.0,
               afterResultWithWrongCall.toolResultTextSimilarity == 0, afterResultWithExpectedCall.toolResultTextSimilarity == 1,
               callOnlyAfterResult.toolResultTextSimilarity == nil else {
-            throw SuperGemError("Quality scoring misses invalid replies, false calls or the text proxy")
+            throw NoikosError("Quality scoring misses invalid replies, false calls or the text proxy")
         }
     }
 
@@ -157,7 +157,7 @@ enum QualityTests {
         guard pairs.gained == 1, pairs.lost == 1, pairs.avoided == 1, pairs.introduced == 1,
               pairs.followUps == .init(count: 2, before: 1, after: 1),
               pairs.menuChanges == .init(count: 3, before: 0, after: 2) else {
-            throw SuperGemError("Aggregate totals hid a regression in paired decisions")
+            throw NoikosError("Aggregate totals hid a regression in paired decisions")
         }
         let current = QualityReport(records: 1, assistantTurns: 3, toolTurns: 1, noCallTurns: 2,
                                     toolScenarios: 1, textTurns: 1, toolResultTextTurns: 2,
@@ -165,7 +165,7 @@ enum QualityTests {
         for report in [legacy, current] {
             let data = try JSONEncoder().encode(report)
             let decoded = try JSONDecoder().decode(QualityReport.self, from: data)
-            guard decoded == report else { throw SuperGemError("Quality report did not preserve optional post-tool metrics") }
+            guard decoded == report else { throw NoikosError("Quality report did not preserve optional post-tool metrics") }
         }
     }
 }

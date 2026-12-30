@@ -69,7 +69,7 @@ struct Dialogue {
 
     func declarations() throws -> [ToolSpec] {
         try tools.map {
-            guard let spec = Self.catalog[$0] else { throw SuperGemError("\(id) — неизвестный инструмент \($0)") }
+            guard let spec = Self.catalog[$0] else { throw NoikosError("\(id) — неизвестный инструмент \($0)") }
             return spec
         }
     }

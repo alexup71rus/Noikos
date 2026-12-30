@@ -48,23 +48,23 @@ struct TrainingOptions: Codable, Hashable {
         let enabled = Set(names)
         guard blocks > 0, blocks <= maxBlocks, blocks <= TrainingOptions.maximumBlocks,
               names.count == enabled.count, enabled.isSubset(of: available(blocks: blocks)) else {
-            throw SuperGemError("Количество блоков или выбранные проекции недоступны для этой модели.")
+            throw NoikosError("Количество блоков или выбранные проекции недоступны для этой модели.")
         }
         let result = layers.prefix(blocks).reversed().flatMap { $0 }.filter { enabled.contains($0.projection) }
         guard !result.isEmpty, result.count <= StudioAdapter.maximumTargets,
               result.allSatisfy({ (1...65_536).contains($0.input) && (1...65_536).contains($0.output) }) else {
-            throw SuperGemError("Проверьте размеры матриц и выбор проекций.")
+            throw NoikosError("Проверьте размеры матриц и выбор проекций.")
         }
         return result
     }
 
     func validate(blocks: Int, projections: [String], rank: Int) throws {
         let selection = try targets(blocks: blocks, projections: projections)
-        guard [4, 8, 16, 32].contains(rank) else { throw SuperGemError("Проверьте ранг LoRA.") }
+        guard [4, 8, 16, 32].contains(rank) else { throw NoikosError("Проверьте ранг LoRA.") }
         // F16 payload plus space for metadata, both tensor names and alignment.
         let bytes = selection.reduce(1024) { $0 + 256 + 2 * rank * ($1.input + $1.output) }
         guard bytes <= TrainingOptions.maximumBytes else {
-            throw SuperGemError("LoRA превысит 16 МБ. Уменьшите ранг, число блоков или проекций.")
+            throw NoikosError("LoRA превысит 16 МБ. Уменьшите ранг, число блоков или проекций.")
         }
     }
 }
@@ -97,7 +97,7 @@ struct DecoderLayout {
         let prefix = "blk.\(index)."
         let arch = header.architecture
         let liquid = arch == "lfm2" || arch == "lfm3"
-        let invalid = SuperGemError("Не удалось воспроизвести блок \(index + 1) этой модели. Проверьте формат GGUF.")
+        let invalid = NoikosError("Не удалось воспроизвести блок \(index + 1) этой модели. Проверьте формат GGUF.")
         var keys = [String]()
         var bytes = 0
         let projections = StudioAdapter.projections(for: arch)

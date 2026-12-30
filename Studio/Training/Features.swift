@@ -110,7 +110,7 @@ private final class FeatureTap {
         guard rows >= targets.count, rows > 0, inputs.count == width * rows,
               projected.count == hidden * rows, output.count == projected.count,
               residualName != nil || contribution.count == output.count else {
-            throw SuperGemError("Движок не вернул все тензоры для обучения. Проверьте архитектуру и версию llama.cpp.")
+            throw NoikosError("Движок не вернул все тензоры для обучения. Проверьте архитектуру и версию llama.cpp.")
         }
         if residualName == nil {
             // Recover the residual from the unadapted layer output.
@@ -156,7 +156,7 @@ struct TrainingOrder {
             guard let prior = originals.last, prior == i - 1,
                   samples[prior].sourceIndex == sample.sourceIndex,
                   samples[prior].target == sample.target else {
-                throw SuperGemError("Вариант меню не совпадает с исходной репликой.")
+                throw NoikosError("Вариант меню не совпадает с исходной репликой.")
             }
             if samples[prior].prefix != sample.prefix { variants[prior] = i }
         }
@@ -288,7 +288,7 @@ final class FrozenTrainingModel {
                     }
                     if !variant {
                         total += prefix.count + targets.count
-                        guard total < 20_000_000 else { throw SuperGemError("Слишком большой набор. Разделите его на части.") }
+                        guard total < 20_000_000 else { throw NoikosError("Слишком большой набор. Разделите его на части.") }
                     }
                     result.append(TrainingSequence(sourceIndex: i, prefix: prefix, target: targets, isVariant: variant))
                 }
@@ -302,12 +302,12 @@ final class FrozenTrainingModel {
                     }
                 }
             } catch LocalEngineError.promptTooLong {
-                throw SuperGemError("Пример \(i + 1) не помещается в \(limit) токенов. Увеличьте контекст или сократите диалог.")
+                throw NoikosError("Пример \(i + 1) не помещается в \(limit) токенов. Увеличьте контекст или сократите диалог.")
             } catch {
-                throw SuperGemError("Пример \(i + 1). \(error.localizedDescription)")
+                throw NoikosError("Пример \(i + 1). \(error.localizedDescription)")
             }
         }
-        guard !result.isEmpty else { throw SuperGemError("Нет ответов для обучения.") }
+        guard !result.isEmpty else { throw NoikosError("Нет ответов для обучения.") }
         if varyTools {
             result.removeAll { item in
                 guard item.isVariant else { return false }
@@ -373,7 +373,7 @@ final class FrozenTrainingModel {
             }
             guard llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0,
                   tap.output.count == width * (end - start) else {
-                throw SuperGemError("Движок не вернул вход выбранного блока. Проверьте версию llama.cpp.")
+                throw NoikosError("Движок не вернул вход выбранного блока. Проверьте версию llama.cpp.")
             }
             values += tap.output
             if reference, (start..<end).contains(first) {

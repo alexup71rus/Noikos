@@ -89,7 +89,7 @@ enum StudioEvent: Codable {
 typealias StudioSink = @Sendable (StudioEvent) -> Void
 
 struct ModelReference: Identifiable, Codable, Hashable {
-    let url: URL
+    private(set) var url: URL
     let name: String
     let architecture: String
     let bytes: Int64
@@ -121,9 +121,16 @@ struct ModelReference: Identifiable, Codable, Hashable {
             (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == Int(bytes)
     }
 
+    mutating func relocate(using paths: StudioModelPaths) {
+        guard let candidate = paths.relocated(url),
+              let moved = try? ModelReference(candidate, source: source),
+              moved.bytes == bytes, moved.architecture == architecture else { return }
+        url = moved.url
+    }
+
     init(_ url: URL, source: ModelFile? = nil) throws {
         let path = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard path.isFileURL else { throw SuperGemError("Выберите локальный файл.") }
+        guard path.isFileURL else { throw NoikosError("Выберите локальный файл.") }
         self.url = path
         self.source = source
         bytes = Int64(try path.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
@@ -132,10 +139,10 @@ struct ModelReference: Identifiable, Codable, Hashable {
             name = source.displayName
             return
         }
-        guard path.pathExtension.lowercased() == "gguf" else { throw SuperGemError("Выберите локальный файл GGUF.") }
+        guard path.pathExtension.lowercased() == "gguf" else { throw NoikosError("Выберите локальный файл GGUF.") }
         let header = try StudioGGUF(url: path)
         guard header.kind == "model", header.blockCount > 0 || source != nil else {
-            throw SuperGemError("Это не основная модель. Выберите полные веса GGUF.")
+            throw NoikosError("Это не основная модель. Выберите полные веса GGUF.")
         }
         inspectedModification = try? path.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         trainingOptions = header.trainingOptions

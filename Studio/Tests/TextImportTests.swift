@@ -154,7 +154,7 @@ enum TextImportTests {
               parsed.arguments["Tag"] as? String == "003", parsed.arguments["i"] as? Int == 1,
               parsed.arguments["d"] as? Double == 1.5, parsed.arguments["b"] as? Bool == false,
               parsed.arguments["m"] is StudioJSON.Object, parsed.arguments["p"] as? [Int] == [1, 2],
-              parsed.arguments["o"] == nil else { throw SuperGemError("Manual typed fields failed") }
+              parsed.arguments["o"] == nil else { throw NoikosError("Manual typed fields failed") }
         let invalid = complete.replacingOccurrences(of: "Аргумент b: нет", with: "Аргумент b: x")
         let repaired = StudioExchange.imported(invalid + "---\n" + complete, catalog: [stub])
         try expect(repaired.count == 2 && !repaired[0].suitable && repaired[1].suitable, "partial form repair")
@@ -163,6 +163,6 @@ enum TextImportTests {
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ subject: String) throws {
-        if !condition() { throw SuperGemError("Text import failed: \(subject)") }
+        if !condition() { throw NoikosError("Text import failed: \(subject)") }
     }
 }

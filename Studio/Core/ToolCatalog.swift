@@ -61,7 +61,7 @@ enum StudioToolCatalog {
                 return "«\(route.title)» → " + route.opens.joined(separator: ", ")
             }
             if !skills.isEmpty {
-                lines.append("Навыки SuperGem. Если навык ещё не активен, его открывает activate_skill с полем name. Справа перечислены функции, доступные после активации.\n" + skills.joined(separator: "\n"))
+                lines.append("Навыки Noikos. Если навык ещё не активен, его открывает activate_skill с полем name. Справа перечислены функции, доступные после активации.\n" + skills.joined(separator: "\n"))
             }
         }
         if names.contains(ToolSpec.loaderName) {
@@ -124,7 +124,7 @@ enum StudioToolCatalog {
         guard let data = Data(base64Encoded: studioBundledToolCatalog),
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cards = root["cards"] as? [[String: Any]] else {
-            throw SuperGemError("Повреждён список встроенных карточек.")
+            throw NoikosError("Повреждён список встроенных карточек.")
         }
         var instantCards: Set<String> = []
         let specs = try cards.map { card in
@@ -132,7 +132,7 @@ enum StudioToolCatalog {
                   let description = card["description"] as? String,
                   let schema = card["schema"] as? [String: Any],
                   let instant = card["instant"] as? Bool else {
-                throw SuperGemError("Повреждено описание встроенной карточки.")
+                throw NoikosError("Повреждено описание встроенной карточки.")
             }
             if instant { instantCards.insert(name) }
             let spec = SkillCatalogSpecs.card(name: name, description: description, schema: schema, instant: instant)

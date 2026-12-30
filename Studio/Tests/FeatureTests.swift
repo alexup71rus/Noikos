@@ -23,7 +23,7 @@ enum FeatureTests {
             StudioMessage(role: .assistant, text: String(repeating: "Red: two. Blue: three. Green: four. ", count: 32))
         ])
         guard let rendered = try frozen.sequences([sample]).first, rendered.prefix.count >= 129,
-              rendered.target.count >= 131 else { throw SuperGemError("Replay fixture is too short") }
+              rendered.target.count >= 131 else { throw NoikosError("Replay fixture is too short") }
         // The first target uses logits at input position 128. Its preceding
         // convolution history is in the previous chunk, which produces no logits.
         let seq = TrainingSequence(sourceIndex: 0, prefix: Array(rendered.prefix.prefix(129)),
@@ -32,7 +32,7 @@ enum FeatureTests {
         var chunkSizes = [Int]()
         var maxError: Float = 0
         try frozen.features(seq) { batch, logits in
-            guard let logits, let target = batch.targets.first else { throw SuperGemError("Missing logits or targets") }
+            guard let logits, let target = batch.targets.first else { throw NoikosError("Missing logits or targets") }
             let estimate = try optimizer.checkFrozenLogits(batch, referenceLogits: UnsafePointer(logits))
             let values = UnsafeBufferPointer(start: logits, count: head.vocabularySize)
             let m = Double(values.max()!)
@@ -44,7 +44,7 @@ enum FeatureTests {
         guard chunkSizes == [128, 3], observed == seq.target, maxError < 0.1,
               optimizer.a == initial.a, optimizer.b == initial.b,
               optimizer.previous?.a == initial.previous?.a, optimizer.previous?.b == initial.previous?.b else {
-            throw SuperGemError("Feature mismatch for \(blocks) blocks, chunks \(chunkSizes), max loss delta \(maxError)")
+            throw NoikosError("Feature mismatch for \(blocks) blocks, chunks \(chunkSizes), max loss delta \(maxError)")
         }
         print("Blocks", blocks, "aligned targets", observed.count, "chunks", chunkSizes, "max loss delta", maxError)
     }
@@ -68,7 +68,7 @@ extension FeatureTests {
         }
         let file = try StudioGGUF(url: path)
         guard file.kind == "adapter", file.baseHash == result.sha256, result.tokens > 3, result.steps > 1, result.before > result.after else {
-            throw SuperGemError("Training failed")
+            throw NoikosError("Training failed")
         }
         let engine = LocalEngine()
         let input = [Turn(role: "user", text: m())]
@@ -77,11 +77,11 @@ extension FeatureTests {
             _ = try await engine.generate(file: url, family: .auto, messages: input, tools: [], thinking: false,
                                           options: option, onText: { _ in })
             let reuse = await engine.reusedTokenCount
-            guard reuse == 0 else { throw SuperGemError("Reused stale KV cache") }
+            guard reuse == 0 else { throw NoikosError("Reused stale KV cache") }
         }
         let loads = await engine.weightLoadCount
         await engine.unload()
-        guard loads == 1 else { throw SuperGemError("Reopened base model") }
+        guard loads == 1 else { throw NoikosError("Reopened base model") }
         print("PASS", file.architecture, result.before, "->", result.after, "steps", result.steps)
     }
 }

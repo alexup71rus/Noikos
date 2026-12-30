@@ -1,2 +1,4 @@
+// Keep the app container and honor the old override in Signing.local.xcconfig.
 SUPERGEM_BUNDLE_ID = com.khodyrev.supergem
+NOIKOS_BUNDLE_ID = $(SUPERGEM_BUNDLE_ID)
 #include? "Signing.local.xcconfig"

@@ -393,7 +393,7 @@ struct ModelsPage: View {
                 found = .repositories(try await StudioCatalog.search(term))
             case .repository(let name):
                 guard !StudioCatalog.isAdapter(name) else {
-                    throw SuperGemError("Похоже, это готовый адаптер. Для обучения нужна базовая модель в формате GGUF.")
+                    throw NoikosError("Похоже, это готовый адаптер. Для обучения нужна базовая модель в формате GGUF.")
                 }
                 let compatible = try await HuggingFace.files(name)
                 let featuredLiteRT = ModelFile.featured.filter {

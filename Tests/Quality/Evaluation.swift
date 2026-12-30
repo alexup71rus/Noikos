@@ -41,14 +41,14 @@ enum EvaluationRunner {
         case .ordinary: break
         case .switchModel:
             guard let reset = ContextMemory.forScopeChange(from: "previous", to: "current", itemCount: history.count)
-                else { throw SuperGemError("История не была изолирована.") }
+                else { throw NoikosError("История не была изолирована.") }
             memory = reset
         case .compress:
             let cost = ContextMemory.estimatedTokens([Turn(role: "system", text: system)] + dialogue.history +
                                                     [dialogue.current], tools: tools)
             let saving = cost - context * 4 / 5 + ContextMemory.recapBytes(limit: context) / 3
             let prefix = ContextMemory.retiredPrefix(history, saving: saving, keepingRecent: 2)
-            guard cost > context, !prefix.isEmpty else { throw SuperGemError("Слишком короткий сценарий сжатия.") }
+            guard cost > context, !prefix.isEmpty else { throw NoikosError("Слишком короткий сценарий сжатия.") }
             memory = try await memory.compressed(history: prefix, limit: context, retainingRecent: false) { input in
                 let limit = min(220, max(64, ContextMemory.recapBytes(limit: context) / 5))
                 return try await generate(input, [], limit).text
@@ -100,7 +100,7 @@ enum EvaluationRunner {
             }
             turns.append(Turn(role: "tool", text: dialogue.steps[start].result, callID: call.id))
         }
-        throw SuperGemError("Превышено число шагов диалога.")
+        throw NoikosError("Превышено число шагов диалога.")
     }
 }
 
@@ -164,11 +164,11 @@ extension QualityReport {
         let grouped = Dictionary(grouping: parts.flatMap(\.results), by: \.id)
         guard let first = parts.min(by: { $0.started < $1.started }),
               parts.allSatisfy({ $0.model == first.model && $0.suiteVersion == first.suiteVersion }),
-              grouped.count == suite.count else { throw SuperGemError("Проверьте модель и набор диалогов.") }
+              grouped.count == suite.count else { throw NoikosError("Проверьте модель и набор диалогов.") }
         let rows = try suite.map { dialogue in
             guard let matches = grouped[dialogue.id], matches.count == 1, let row = matches.first,
                   row.expectedTools == dialogue.steps.map(\.name), row.status == .passed || row.status == .failed else {
-                throw SuperGemError("Пропуск, повтор или несовпадение сценария \(dialogue.id).")
+                throw NoikosError("Пропуск, повтор или несовпадение сценария \(dialogue.id).")
             }
             return row
         }
@@ -181,7 +181,7 @@ extension QualityReport {
         let report = try decoder.decode(Self.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
         guard report.suiteVersion == 1, !report.results.isEmpty,
               Set(report.results.map(\.id)).count == report.results.count else {
-            throw SuperGemError("Проверьте версию и состав отчёта.")
+            throw NoikosError("Проверьте версию и состав отчёта.")
         }
         return Self(model: report.model, started: report.started, results: report.results)
     }
@@ -209,7 +209,7 @@ extension QualityReport {
               baseline.results.map(\.id) == results.map(\.id),
               baseline.results.map(\.expectedTools) == results.map(\.expectedTools),
               [baseline, self].allSatisfy({ $0.summary.evaluated == $0.results.count }) else {
-            throw SuperGemError("Сравнивать можно только полные прогоны одинакового набора диалогов.")
+            throw NoikosError("Сравнивать можно только полные прогоны одинакового набора диалогов.")
         }
         let changed = zip(baseline.results, results).compactMap { old, new -> String? in
             guard old.status != new.status else { return nil }

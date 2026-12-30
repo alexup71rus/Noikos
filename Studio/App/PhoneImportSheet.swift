@@ -117,8 +117,8 @@ struct PhoneImportSheet: View {
                 guard devices.count == 1 else { choices = devices; return }
                 phone = first
             }
-            guard let bundle = Bundle.main.object(forInfoDictionaryKey: "SuperGemPhoneBundleID") as? String else {
-                throw SuperGemError("Переустановите Studio из проекта SuperGem с настроенной подписью.")
+            guard let bundle = Bundle.main.object(forInfoDictionaryKey: "NoikosPhoneBundleID") as? String else {
+                throw NoikosError("Переустановите Studio из проекта Noikos с настроенной подписью.")
             }
             loading = "Получаю сообщения и результаты инструментов…"
             let snapshot = try await PhoneTransfer.fetch(from: phone, bundleID: bundle)
