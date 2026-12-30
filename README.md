@@ -8,10 +8,12 @@
 
 Сохраните повторяющуюся задачу как навык. Например, «План поездки» может найти билеты и брони в ваших файлах и собрать расписание. Если подключить календарь через MCP, можно попросить помощника добавить туда события прямо из чата.
 
+На снимках — прогноз на три дня, план поездки по приложенному файлу и настройки источников. В примерах используются демонстрационные данные.
+
 <p align="center">
-  <a href="Screenshots/Chat/TripPlan.png"><img src="Screenshots/Chat/TripPlan.png" width="31%" alt="План поездки по билетам и бронированиям"></a>&nbsp;
-  <a href="Screenshots/Chat/Kiwix.png"><img src="Screenshots/Chat/Kiwix.png" width="31%" alt="Ответ о Байкале со ссылкой на офлайн-Википедию"></a>&nbsp;
-  <a href="Screenshots/Chat/ExchangeRate.png"><img src="Screenshots/Chat/ExchangeRate.png" width="31%" alt="Интерактивный график курса доллара по данным Банка России"></a>
+  <a href="Screenshots/Chat/Weather.png"><img src="Screenshots/Chat/Weather.png" width="31%" alt="Нойкос показывает прогноз погоды в Туле на три дня"></a>&nbsp;
+  <a href="Screenshots/Chat/Baikal.png"><img src="Screenshots/Chat/Baikal.png" width="31%" alt="Нойкос составляет план поездки на Байкал по текстовому файлу"></a>&nbsp;
+  <a href="Screenshots/Knowledge.png"><img src="Screenshots/Knowledge.png" width="31%" alt="Настройки роли, источников знаний, навыков и инструментов"></a>
 </p>
 
 ## Как начать
