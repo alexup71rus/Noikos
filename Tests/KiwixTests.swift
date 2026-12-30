@@ -16,6 +16,217 @@ final class KiwixTests: XCTestCase {
 }
 
 extension KiwixTests {
+    @MainActor func testUSBActivationExcludesFreshKiwixDirectoryFromBackup() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let kiwix = folder.appending(path: "Kiwix")
+        let store = KiwixStore(directory: kiwix, defaults: defaults)
+        defer {
+            store.setUSBActive(false)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        XCTAssertTrue(store.archives.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: kiwix.path))
+        store.setUSBActive(true)
+
+        XCTAssertNil(store.usbError)
+        let backup = try kiwix.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(backup.isExcludedFromBackup, true)
+    }
+
+    @MainActor func testUSBReceivesPartialAndRenamedRequestsOnlyWhileActive() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let store = KiwixStore(directory: folder, defaults: defaults)
+        defer {
+            store.setUSBActive(false)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        store.setUSBActive(true)
+        let usb = folder.appending(path: "USB")
+        XCTAssertEqual(try usb.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        let first = KiwixUSB.Request(id: UUID())
+        let request = usb.appending(path: "request.json")
+        try Data("{".utf8).write(to: request, options: .atomic)
+        try await Task.sleep(for: .milliseconds(200))
+        try JSONEncoder().encode(first).write(to: request)
+        let firstReply = try await usbReply(first.id, in: usb)
+        XCTAssertNil(firstReply.error)
+        XCTAssertTrue(firstReply.entries.isEmpty)
+        XCTAssertGreaterThanOrEqual(firstReply.availableBytes, 0)
+
+        store.setUSBActive(false)
+        let second = KiwixUSB.Request(id: UUID())
+        try JSONEncoder().encode(second).write(to: request, options: .atomic)
+        try await Task.sleep(for: .milliseconds(250))
+        let unchanged = try Data(contentsOf: usb.appending(path: "reply.json"))
+        XCTAssertEqual(try JSONDecoder().decode(KiwixUSB.Reply.self, from: unchanged).id, first.id)
+        store.setUSBActive(true)
+        let secondReply = try await usbReply(second.id, in: usb)
+        XCTAssertNil(secondReply.error)
+    }
+
+    @MainActor func testUSBRejectsCorruptUploadsAndExpiresOnlyOldUUIDFiles() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let store = KiwixStore(directory: folder, defaults: defaults)
+        defer {
+            store.setUSBActive(false)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let manager = FileManager.default
+        let usb = folder.appending(path: "USB")
+        try manager.createDirectory(at: usb, withIntermediateDirectories: true)
+        let expired = usb.appending(path: UUID().uuidString + ".upload")
+        let unrelated = usb.appending(path: "example.upload")
+        let path = usb.appending(path: "request.json")
+        for file in [expired, unrelated] {
+            try Data("old".utf8).write(to: file)
+            try manager.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -90_000)], ofItemAtPath: file.path)
+        }
+        store.setUSBActive(true)
+        XCTAssertFalse(manager.fileExists(atPath: expired.path))
+        XCTAssertTrue(manager.fileExists(atPath: unrelated.path))
+
+        let archive = KiwixArchive(id: UUID(), book: nil, title: "Test", size: 3, indexed: false, enabled: false)
+        let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let entry = KiwixUSB.Entry(archive: archive, sha256: sha256)
+        let request = KiwixUSB.Request(id: UUID(), upload: entry)
+        let upload = usb.appending(path: request.id.uuidString + ".upload")
+        try Data("abc".utf8).write(to: upload)
+        try JSONEncoder().encode(request).write(to: path, options: .atomic)
+        let reply = try await usbReply(request.id, in: usb)
+        XCTAssertNotNil(reply.error)
+        XCTAssertTrue(reply.entries.isEmpty)
+        XCTAssertTrue(store.archives.isEmpty)
+        XCTAssertFalse(manager.fileExists(atPath: upload.path))
+
+        let replyURL = usb.appending(path: "reply.json")
+        let stamp = try XCTUnwrap(KiwixUSB.FileStamp(replyURL))
+        store.setUSBActive(false)
+        let reopened = KiwixStore(directory: folder, defaults: defaults)
+        defer { reopened.setUSBActive(false) }
+        reopened.setUSBActive(true)
+        try JSONEncoder().encode(request).write(to: path, options: .atomic)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(KiwixUSB.FileStamp(replyURL), stamp)
+    }
+
+    @MainActor func testUSBRemovesStagedUploadAfterChecksumMismatch() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let store = KiwixStore(directory: folder, defaults: defaults)
+        defer {
+            store.setUSBActive(false)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        store.setUSBActive(true)
+        let usb = folder.appending(path: "USB")
+        let archive = KiwixArchive(id: UUID(), book: nil, title: "Test", size: 3, indexed: false, enabled: false)
+        let digestOfABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let request = KiwixUSB.Request(id: UUID(), upload: .init(archive: archive, sha256: digestOfABC))
+        let upload = usb.appending(path: request.id.uuidString + ".upload")
+        try Data("abd".utf8).write(to: upload)
+        try JSONEncoder().encode(request).write(to: usb.appending(path: "request.json"), options: .atomic)
+
+        let reply = try await usbReply(request.id, in: usb)
+        XCTAssertNotNil(reply.error)
+        XCTAssertTrue(reply.entries.isEmpty)
+        XCTAssertTrue(store.archives.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: upload.path))
+    }
+
+    @MainActor func testUSBUploadPendingWhenAppDeactivatesIsNotInstalledOnReturn() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite)
+        let store = KiwixStore(directory: folder, defaults: defaults)
+        defer {
+            store.setUSBActive(false)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        store.setUSBActive(true)
+        let usb = folder.appending(path: "USB")
+        let packed = try XCTUnwrap(Data(base64Encoded: Self.packedUSBTestZIM, options: .ignoreUnknownCharacters))
+        let data = try (packed as NSData).decompressed(using: .zlib) as Data
+        let id = UUID()
+        let upload = usb.appending(path: id.uuidString + ".upload")
+        try data.write(to: upload)
+        XCTAssertNoThrow(try ZIMReader.inspect(upload))
+        let handle = try FileHandle(forReadingFrom: upload)
+        defer { try? handle.close() }
+        let digest = try handle.sha256FromStart()
+        let archive = KiwixArchive(id: UUID(), book: nil, title: "Test", size: Int64(data.count), indexed: false, enabled: false)
+        let request = KiwixUSB.Request(id: id, upload: .init(archive: archive, sha256: digest))
+        try JSONEncoder().encode(request).write(to: usb.appending(path: "request.json"), options: .atomic)
+
+        // Deactivate on the same actor turn, before the queued watcher can read the request.
+        store.setUSBActive(false)
+        XCTAssertFalse(store.usbSyncing)
+        store.setUSBActive(true)
+        let interrupted = try await usbReply(id, in: usb)
+        XCTAssertNotNil(interrupted.error)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: upload.path))
+        XCTAssertTrue(store.archives.isEmpty)
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertFalse(files.contains { $0.hasSuffix(".zim") })
+
+        // An explicit retry in the new foreground session installs once, even
+        // if the Mac resends the same content under another request ID.
+        for _ in 0..<2 {
+            let retry = KiwixUSB.Request(id: UUID(), upload: request.upload)
+            let source = usb.appending(path: retry.id.uuidString + ".upload")
+            try data.write(to: source)
+            try JSONEncoder().encode(retry).write(to: usb.appending(path: "request.json"), options: .atomic)
+            let reply = try await usbReply(retry.id, in: usb)
+            XCTAssertNil(reply.error)
+            XCTAssertEqual(reply.entries.map(\.sha256), [digest])
+            XCTAssertEqual(store.archives.count, 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        }
+        let reopened = KiwixStore(directory: folder, defaults: defaults)
+        let saved = try XCTUnwrap(reopened.archives.first)
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: saved.id.uuidString + ".zim")), data)
+    }
+
+    // The compressed single-article ZIM fixture also used by the desktop USB tests.
+    private static let packedUSBTestZIM = """
+    7dy/axRBFAfwN3eXHySXH4ZAsJq18BcSL2ehkh9YpAhBg4EIhoC642bubnRv9tydSy5BSJqIllql
+    sRDBysLKOv4BSsqAIEkvaKNd0NnNxkTQCIKo8P3A29l5b97ebXVb7M3M+ESumbK0ce+sc+xt68Ou
+    F+H1/Orh+SYiytjofUCJL6nhdD5J3+cvpXlRq/nKE0YFuhB4Rpr+yIRSVE81RE0J/fP6oqr6KjJK
+    l8nIhinUfKH0vtMhryLCSJqRuin1nycAAAD4fazbHo7buGlD25ha0KYijfKci2peNRwRehU1J2dU
+    6AXamVJlLXxHRY5wSsqLf8btVDZqMlRVqY1TCkInKJV8paUTybj59N5v+EiR5e1H5JeJum10dUwn
+    DwXOmC+iKKfvuqPq49L40uorc+1GVFhhjPI5ambxc4h9GGG5nmaWTb51lnI99pCJq7m9zM6RUda2
+    ZH9wswAAAAAAAAAAAAAAAAAAAPAnMOJ9vI+O8m3+nr/jb/hz/oQ/4iu8zm/xq3ycD//qCgAAAAAA
+    AAAAAAAAAAAAAP8xty23GKkyY1Qk5rY3zeybdbcN1IJIaK8ShGmqNUObtqtIWbejiTYYsRbhhYFe
+    qLptdk7EcjNT42NuPkvrbK9m29bTCm+ntTnh12VUFTWjjC8HB4aMCMvSTApTGSy6HW205gtdrouy
+    lLrstjfT2m2lZ5PFbqedzQojSnXfjxvc5DYY8U2+SV18m3844G4BAAAAAAAAAAAAAAAAAADgH+G2
+    Z4iNFnbfLUhyjPg6X6dDyf//tw7uBwAAAAAAAAAAAAAAAAAAgL/BbW2JtyUgYhm3s2NvUwKbYO7O
+    kgzR6O5yZiN9O4DiPQfi4sRu0Z7TaFDXRtr27L5C7Eq8xUBygendC8Xhq8goXS4kOxBcDmdlKGcL
+    c8Wk5dvCWLKg0BA1JTTR8v2d7ON0fJmOr9PxczpS684QpOPJwgXx9M7WuTMrz3pPHPkkvwI=
+    """
+
+    private func usbReply(_ id: UUID, in directory: URL) async throws -> KiwixUSB.Reply {
+        let url = directory.appending(path: "reply.json")
+        for _ in 0..<120 {
+            if let data = try? Data(contentsOf: url), let reply = try? JSONDecoder().decode(KiwixUSB.Reply.self, from: data),
+               reply.id == id { return reply }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw NoikosError("Нет ответа USB на тестовый запрос.")
+    }
+
     private func sampleEntry() throws -> KiwixBook {
         let xml = """
         <feed xmlns="http://www.w3.org/2005/Atom"><totalResults>4</totalResults><startIndex>1</startIndex>

@@ -76,6 +76,17 @@ final class ChatStore: @unchecked Sendable {
     // Access only on queue.
     private var manifest: Manifest?
     private var firstUncommittedRow: Int?
+    private var pendingMirror: Data?
+
+    struct MirrorFailure: LocalizedError {
+        var errorDescription: String? { "Чат сохранён, но не удалось обновить резервную копию." }
+    }
+
+    private func updateMirror(_ data: Data) -> Bool {
+        let saved = (try? data.write(to: backupURL, options: Self.protection)) != nil
+        pendingMirror = saved ? nil : data
+        return saved
+    }
     private var loadFailed = false
     private var repair: Repair?
 
@@ -153,6 +164,21 @@ final class ChatStore: @unchecked Sendable {
         var damaged = Set<Int>()
         var photos = Set<UUID>()
         var lostPhotos = Set<UUID>()
+        // Only a different checkpoint of this exact in-flight turn can supply
+        // text. Never replay older tool calls, approvals, or hidden reasoning.
+        func checkpoint(_ position: Int, expected: UUID?) -> ChatItem? {
+            guard let latest, latest.generating, position == latest.rows.count - 1,
+                  let expected, let prior = try? decodeIndex(backup), prior.generating,
+                  prior.messageIDs == latest.messageIDs, prior.currentScope == latest.currentScope,
+                  prior.contextStart == latest.contextStart, prior.roleID == latest.roleID,
+                  prior.rows.dropLast() == latest.rows.dropLast(), prior.rows[position] != latest.rows[position],
+                  let data = try? read(rowURL(prior.rows[position])),
+                  let row = try? decoder.decode(Row.self, from: data),
+                  row.item.id == expected, !row.item.user, row.item.unavailable != true,
+                  !row.item.text.isEmpty, seen.insert(expected).inserted else { return nil }
+            return ChatItem(id: expected, user: false, text: row.item.text, unavailable: true,
+                            createdAt: row.item.createdAt)
+        }
         func readRow(_ position: Int) throws -> ChatItem {
             let id = index.rows[position]
             let user = position.isMultiple(of: 2)
@@ -161,6 +187,7 @@ final class ChatStore: @unchecked Sendable {
                   row.item.user == user, expected == nil || row.item.id == expected,
                   seen.insert(row.item.id).inserted else {
                 damaged.insert(position)
+                if let answer = checkpoint(position, expected: expected) { return answer }
                 // Preserve both the position and the identity of the lost message.
                 // Pairing its neighbour with another turn would change the conversation.
                 return ChatItem(id: expected ?? UUID(), user: user, unavailable: true)
@@ -192,7 +219,7 @@ final class ChatStore: @unchecked Sendable {
         } else {
             items = try index.rows.indices.map(readRow)
         }
-        let missing = items.count(where: { $0.unavailable == true })
+        let missing = items.count(where: { $0.unavailable == true && $0.text.isEmpty })
         guard missing < items.count else {
             throw NoikosError("Не удалось прочитать сообщения чата.")
         }
@@ -200,6 +227,10 @@ final class ChatStore: @unchecked Sendable {
                                   memory: index.memory, usage: index.usage, generating: index.generating,
                                   usageIsEstimate: index.usageIsEstimate, roleID: index.roleID)
         var notices: [String] = []
+        let recoveredAnswer = items.contains { !$0.user && $0.unavailable == true && !$0.text.isEmpty }
+        if recoveredAnswer {
+            notices.append("Начало прерванного ответа восстановлено из копии. Проверьте последние действия перед повтором.")
+        }
         if validated == nil {
             notices.append("Сообщения восстановлены. Модель начнёт с нового контекста.")
         } else if latest == nil {
@@ -210,7 +241,7 @@ final class ChatStore: @unchecked Sendable {
         } else if !lostPhotos.isEmpty {
             notices.append("Некоторые фотографии недоступны.")
         }
-        if latest == nil || missing > 0 { notices.append("Проверьте последние действия перед повтором.") }
+        if !recoveredAnswer && (latest == nil || missing > 0) { notices.append("Проверьте последние действия перед повтором.") }
         if !damaged.isEmpty {
             result.memory = ContextMemory(start: index.contextStart)
             result.usage = 0
@@ -225,6 +256,7 @@ final class ChatStore: @unchecked Sendable {
             // Publish a readable index for the next launch and for Studio. Keep
             // the in-memory transcript usable if the disk is temporarily full.
             do { try commit(result, changedFrom: items.count) }
+            catch let failure as MirrorFailure { notices.append(failure.localizedDescription) }
             catch { notices.append("Не удалось сохранить восстановленную историю.") }
         } else if let primary {
             // Seed a mirror for existing v1 histories and finish an interrupted mirror update.
@@ -252,8 +284,9 @@ final class ChatStore: @unchecked Sendable {
         }
         let first = min(row, firstUncommittedRow ?? row, manifest?.rows.count ?? 0)
         firstUncommittedRow = first
-        try write(snapshot, from: first)
+        let mirrored = try write(snapshot, from: first)
         firstUncommittedRow = nil
+        if !mirrored { throw MirrorFailure() }
     }
 
     // Drain queued writes before a move or deletion. A recovered interrupted answer
@@ -262,8 +295,15 @@ final class ChatStore: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 continuation.resume(with: Result {
-                    guard let row = self.firstUncommittedRow, let snapshot else { return }
-                    try self.commit(snapshot, changedFrom: row)
+                    guard let snapshot else { return }
+                    // A failed primary still blocks navigation. Once committed, retry
+                    // only the mirror, without rewriting rows or trapping the user.
+                    if let row = self.firstUncommittedRow {
+                        do { try self.commit(snapshot, changedFrom: row) }
+                        catch is MirrorFailure { return }
+                    } else if let data = self.pendingMirror {
+                        _ = self.updateMirror(data)
+                    }
                 })
             }
         }
@@ -279,6 +319,7 @@ final class ChatStore: @unchecked Sendable {
                     // Clearing a new chat needs no disk write.
                 }
                 self.manifest = nil
+                self.pendingMirror = nil
                 self.firstUncommittedRow = nil
                 self.loadFailed = false
                 self.repair = nil
@@ -307,7 +348,7 @@ final class ChatStore: @unchecked Sendable {
         }
     }
 
-    private func write(_ snapshot: ChatSnapshot, from changedRow: Int) throws {
+    private func write(_ snapshot: ChatSnapshot, from changedRow: Int) throws -> Bool {
         if !FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
@@ -365,8 +406,10 @@ final class ChatStore: @unchecked Sendable {
         // roll back its rows or delete anything referenced by the older mirror.
         let repairing = repair != nil
         repair = nil
-        try data.write(to: backupURL, options: Self.protection)
-        guard !repairing else { return }
-        for id in oldRows.dropFirst(changedRow) { try? FileManager.default.removeItem(at: rowURL(id)) }
+        guard updateMirror(data) else { return false }
+        if !repairing {
+            for id in oldRows.dropFirst(changedRow) { try? FileManager.default.removeItem(at: rowURL(id)) }
+        }
+        return true
     }
 }

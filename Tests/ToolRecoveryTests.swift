@@ -7,6 +7,25 @@ import NoikosSearchKit
 
 final class ToolRecoveryTests: XCTestCase {
 #if canImport(NoikosSearchKit)
+    @MainActor func testCancelledIndexWriteAndDedicatedOfflineStorage() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let database = root.appending(path: "Search/noikos-search.sqlite3")
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await PublicTools.localSearch(database, request: ["op": "stats"])
+        let directory = database.deletingLastPathComponent()
+        XCTAssertEqual(try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        let stop = Progress(totalUnitCount: 1)
+        stop.cancel()
+        do {
+            _ = try await NoikosSearchCore.run(database, [
+                "op": "add", "url": "https://archive.test/article", "title": "Справка", "text": "Поздняя запись"
+            ], progress: stop)
+            XCTFail("Cancelled write should not succeed")
+        } catch {}
+        let result = try await PublicTools.localSearch(database, request: ["op": "stats"])
+        XCTAssertEqual(result["pages"] as? Int, 0)
+    }
+
     @MainActor func testStoppedRefreshSurvivesReopeningAndPreservesOfflineCopy() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let database = folder.appendingPathComponent("search.sqlite3")
@@ -1234,6 +1253,11 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(roleInstruction.contains("работает на сервере"))
         let restored = try JSONDecoder().decode(ChatGuidance.self, from: JSONEncoder().encode(role))
         XCTAssertEqual(restored.instruction(tools: menu), roleInstruction)
+        let original = try JSONDecoder().decode(ChatGuidance.self, from: Data(
+            #"{"roleID":"default","automaticSearch":true,"hasSkill":false,"atLimit":false}"#.utf8))
+        let replay = original.instruction(tools: menu)
+        XCTAssertTrue(replay.hasPrefix("Ты Noikos. Учитывай предыдущие реплики."))
+        XCTAssertFalse(replay.contains("подключённой папке"))
     }
 
     @MainActor func testEditedRoleReachesRetryAndContinuationButOnlyIDIsSaved() async throws {
@@ -1688,6 +1712,58 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(chat.availableTools.contains { $0.name == "reminder_add" })
     }
 
+    @MainActor func testHarnessAndSharedFolderThenFailedLinkPreserveActualStepMenus() async throws {
+        let address = "https://github.com/alexup71rus/Noikos"
+        let engine = ToolRecoveryFixture([
+            .call("load_tools", ["category": "Документы"]), .call("library_list", [:]), .text("Готово."),
+            .call("web_read", ["url": address]), .text("Сбой чтения.")
+        ])
+        let chat = try await submit("В какой среде ты работаешь? Посмотри список общих папок.",
+            followUps: ["Изучи проект \(address)"], approve: true, makeHub: { store, archives in
+                ToolHub(defaults: store, kiwix: archives, webRead: { url in
+                    XCTAssertEqual(url.absoluteString, address)
+                    throw WebArticle.AddressError.synthetic
+                })
+            }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 5)
+        let first = try XCTUnwrap(requests.first)
+        let system = try XCTUnwrap(first.messages.first)
+        XCTAssertTrue(system.contains("Noikos для iPhone"))
+        XCTAssertTrue(system.contains("подключённой папке"))
+        XCTAssertTrue(system.contains("HTTPS-ссылку"))
+        XCTAssertFalse(first.tools.contains("web_read"))
+        XCTAssertTrue(first.tools.contains("load_tools"))
+        XCTAssertTrue(requests.dropFirst().first?.tools.contains("library_list") == true)
+        XCTAssertTrue(requests.dropFirst(2).first?.results.last?.contains("Library") == true)
+        let answer = try XCTUnwrap(chat.items.last)
+        XCTAssertEqual(answer.activities.last?.result, WebArticle.AddressError.synthetic.localizedDescription)
+        XCTAssertEqual(answer.activities.last?.failed, true)
+        XCTAssertTrue(answer.sources.isEmpty)
+        XCTAssertEqual(answer.toolNamesByStep, requests.suffix(2).map(\.tools))
+        XCTAssertEqual(answer.generationByStep?.map(\.source), [.model, .model])
+        XCTAssertTrue(answer.toolNamesByStep?.first?.contains("web_read") == true)
+        XCTAssertEqual(answer.toolNamesByStep?.last, [])
+        XCTAssertEqual(answer.guidanceByStep?.last?.reader, .finished)
+        let last = try XCTUnwrap(requests.last)
+        XCTAssertTrue(last.messages[0].contains("Попытка чтения"))
+        XCTAssertTrue(last.results.last?.contains("VPN") == true)
+        XCTAssertTrue(last.results.last?.contains("next_step") == true)
+        XCTAssertEqual(last.fingerprint, answer.generationByStep?.last?.fingerprint)
+
+        // Serialize the same call and failure for Luna, without credentials or network access.
+        let profile = CloudDiscovery.inferred(base: "https://api.openai.com/v1", model: "gpt-6-luna")
+        let user = Turn(role: "user", text: "Изучи проект \(address)")
+        let messages = [Turn(role: "system", text: last.messages[0]), user] + answer.toolTurns
+        let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: [])
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+        XCTAssertNil(body["tools"])
+        XCTAssertTrue((input.first?["content"] as? String)?.contains("Попытка чтения") == true)
+        XCTAssertEqual(input.first { $0["type"] as? String == "function_call" }?["name"] as? String, "web_read")
+        XCTAssertEqual(input.last?["output"] as? String, last.results.last)
+    }
+
     @MainActor func testLinkedArticleUsesExactUserURLAndRecordsEvidenceForStudio() async throws {
         let address = "https://claude.com/resources/articles/how-teams-evaluate-new-models"
         for (text, group) in [("Коротко расскажи о чём статья: " + address, nil as ToolGroup?),
@@ -1764,6 +1840,50 @@ final class ToolRecoveryTests: XCTestCase {
         }
     }
 
+    func testReaderRequiresAVerifiedTunnelForSyntheticDNS() throws {
+        func classify(_ text: String, tunnel: Bool = false) throws -> WebArticle.Destination {
+            func resolve<T>(_ value: inout T) -> WebArticle.Destination {
+                withUnsafePointer(to: &value) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socket in
+                        WebArticle.destination(socket) { target in
+                            XCTAssertEqual(Int32(target.pointee.sa_family), AF_INET)
+                            return tunnel
+                        }
+                    }
+                }
+            }
+            if text.contains(":") {
+                var socket = sockaddr_in6()
+                socket.sin6_family = sa_family_t(AF_INET6)
+                guard inet_pton(AF_INET6, text, &socket.sin6_addr) == 1 else { throw URLError(.badURL) }
+                return resolve(&socket)
+            }
+            var socket = sockaddr_in()
+            socket.sin_family = sa_family_t(AF_INET)
+            guard inet_pton(AF_INET, text, &socket.sin_addr) == 1 else { throw URLError(.badURL) }
+            return resolve(&socket)
+        }
+        XCTAssertEqual(try classify("140.82.121.3"), .internet)
+        XCTAssertEqual(try classify("2606:50c0:8000::154"), .internet)
+        for ip in ["198.18.1.9", "198.19.10.8", "::ffff:198.18.1.9"] {
+            XCTAssertEqual(try classify(ip), .synthetic)
+            XCTAssertEqual(try classify(ip, tunnel: true), .internet)
+        }
+        XCTAssertEqual(try classify("64:ff9b::c612:0109", tunnel: true), .synthetic)
+        for ip in ["127.0.0.1", "10.1.1.1", "192.168.0.1", "::1", "fe80::a", "fd00::1",
+                   "::ffff:10.0.0.1", "64:ff9b::c0a8:0001"] {
+            XCTAssertEqual(try classify(ip, tunnel: true), .local)
+        }
+        XCTAssertNoThrow(try WebArticle.validate([.internet]))
+        XCTAssertThrowsError(try WebArticle.validate([.synthetic])) {
+            XCTAssertEqual($0 as? WebArticle.AddressError, .synthetic)
+        }
+        XCTAssertThrowsError(try WebArticle.validate([.internet, .local])) {
+            XCTAssertEqual($0 as? WebArticle.AddressError, .mixed)
+        }
+        XCTAssertThrowsError(try WebArticle.validate([.restricted]))
+    }
+
     func testWebArticleScopeAndContext() throws {
         let url = "https://example.org/post?q=x&doc=2"
         let plain = "https://example.org/post"
@@ -1778,10 +1898,10 @@ final class ToolRecoveryTests: XCTestCase {
                      "https://x@example.org", "https://example.org:8080/"] {
             XCTAssertThrowsError(try WebArticle.publicHost(XCTUnwrap(URL(string: link))))
         }
-        XCTAssertFalse(WebArticle.isPublicIPv4(192, 168))
-        XCTAssertFalse(WebArticle.isPublicIPv4(172, 20))
-        XCTAssertFalse(WebArticle.isPublicIPv4(169, 254))
-        XCTAssertTrue(WebArticle.isPublicIPv4(93, 184))
+        XCTAssertEqual(WebArticle.destinationIPv4(192, 168, 1), .local)
+        XCTAssertEqual(WebArticle.destinationIPv4(172, 20, 1), .local)
+        XCTAssertEqual(WebArticle.destinationIPv4(169, 254, 1), .local)
+        XCTAssertEqual(WebArticle.destinationIPv4(93, 184, 1), .internet)
         let article = WebArticle(url: try XCTUnwrap(URL(string: url)), title: "Heading",
             text: "Beginning.\n" + String(repeating: "Абзац про инструменты и их применение.\n", count: 800) + "Conclusion.")
         let limit = 4096

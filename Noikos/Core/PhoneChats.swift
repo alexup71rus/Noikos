@@ -31,8 +31,22 @@ private struct PhoneHistoryFiles: Sendable {
     }
 
     func write(_ header: PhoneConversation, to folder: URL) throws {
-        try PropertyListEncoder().encode(header).write(to: folder.appending(path: "Title.plist"),
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let url = folder.appending(path: "Title.plist")
+        let data = try PropertyListEncoder().encode(header)
+        var displaced: URL?
+        if let mode = try entryMode(url), mode != S_IFREG {
+            // Keep an unexpected directory or link with its own conversation.
+            // Never descend into it or write through it.
+            let backup = folder.appending(path: "Title.backup-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: url, to: backup)
+            displaced = backup
+        }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            if let displaced { try? FileManager.default.moveItem(at: displaced, to: url) }
+            throw error
+        }
     }
 
     func archived(excluding activeID: UUID) throws
@@ -51,6 +65,8 @@ private struct PhoneHistoryFiles: Sendable {
             if case .success(let row?) = header {
                 candidates.append((row, folder, slot, false))
             } else {
+                // A switch can preserve unreadable title metadata without a transcript.
+                if (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["Title.plist"] { continue }
                 let values = try? folder.resourceValues(forKeys: [.contentModificationDateKey])
                 let fallback = PhoneConversation(id: slot, title: "Сохранённый чат",
                                                  modified: values?.contentModificationDate ?? .distantPast)
@@ -126,6 +142,12 @@ private struct PhoneHistoryFiles: Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
+    private func swapWithCurrent(_ incoming: URL) throws {
+        guard renamex_np(current.path, incoming.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     func exchange(outgoing: PhoneConversation?, incoming: URL?, restoredIdentity: PhoneConversation?) async throws -> URL? {
         let files = FileManager.default
         if let incoming {
@@ -138,9 +160,7 @@ private struct PhoneHistoryFiles: Sendable {
         if let outgoing {
             try write(outgoing, to: current)
             if let incoming {
-                guard renamex_np(current.path, incoming.path, UInt32(RENAME_SWAP)) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
+                try swapWithCurrent(incoming)
                 return incoming
             }
             var directory = archive
@@ -153,11 +173,24 @@ private struct PhoneHistoryFiles: Sendable {
             return slot
         }
         if let incoming {
-            // An unused chat has no directory. Only remove an empty directory left by a failed save.
-            if files.fileExists(atPath: current.path), rmdir(current.path) != 0 {
+            guard try isDirectory(current, allowOtherFileTypes: false) else {
+                try files.moveItem(at: incoming, to: current)
+                return nil
+            }
+            // ChatStore also treats a lone title as empty. Exchange first so
+            // a failed switch cannot lose that title or the incoming history.
+            let entries = try files.contentsOfDirectory(atPath: current.path)
+            guard entries.isEmpty || entries == ["Title.plist"] else {
                 throw NoikosError("В папке текущего чата остались данные. Переключение отменено.")
             }
-            try files.moveItem(at: incoming, to: current)
+            let title = try? header(in: current)
+            try swapWithCurrent(incoming)
+            // Clean only the recognized metadata. Preserve any unreadable
+            // contents for recovery, even if they appeared during the swap.
+            if let title, (try? header(in: incoming)) == title {
+                _ = unlink(incoming.appending(path: "Title.plist").path)
+            }
+            _ = rmdir(incoming.path)
         }
         return nil
     }

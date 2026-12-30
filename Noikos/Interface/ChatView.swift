@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
@@ -16,6 +17,8 @@ struct ChatView: View {
     @State private var games = false
     @State private var following = true
     @State private var dragging = false
+    @State private var newReply: NewReply?
+    @State private var replyStart: UUID?
     @State private var expandedArtifact: UUID?
     @State private var artifactViewportHeight: CGFloat = 0
     @State private var artifactPages = ArtifactPageStore()
@@ -171,6 +174,22 @@ struct ChatView: View {
         }
         .onChange(of: chat.settings) { _, _ in nextRequestNote = chat.busy }
         .onChange(of: chat.busy) { _, _ in nextRequestNote = false }
+        .onReceive(chat.$busy.removeDuplicates()) { busy in
+            guard busy, let item = chat.items.last, !item.user, item.text.isEmpty else { return }
+            replyStart = nil
+            newReply = NewReply(id: item.id)
+        }
+        .onReceive(chat.$items) { items in
+            guard let reply = newReply else { return }
+            guard let item = items.last, item.id == reply.id else { newReply = nil; return }
+            let bytes = item.text.utf8.count
+            guard bytes > reply.textBytes, Self.hasReadableText(item.text) else { return }
+            if reply.didLayOutText {
+                newReply = nil
+            } else {
+                newReply?.textBytes = bytes
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             AttachmentButton.clearThumbnails()
             artifactPages.releaseDetachedPages()
@@ -412,13 +431,48 @@ struct ChatView: View {
 
     private enum TranscriptAnchor { case end }
 
+    private struct NewReply {
+        let id: UUID
+        var textBytes = 0
+        var emptyHeight: CGFloat = 0
+        var didLayOutText = false
+    }
+
+    private struct ReplyLayout: Equatable, Sendable {
+        let height: CGFloat
+        let viewportHeight: CGFloat
+        let hasText: Bool
+    }
+
+    nonisolated private static func hasReadableText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    private func measureInitialReply(_ layout: ReplyLayout, id: UUID) {
+        guard let reply = newReply, reply.id == id else { return }
+        if !layout.hasText {
+            newReply?.emptyHeight = layout.height
+            return
+        }
+        guard reply.textBytes > 0, layout.viewportHeight > 0 else { return }
+        if !reply.didLayOutText { newReply?.didLayOutText = true }
+        guard layout.height - reply.emptyHeight > layout.viewportHeight,
+              following, !dragging, expandedArtifact == nil else { return }
+        // Keep the beginning visible when most of a screen of unread text
+        // would otherwise pass in a single layout. Later reflow must not
+        // move the reader back to the bottom.
+        newReply = nil
+        replyStart = id
+        following = false
+    }
+
     private var conversation: some View {
         let messages = ForEach(chat.items) { item in
             let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
             let entering = !reduceMotion && arriving.contains(item.id)
             let pop = Animation.spring(duration: 0.46, bounce: 0.32).delay(item.user ? 0 : 0.09)
             VStack(alignment: .leading, spacing: 0) {
-                if item.unavailable == true {
+                if item.unavailable == true && (item.user || item.text.isEmpty) {
                     Label(item.user ? "Сообщение недоступно" : "Ответ недоступен", systemImage: "exclamationmark.bubble")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -441,11 +495,11 @@ struct ChatView: View {
                                     artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
                                     toggleArtifact: toggleArtifact)
                             .simultaneousGesture(dismissKeyboardTap)
-                        if item.id == chat.items.last?.id, chat.canContinueReply {
+                        if item.unavailable != true, item.id == chat.items.last?.id, chat.canContinueReply {
                             Button("Продолжить", systemImage: "play.fill") {
                                 send(chat.continueReply)
                             }.font(.subheadline).accessibilityIdentifier("continueReply")
-                        } else if item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
+                        } else if item.unavailable != true, item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
                            !item.hasUnconfirmedWrite, item.completedWriteIDs.isEmpty,
                            let prompt = chat.items.dropLast().last, !prompt.context.isEmpty,
                            chat.draft.isEmpty, chat.attachments.isEmpty {
@@ -457,11 +511,22 @@ struct ChatView: View {
                     }
                 }
             }
+            .background {
+                if newReply?.id == item.id {
+                    Color.clear.onGeometryChange(for: ReplyLayout.self) { geometry in
+                        ReplyLayout(height: geometry.size.height,
+                                    viewportHeight: geometry.bounds(of: .scrollView)?.height ?? 0,
+                                    hasText: Self.hasReadableText(item.text))
+                    } action: { layout in
+                        measureInitialReply(layout, id: item.id)
+                    }
+                }
+            }
             .allowsHitTesting(!outsideExpandedCard)
             .accessibilityHidden(outsideExpandedCard)
             .opacity(outsideExpandedCard ? 0 : 1)
             .opacity(entering ? 0 : 1)
-            .scaleEffect(entering ? 0.78 : 1, anchor: item.user ? .bottomTrailing : .bottomLeading)
+            .scaleEffect(entering ? 0.78 : 1, anchor: item.user ? .bottomTrailing : .topLeading)
             .offset(y: entering ? 38 : 0)
             .animation(reduceMotion ? nil : pop, value: entering)
             .onAppear {
@@ -483,6 +548,14 @@ struct ChatView: View {
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(following && !dragging && expandedArtifact == nil ? .bottom : nil, for: .sizeChanges)
             .defaultScrollAnchor(.top, for: .alignment)
+            .task(id: replyStart) {
+                guard let target = replyStart else { return }
+                // Allow the transcript to lay out with bottom anchoring disabled.
+                await Task.yield()
+                guard !Task.isCancelled, replyStart == target,
+                      !dragging, expandedArtifact == nil, chat.items.last?.id == target else { return }
+                reader.scrollTo(target, anchor: .top)
+            }
             .task(id: arriving) { [arriving] in
                 // Expire offscreen rows before a later scroll can replay the entrance.
                 guard !arriving.isEmpty else { return }
@@ -499,16 +572,20 @@ struct ChatView: View {
                 if let artifact { reader.scrollTo(artifact, anchor: .top) }
             }
             // A restored preview and the complete transcript share their last ID.
-            .onChange(of: chat.items.last?.id) { _, _ in
+            .onChange(of: chat.items.last?.id) { _, id in
                 if let expandedArtifact,
                    chat.items.contains(where: { $0.artifacts.contains(where: { $0.id == expandedArtifact }) }) { return }
                 expandedArtifact = nil
+                if let id, replyStart == id { return }
+                replyStart = nil
                 following = true
                 reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
             }
             .onScrollPhaseChange { _, phase, context in
                 if phase == .interacting {
                     dragging = true
+                    newReply = nil
+                    replyStart = nil
                 } else if phase == .idle || phase == .animating {
                     if dragging && phase == .idle { following = nearBottom(context.geometry) }
                     dragging = false
@@ -518,6 +595,8 @@ struct ChatView: View {
                 if !following && expandedArtifact == nil {
                     Button {
                         dragging = false
+                        newReply = nil
+                        replyStart = nil
                         following = true
                         withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo(TranscriptAnchor.end, anchor: .bottom) }
                     } label: {

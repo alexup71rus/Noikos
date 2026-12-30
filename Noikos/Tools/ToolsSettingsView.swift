@@ -108,13 +108,13 @@ struct WebSearchSettings: View {
                         Text(provider.rawValue).tag(provider)
                     }
                 }
-                if hub.webSearchProvider == .noikos {
 #if canImport(NoikosSearchKit)
-                    NoikosSearchButton(database: hub.searchDatabase)
+                NoikosSearchButton(database: hub.searchDatabase)
 #else
+                if hub.webSearchProvider == .noikos {
                     Text("В этой сборке нет Noikos Search. Выберите другую поисковую систему.").foregroundStyle(.secondary)
-#endif
                 }
+#endif
                 if hub.webSearchProvider == .duckDuckGo {
                     Toggle("Предпочитать русскоязычные сайты", isOn: $hub.preferRussianSearchDomains)
                 }

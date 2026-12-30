@@ -1,8 +1,9 @@
 import Foundation
 import Combine
+import Darwin
 import UIKit
 
-struct KiwixArchive: Codable, Identifiable {
+struct KiwixArchive: Codable, Identifiable, Sendable {
     let id: UUID
     let book: KiwixBook?
     let title: String
@@ -39,8 +40,10 @@ final class KiwixStore: NSObject, ObservableObject {
     @Published private(set) var progress: Double?
     @Published private(set) var currentTitle = ""
     @Published var error: String?
+    @Published private(set) var usbSyncing = false
+    @Published private(set) var usbError: String?
     var backgroundCompletion: (() -> Void)?
-    var busy: Bool { !status.isEmpty }
+    var busy: Bool { !status.isEmpty || usbSyncing }
     var canPause: Bool { task != nil && transfer?.phase == .running }
     var canContinue: Bool { transfer?.phase == .paused }
     var canCancel: Bool { job != nil && transfer?.phase != .pausing && operation?.isCancelled != true }
@@ -80,6 +83,15 @@ final class KiwixStore: NSObject, ObservableObject {
     private let directory: URL
     private let defaults: UserDefaults
     private let background: Bool
+    private static let diskReserve: Int64 = 128_000_000
+    private var usbActive = false
+    private var usbDirectoryWatch: DispatchSourceFileSystemObject?
+    private var usbRequestWatch: DispatchSourceFileSystemObject?
+    private var usbRead: Task<Void, Never>?
+    private var usbOperation: Task<Void, Never>?
+    private var usbLastReply: UUID?
+    private var usbDigests: [UUID: KiwixUSB.StoredDigest] = [:]
+    private var usbDirectory: URL { directory.appending(path: "USB", directoryHint: .isDirectory) }
     private var transfer: Transfer? {
         didSet {
             if let transfer { defaults.set(try? JSONEncoder().encode(transfer), forKey: "kiwix.transfer") }
@@ -260,14 +272,18 @@ final class KiwixStore: NSObject, ObservableObject {
     private func location(_ id: UUID) -> URL { directory.appending(path: id.uuidString + ".zim") }
     private func staging(_ id: UUID) -> URL { directory.appending(path: id.uuidString + ".part") }
 
-    private func prepare(bytes: Int64) throws {
+    private func prepareDirectory() throws {
         var url = directory
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         var attributes = URLResourceValues()
         attributes.isExcludedFromBackup = true
         try url.setResourceValues(attributes)
-        if let free = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           bytes > free - 128_000_000 {
+    }
+
+    private func prepare(bytes: Int64) throws {
+        try prepareDirectory()
+        if let free = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           bytes > free - Self.diskReserve {
             throw NoikosError("На iPhone недостаточно места для этого архива.")
         }
     }
@@ -277,7 +293,7 @@ final class KiwixStore: NSObject, ObservableObject {
     }
 
     func refreshArchives() {
-        guard !archives.isEmpty, UIApplication.shared.isProtectedDataAvailable else { return }
+        guard !usbSyncing, !archives.isEmpty, UIApplication.shared.isProtectedDataAvailable else { return }
         let installed = archives.filter { archive in
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: location(archive.id).path)
@@ -295,16 +311,18 @@ final class KiwixStore: NSObject, ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool, for id: UUID) {
-        guard let index = archives.firstIndex(where: { $0.id == id }) else { return }
+        guard !usbSyncing, let index = archives.firstIndex(where: { $0.id == id }) else { return }
         archives[index].enabled = enabled
         save()
     }
 
     func remove(_ archive: KiwixArchive) {
+        guard !usbSyncing else { return }
         do {
             let url = location(archive.id)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             archives.removeAll { $0.id == archive.id }
+            usbDigests[archive.id] = nil
             save()
         } catch { self.error = error.localizedDescription }
     }
@@ -584,6 +602,340 @@ final class KiwixStore: NSObject, ObservableObject {
             throw NoikosError("Список справочников изменился. Повторите поиск.")
         }
         return results
+    }
+}
+
+enum KiwixUSB {
+    struct Entry: Codable, Sendable {
+        let archive: KiwixArchive
+        let sha256: String
+    }
+
+    struct Request: Codable, Sendable {
+        let id: UUID
+        var upload: Entry? = nil
+    }
+
+    struct Reply: Codable {
+        let id: UUID
+        let entries: [Entry]
+        let availableBytes: Int64
+        var error: String? = nil
+    }
+
+    struct FileStamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: Int64
+        let seconds: Int
+        let nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            self.init(info)
+        }
+
+        init?(_ handle: FileHandle) {
+            var info = stat()
+            guard fstat(handle.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            self.init(info)
+        }
+
+        private init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    struct StoredDigest: Sendable {
+        let file: FileStamp
+        let sha256: String
+    }
+
+    struct Prepared: Sendable {
+        var entries: [Entry] = []
+        var digests: [UUID: StoredDigest] = [:]
+        var upload: (file: FileStamp, info: ZIMInfo)?
+    }
+
+    static func prepare(_ request: Request, in usb: URL, installed: [KiwixArchive],
+                        cached: [UUID: StoredDigest]) throws -> Prepared {
+        var result = Prepared()
+        if let upload = request.upload {
+            let url = usb.appending(path: request.id.uuidString + ".upload")
+            guard let file = FileStamp(url), file.size > 0, file.size == upload.archive.size else {
+                throw NoikosError("Размер файла ZIM не совпадает с запросом USB.")
+            }
+            guard try digest(url, file: file) == upload.sha256 else {
+                throw NoikosError("Контрольная сумма файла ZIM не совпадает. Повторите синхронизацию.")
+            }
+            try Task.checkCancellation()
+            let info = try ZIMReader.inspect(url)
+            guard FileStamp(url) == file else { throw NoikosError("Файл ZIM изменился во время проверки.") }
+            result.upload = (file, info)
+        }
+
+        let directory = usb.deletingLastPathComponent()
+        for archive in installed {
+            try Task.checkCancellation()
+            let url = directory.appending(path: archive.id.uuidString + ".zim")
+            guard let file = FileStamp(url), file.size > 0, file.size == archive.size else { continue }
+            do {
+                let sha256: String
+                if let cached = cached[archive.id], cached.file == file {
+                    sha256 = cached.sha256
+                } else {
+                    _ = try ZIMReader.inspect(url)
+                    sha256 = try digest(url, file: file)
+                }
+                result.entries.append(Entry(archive: archive, sha256: sha256))
+                result.digests[archive.id] = StoredDigest(file: file, sha256: sha256)
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
+        return result
+    }
+
+    static func opening(_ url: URL) throws -> FileHandle {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw NoikosError("Файл USB недоступен.") }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            close(descriptor)
+            throw NoikosError("Выберите обычный файл ZIM.")
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    private static func digest(_ url: URL, file: FileStamp) throws -> String {
+        let handle = try opening(url)
+        defer { try? handle.close() }
+        guard FileStamp(handle) == file else { throw NoikosError("Файл ZIM изменился во время проверки.") }
+        let sha256 = try handle.sha256FromStart()
+        guard FileStamp(url) == file else { throw NoikosError("Файл ZIM изменился во время проверки.") }
+        return sha256
+    }
+
+    static func cleanExpiredUploads(in usb: URL, now: Date = .now) {
+        let cutoff = now.timeIntervalSince1970 - 86_400
+        let files = (try? FileManager.default.contentsOfDirectory(at: usb, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "upload" {
+            guard UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil,
+                  let stamp = FileStamp(file), Double(stamp.seconds) < cutoff else { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}
+
+extension KiwixStore {
+    func setUSBActive(_ active: Bool) {
+        let wasActive = usbActive
+        usbActive = active
+        guard active else {
+            usbDirectoryWatch?.cancel()
+            usbDirectoryWatch = nil
+            usbRequestWatch?.cancel()
+            usbRequestWatch = nil
+            usbRead?.cancel()
+            usbRead = nil
+            usbOperation?.cancel()
+            return
+        }
+        guard usbDirectoryWatch == nil else { return }
+        do {
+            try prepareDirectory()
+            var usb = usbDirectory
+            try FileManager.default.createDirectory(at: usb, withIntermediateDirectories: true)
+            let attributes = try usb.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard attributes.isDirectory == true, attributes.isSymbolicLink != true else {
+                throw NoikosError("Папка синхронизации USB недоступна.")
+            }
+            var backup = URLResourceValues()
+            backup.isExcludedFromBackup = true
+            try usb.setResourceValues(backup)
+            // Manifest requests can wait for foreground. An upload belongs
+            // to the session that approved it and must never install on reopen.
+            if !wasActive, let request = readUSBRequest(), request.upload != nil {
+                processUSBRequest(request, interrupted: true)
+            }
+            KiwixUSB.cleanExpiredUploads(in: usb)
+            usbDirectoryWatch = watchUSB(usb) { [weak self] events in
+                if events.contains(.rename) || events.contains(.delete) {
+                    self?.usbDirectoryWatch?.cancel()
+                    self?.usbDirectoryWatch = nil
+                    self?.setUSBActive(true)
+                } else {
+                    self?.watchUSBRequest()
+                }
+            }
+            watchUSBRequest()
+        } catch { usbError = error.localizedDescription }
+    }
+
+    private func watchUSB(_ url: URL, changed: @escaping @MainActor (DispatchSource.FileSystemEvent) -> Void)
+        -> DispatchSourceFileSystemObject? {
+        let descriptor = open(url.path, O_EVTONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
+                                                             eventMask: [.write, .extend, .rename, .delete],
+                                                             queue: .main)
+        source.setEventHandler { [weak self, weak source] in
+            guard let events = source?.data else { return }
+            Task { @MainActor [weak source] in
+                guard self?.usbActive == true, source?.isCancelled == false else { return }
+                changed(events)
+            }
+        }
+        source.setCancelHandler { close(descriptor) }
+        source.resume()
+        return source
+    }
+
+    private func watchUSBRequest() {
+        usbRequestWatch?.cancel()
+        usbRequestWatch = watchUSB(usbDirectory.appending(path: "request.json")) { [weak self] _ in
+            self?.scheduleUSBRequest()
+        }
+        scheduleUSBRequest()
+    }
+
+    private func scheduleUSBRequest() {
+        guard usbActive, usbRead == nil, usbOperation == nil else { return }
+        usbRead = Task { [weak self] in
+            // A direct copy can leave a partial JSON file until the writer closes it.
+            for delay in [120, 250, 500] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.usbActive else { return }
+                if let request = self.readUSBRequest() {
+                    self.usbRead = nil
+                    self.processUSBRequest(request)
+                    return
+                }
+            }
+            self?.usbRead = nil
+        }
+    }
+
+    private func readUSBRequest() -> KiwixUSB.Request? {
+        let url = usbDirectory.appending(path: "request.json")
+        guard let file = try? KiwixUSB.opening(url) else { return nil }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: 131_073), bytes.count <= 131_072 else { return nil }
+        return try? JSONDecoder().decode(KiwixUSB.Request.self, from: bytes)
+    }
+
+    private var usbAvailableBytes: Int64 {
+        let capacity = try? usbDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                                   .volumeAvailableCapacityKey])
+        let free = capacity?.volumeAvailableCapacityForImportantUsage ?? Int64(capacity?.volumeAvailableCapacity ?? 0)
+        return max(0, free - Self.diskReserve)
+    }
+
+    private func writeUSBReply(_ id: UUID, entries: [KiwixUSB.Entry] = [], error: String? = nil) {
+        usbLastReply = id
+        let reply = KiwixUSB.Reply(id: id, entries: entries, availableBytes: usbAvailableBytes, error: error)
+        do {
+            try JSONEncoder().encode(reply).write(to: usbDirectory.appending(path: "reply.json"), options: .atomic)
+            usbError = error
+        } catch { usbError = error.localizedDescription }
+    }
+
+    private func discardUSBUpload(_ request: KiwixUSB.Request) {
+        guard request.upload != nil else { return }
+        let url = usbDirectory.appending(path: request.id.uuidString + ".upload")
+        guard KiwixUSB.FileStamp(url) != nil else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func processUSBRequest(_ request: KiwixUSB.Request, interrupted: Bool = false) {
+        guard usbLastReply != request.id else { return }
+        struct ReplyID: Decodable { let id: UUID }
+        let reply = usbDirectory.appending(path: "reply.json")
+        if let handle = try? KiwixUSB.opening(reply) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: 16_777_216),
+               (try? JSONDecoder().decode(ReplyID.self, from: data).id) == request.id {
+                usbLastReply = request.id
+                return
+            }
+        }
+        guard !interrupted else {
+            discardUSBUpload(request)
+            writeUSBReply(request.id, error: "Синхронизация прервана. Оставьте Noikos открытым и повторите сверку.")
+            return
+        }
+        guard !busy else {
+            discardUSBUpload(request)
+            writeUSBReply(request.id, error: "Завершите или отмените текущую загрузку Kiwix и повторите синхронизацию.")
+            return
+        }
+        usbSyncing = true
+        usbError = nil
+        let usb = usbDirectory
+        let installed = archives
+        let cached = usbDigests
+        usbOperation = Task {
+            defer {
+                usbSyncing = false
+                usbOperation = nil
+                scheduleUSBRequest()
+            }
+            do {
+                let work = Task.detached(priority: .userInitiated) {
+                    try KiwixUSB.prepare(request, in: usb, installed: installed, cached: cached)
+                }
+                var result = try await withTaskCancellationHandler(operation: { try await work.value },
+                                                                    onCancel: { work.cancel() })
+                try Task.checkCancellation()
+                guard usbActive, readUSBRequest()?.id == request.id else {
+                    discardUSBUpload(request)
+                    return
+                }
+                if let upload = request.upload, let verified = result.upload {
+                    try installUSBArchive(upload, requestID: request.id, file: verified.file, info: verified.info, result: &result)
+                }
+                usbDigests = result.digests
+                writeUSBReply(request.id, entries: result.entries)
+            } catch {
+                discardUSBUpload(request)
+                if !Task.isCancelled, readUSBRequest()?.id == request.id {
+                    writeUSBReply(request.id, error: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func installUSBArchive(_ upload: KiwixUSB.Entry, requestID: UUID, file: KiwixUSB.FileStamp,
+                                   info: ZIMInfo, result: inout KiwixUSB.Prepared) throws {
+        let source = usbDirectory.appending(path: requestID.uuidString + ".upload")
+        guard KiwixUSB.FileStamp(source) == file else { throw NoikosError("Файл ZIM изменился во время проверки.") }
+        if result.entries.contains(where: { $0.sha256 == upload.sha256 }) {
+            try FileManager.default.removeItem(at: source)
+            return
+        }
+        var id = UUID()
+        while archives.contains(where: { $0.id == id }) || transfer?.id == id ||
+                FileManager.default.fileExists(atPath: location(id).path) {
+            id = UUID()
+        }
+        let target = location(id)
+        try FileManager.default.moveItem(at: source, to: target)
+        guard KiwixUSB.FileStamp(target) == file else {
+            try? FileManager.default.moveItem(at: target, to: source)
+            throw NoikosError("Файл ZIM изменился во время проверки.")
+        }
+        let details = upload.archive
+        let archive = KiwixArchive(id: id, book: details.book, title: details.title.isEmpty ? info.title : details.title,
+                                   size: file.size, indexed: info.hasFullText, enabled: details.enabled)
+        archives.insert(archive, at: 0)
+        save()
+        result.entries.insert(KiwixUSB.Entry(archive: archive, sha256: upload.sha256), at: 0)
+        result.digests[id] = KiwixUSB.StoredDigest(file: file, sha256: upload.sha256)
     }
 }
 

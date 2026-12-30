@@ -169,6 +169,11 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     // Older Studio exports recorded the runtime instead of a role.
     var model: ModelContext?
     var roleID: String?
+    // Missing in original role-based exports. Recreate their prompt for Studio's fingerprint check.
+    var rolePromptVersion: Int? = 2
+    // Recorded along with the actual step menu so Studio can rebuild the same prompt.
+    enum ReaderState: String, Codable, Sendable { case needsLink, needsSavedLink, finished }
+    var reader: ReaderState?
 
     struct ModelContext: Codable, Equatable, Sendable {
         let catalogName: String?
@@ -184,7 +189,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     // Phone and Studio package the same instructions. Standalone smoke tools
     // run directly from a checkout without an application resource bundle.
     fileprivate struct PromptDefaults: Decodable {
-        let base, legacyBase: [String]
+        let base, originalRoleBase, legacyBase: [String]
         let roles: [String: String]
         let local, named, remote, actions, loader, cards: String
         let labels: [String: String]
@@ -207,7 +212,11 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         if let roleID {
             // Authored skills supply their own prefix and output format.
             if instructions.first == Self.base {
-                instructions[0] = Self.commonInstructions
+                if rolePromptVersion == nil, let config = PromptDefaults.current {
+                    instructions[0] = config.originalRoleBase.joined(separator: "\n")
+                } else {
+                    instructions[0] = Self.commonInstructions
+                }
                 let prompt = rolePrompt ?? ChatRole(rawValue: roleID)?.prompt ?? ChatRole.assistant.prompt
                 instructions.insert(prompt, at: 1)
             }
@@ -224,10 +233,22 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 if !groups.isEmpty {
                     instructions.append(config.actions.replacingOccurrences(of: "{{groups}}", with: groups.joined(separator: ", ")))
                 }
+                if roleID != nil && rolePromptVersion != nil && groups.contains(ToolGroup.files.rawValue) {
+                    instructions.append("Проект может быть в подключённой папке. Для поиска проекта там проверь список источников в группе «Документы».")
+                }
                 if tools.contains(where: { $0.name == ToolSpec.loaderName }) {
                     instructions.append(config.loader)
                 }
             }
+        }
+        switch reader {
+        case .needsLink:
+            instructions.append("Чтение страниц откроется, когда пользователь пришлёт HTTPS-ссылку.")
+        case .needsSavedLink:
+            instructions.append("По HTTPS-ссылке из сообщения или поиска можно читать только сохранённую копию страницы.")
+        case .finished:
+            instructions.append("Попытка чтения уже выполнена. Дай ответ по её результату. На этом шаге новые вызовы закрыты.")
+        case nil: break
         }
         if let group {
             if tools.count == 1, [.kiwix, .web].contains(group) {
@@ -249,7 +270,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 instructions.append("Веб-поиск недоступен. Пользователь разрешил искать в Kiwix. Сам подбери название статьи и вызови kiwix_search для проверки фактов. Учитывай дату архива.")
             }
         }
-        if tools.isEmpty && !hasSkill && !atLimit {
+        if tools.isEmpty && !hasSkill && !atLimit && reader != .finished {
             instructions.append("Ответь только текстом без вызовов инструментов.")
         }
         if atLimit {

@@ -659,12 +659,85 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(restored.items.last?.text, chat.items.last?.text)
         XCTAssertNotNil(restored.recoveryNotice)
         XCTAssertTrue(manager.fileExists(atPath: previous.path))
+        // The primary revision is safe to leave even when the mirror is still blocked.
+        try await store.finishWrites(recovering: chat)
+        XCTAssertTrue(manager.fileExists(atPath: previous.path))
         try manager.removeItem(at: backup)
         try await store.finishWrites(recovering: chat)
         let index = directory.appending(path: "Index.plist")
         XCTAssertEqual(try Data(contentsOf: index), try Data(contentsOf: backup))
         try manager.removeItem(at: index)
         XCTAssertEqual(try ChatStore(directory: directory).load()?.items.last?.text, chat.items.last?.text)
+    }
+
+    func testDamagedAnswerNeverRecoversFromAnotherScope() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: directory) }
+        let store = ChatStore(directory: directory)
+        var chat = sample()
+        chat.generating = true
+        let position = chat.items.count - 1
+        try await save(chat, to: store)
+        let index = directory.appending(path: "Index.plist")
+        var data = try XCTUnwrap(try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: index), format: nil) as? [String: Any])
+        var rows = try XCTUnwrap(data["rows"] as? [String])
+        rows[position] = UUID().uuidString
+        data["rows"] = rows
+        data["currentScope"] = "remote.other"
+        try PropertyListSerialization.data(fromPropertyList: data, format: .binary, options: 0).write(to: index)
+        let restored = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(restored.items[position].unavailable, true)
+        XCTAssertTrue(restored.items[position].text.isEmpty)
+    }
+
+    func testDamagedInterruptedAnswerRecoversReadableCheckpointFromOlderMirror() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: directory) }
+        let store = ChatStore(directory: directory)
+        var chat = sample()
+        let position = chat.items.count - 1
+        chat.generating = true
+        chat.items[position].reasoning = "Old hidden reasoning"
+        chat.items[position].toolTurns = [Turn(role: "tool", text: "Old result")]
+        chat.items[position].text = "Начало длинного ответа. "
+        try await save(chat, to: store)
+        let savedAnswer = chat.items[position]
+        let backup = directory.appending(path: "Index.backup.plist")
+        let previousIndex = try Data(contentsOf: backup)
+        try manager.removeItem(at: backup)
+        try manager.createDirectory(at: backup, withIntermediateDirectories: false)
+        try Data([1]).write(to: backup.appending(path: "keep"))
+
+        chat.items[position].text += "Продолжение того же ответа."
+        do {
+            try await save(chat, to: store, from: position)
+            XCTFail("The backup write should have failed")
+        } catch {}
+        let latestRows = try XCTUnwrap(try manifest(directory)["rows"] as? [String])
+        try Data([1, 2, 3]).write(to: directory.appending(path: latestRows[position] + ".plist"))
+        try manager.removeItem(at: backup)
+        try previousIndex.write(to: backup)
+
+        let recovered = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertNotNil(recovered.recoveryNotice)
+        XCTAssertEqual(recovered.items.map(\.id), chat.items.map(\.id))
+        XCTAssertEqual(recovered.items[position].text, savedAnswer.text)
+        XCTAssertTrue(recovered.items[position].toolTurns.isEmpty)
+        XCTAssertTrue(recovered.items[position].reasoning.isEmpty)
+        XCTAssertEqual(recovered.items[position].interruption, .closed)
+        XCTAssertEqual(recovered.items[position].unavailable, true)
+        let reopened = try XCTUnwrap(ChatStore(directory: directory).load())
+        XCTAssertEqual(reopened.items[position].id, savedAnswer.id)
+        XCTAssertEqual(reopened.items[position].text, savedAnswer.text)
+        XCTAssertEqual(reopened.items[position].unavailable, true)
+        XCTAssertNotNil(reopened.recoveryNotice)
+        let next = reopened.items + [ChatItem(user: true, text: "Следующий вопрос"), ChatItem(user: false)]
+        let history = reopened.memory.historicalTurns(next, vision: false)
+        XCTAssertFalse(history.isEmpty)
+        XCTAssertFalse(history.contains { (position - 1...position).contains($0.0) })
     }
 
     func testCorruptContextWithoutBackupRecoversOrderedTranscriptForDisplayOnly() async throws {

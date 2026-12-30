@@ -112,7 +112,7 @@ struct ChatItem: Identifiable, Codable {
     private(set) var id = UUID()
     let user: Bool
     var text = ""
-    // Missing messages keep their slot. The placeholder is UI-only.
+    // Missing messages keep their slot. Recovered fragments are also display-only.
     var unavailable: Bool?
     var attachments: [Attachment] = []
     var activities: [ToolActivity] = []
@@ -546,9 +546,10 @@ final class ChatSession: ObservableObject {
                     self.items[question] = item
                 }
             }
-            if case .failure = result {
+            if case .failure(let failure) = result {
+                let message = (failure as? ChatStore.MirrorFailure)?.errorDescription ?? "Не удалось сохранить историю чата."
                 Task { @MainActor in
-                    if self?.busy == false { self?.error = "Не удалось сохранить историю чата." }
+                    if self?.busy == false { self?.error = message }
                 }
             }
             completion?()
@@ -1022,9 +1023,13 @@ final class ChatSession: ObservableObject {
             var tools = atLimit || pageRead ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                         allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
                                                         webUnavailable: webUnavailable, loaded: loadedCategories)
+            var reader: ChatGuidance.ReaderState? = pageRead ? .finished : nil
             if searchProvider != hub.webSearchProvider {
                 tools.removeAll(where: ToolGroup.web.includes)
             } else if links.forbidsReading || (links.urls.isEmpty && savedReadURLs.isEmpty) {
+                if !links.forbidsReading, tools.contains(where: { $0.name == "web_read" }) {
+                    reader = searchProvider == .noikos ? .needsSavedLink : .needsLink
+                }
                 tools.removeAll { $0.name == "web_read" }
             }
             // A user-authored skill defines its own output language and format.
@@ -1045,7 +1050,7 @@ final class ChatSession: ObservableObject {
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
                                         automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
-                                        roleID: role.rawValue)
+                                        roleID: role.rawValue, reader: reader)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
@@ -1172,7 +1177,12 @@ final class ChatSession: ObservableObject {
                     }
                 } catch {
                     try Task.checkCancellation()
-                    result = Self.json(["error": error.localizedDescription])
+                    var failure = ["error": error.localizedDescription]
+                    if call.name == "web_read" {
+                        failure["tool"] = call.name
+                        failure["next_step"] = "Сообщи причину сбоя этой попытки. Если нужен текст страницы, предложи прислать его или приложить файл."
+                    }
+                    result = Self.json(failure)
                 }
                 // Finish with a text-only answer. Untrusted page text cannot trigger further actions.
                 if call.name == "web_read" { pageRead = true }

@@ -27,6 +27,7 @@ private struct ChatWindow: View {
     @State private var reading = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var progress: CGFloat = 0
     @State private var sidebarMounted = false
 
@@ -82,6 +83,7 @@ private struct ChatWindow: View {
             }, settle: settle))
         }
         .task { await chats.loadInitialHistory() }
+        .onChange(of: scenePhase, initial: true) { _, phase in KiwixStore.shared.setUSBActive(phase == .active) }
         .tint(.indigo)
         .environment(\.locale, Locale(identifier: "ru_RU"))
     }

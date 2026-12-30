@@ -39,7 +39,7 @@ struct KiwixView: View {
                     Text("На iPhone · \(store.archives.count)").tag(false)
                 }.pickerStyle(.segmented)
             }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if store.busy { transfer }
+            if !store.status.isEmpty { transfer }
             if catalog { browser } else { installed }
         }
         .navigationTitle("Kiwix")
@@ -167,7 +167,8 @@ struct KiwixView: View {
     }
 
     private func bookRow(_ book: KiwixBook) -> some View {
-        let local = store.archives.first { $0.book?.series == book.series }
+        let local = store.archives.first { $0.book?.id == book.id }
+            ?? store.archives.first { $0.book?.series == book.series }
         let installed = local?.book?.id == book.id
         return Button {
             store.refreshArchives()
@@ -201,6 +202,16 @@ struct KiwixView: View {
         } footer: {
             Text("Noikos хранит свою копию. При поиске модель получит выдержки из включённых архивов.")
         }
+        Section {
+            Label("Для синхронизации по USB откройте Noikos на iPhone и нажмите «Синхронизировать с iPhone» на Mac.",
+                  systemImage: "cable.connector")
+                .font(.footnote).foregroundStyle(.secondary)
+            if store.usbSyncing {
+                ProgressView("Синхронизирую Kiwix по USB…").controlSize(.small)
+            } else if let problem = store.usbError {
+                Text(problem).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
         if store.archives.isEmpty {
             ContentUnavailableView("Пока нет справочников", systemImage: "books.vertical",
                                    description: Text("Выберите выпуск из каталога или добавьте свой файл ZIM."))
@@ -214,8 +225,9 @@ struct KiwixView: View {
                                 .joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                         }
                     }.swipeActions(allowsFullSwipe: false) {
-                        Button("Удалить", role: .destructive) { deleting = archive }
+                        Button("Удалить", role: .destructive) { deleting = archive }.disabled(store.usbSyncing)
                     }
+                    .disabled(store.usbSyncing)
                 }
             } header: { Text("Для поиска · \(store.enabledCount)") }
             footer: { Text("Выберите Kiwix в меню «Навыки» для поиска по архивам. Смахните строку влево, чтобы удалить копию.") }

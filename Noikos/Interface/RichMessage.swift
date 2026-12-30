@@ -248,9 +248,12 @@ struct RichMessage: View {
 
 private struct MarkdownDocument: View, Equatable {
     let source: String
+    var prepared: [MarkdownBlock]?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source }
 
     var body: some View {
-        let document = MarkdownBlock.parse(source)
+        let document = prepared ?? MarkdownBlock.parse(source)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(document.enumerated()), id: \.offset) { _, block in
                 MarkdownBlockView(block: block).equatable()
@@ -262,6 +265,7 @@ private struct MarkdownDocument: View, Equatable {
 private struct StreamingMarkdown: View {
     let source: String
     @State private var displayed: String
+    @State private var prepared: [MarkdownBlock]?
     @State private var pending = ""
     @State private var update: Task<Void, Never>?
 
@@ -271,15 +275,30 @@ private struct StreamingMarkdown: View {
     }
 
     var body: some View {
-        MarkdownDocument(source: displayed).equatable()
-            .onAppear { displayed = source }
+        MarkdownDocument(source: displayed, prepared: prepared).equatable()
+            .onAppear {
+                if displayed != source {
+                    prepared = nil
+                    displayed = source
+                }
+            }
             .onChange(of: source) { _, text in
                 pending = text
                 guard update == nil else { return }
                 update = Task { @MainActor in
-                    do { try await Task.sleep(for: .milliseconds(65)) }
-                    catch { return }
-                    displayed = pending
+                    // Preserve the first layout and coalesce later chunks. A new
+                    // chunk can arrive while a previous snapshot is being parsed.
+                    repeat {
+                        do { try await Task.sleep(for: .milliseconds(65)) }
+                        catch { return }
+                        let snapshot = pending
+                        let blocks = await Task.detached(priority: .userInitiated) {
+                            MarkdownBlock.parse(snapshot)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        prepared = blocks
+                        displayed = snapshot
+                    } while displayed != pending
                     update = nil
                 }
             }
@@ -315,12 +334,7 @@ private struct MarkdownBlockView: View, Equatable {
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(items.indices, id: \.self) { index in
-                    let item = items[index]
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(item.marker).foregroundStyle(.indigo).monospacedDigit()
-                        inline(item.text).lineSpacing(3)
-                    }
-                    .padding(.leading, CGFloat(item.depth) * 17)
+                    MarkdownListRow(item: items[index]).equatable()
                 }
             }
         case .table(let headers, let alignments, let rows):
@@ -378,6 +392,18 @@ private struct CodeBlock: View {
     }
 }
 
+private struct MarkdownListRow: View, Equatable {
+    let item: MarkdownBlock.ListLine
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(item.marker).foregroundStyle(.indigo).monospacedDigit()
+            inline(item.text).lineSpacing(3)
+        }
+        .padding(.leading, CGFloat(item.depth) * 17)
+    }
+}
+
 private struct MarkdownTable: View {
     let headers: [String]
     let alignments: [MarkdownBlock.Alignment]
@@ -398,11 +424,13 @@ private struct MarkdownTable: View {
         let widths = widths
         ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
-                row(headers, widths: widths, header: true)
+                MarkdownTableRow(values: headers, widths: widths, alignments: alignments, header: true)
+                    .equatable()
                     .background(.indigo.opacity(0.10))
                 ForEach(rows.indices, id: \.self) { index in
                     Divider()
-                    row(rows[index], widths: widths, header: false)
+                    MarkdownTableRow(values: rows[index], widths: widths, alignments: alignments, header: false)
+                        .equatable()
                         .background(index.isMultiple(of: 2) ? Color.clear : Color.secondary.opacity(0.045))
                 }
             }
@@ -416,8 +444,16 @@ private struct MarkdownTable: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { visibleWidth = $0 }
         .accessibilityLabel("Таблица")
     }
+}
 
-    private func row(_ values: [String], widths: [CGFloat], header: Bool) -> some View {
+// Appending rows must not reparse inline Markdown in every earlier cell.
+private struct MarkdownTableRow: View, Equatable {
+    let values: [String]
+    let widths: [CGFloat]
+    let alignments: [MarkdownBlock.Alignment]
+    let header: Bool
+
+    var body: some View {
         HStack(alignment: .top, spacing: 0) {
             ForEach(values.indices, id: \.self) { column in
                 inline(values[column])

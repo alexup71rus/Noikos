@@ -103,7 +103,220 @@ private struct MountedChat: View {
     }
 }
 
+private actor ScrollReply: ChatInference {
+    let first: String
+    let second: String?
+    let finishDelay: Duration?
+
+    init(first: String, second: String?, finishDelay: Duration?) {
+        self.first = first
+        self.second = second
+        self.finishDelay = finishDelay
+    }
+
+    func unload() {}
+
+    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
+                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        onText(first)
+        if let second {
+            try await Task.sleep(for: .milliseconds(300))
+            onText(second)
+        }
+        if let finishDelay { try await Task.sleep(for: finishDelay) }
+        return Reply(text: first + (second ?? ""))
+    }
+}
+
+@MainActor
+private final class StreamedTable: ObservableObject {
+    @Published var text: String
+    @Published var streaming = true
+
+    init(_ text: String) { self.text = text }
+}
+
+private struct MountedTable: View {
+    @ObservedObject var table: StreamedTable
+
+    var body: some View {
+        ScrollView {
+            RichMessage(source: table.text, streaming: table.streaming)
+        }
+        .frame(height: 360)
+    }
+}
+
 final class PhoneChatsTests: XCTestCase {
+    @MainActor func testStreamedMarkdownTableMatchesCompletedLayout() async throws {
+        let headings = (1...6).map { "Column \($0)" }
+        let tableRows = (1...180).map { row in
+            headings.indices.map { column in "**\(row).\(column + 1)** `x|y`" }
+        }
+        func line(_ cells: [String]) -> String { "| " + cells.joined(separator: " | ") + " |\n" }
+
+        let heading = line(headings) + line(headings.map { _ in "---" })
+        let initialCount = 36
+        let table = StreamedTable(heading + tableRows.prefix(initialCount).map(line).joined())
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: MountedTable(table: table))
+        window.rootViewController = host
+        defer { window.isHidden = true; window.rootViewController = nil }
+        window.isHidden = false
+        let ready = ContinuousClock.now + .seconds(4)
+        while transcript(in: host.view) == nil && ContinuousClock.now < ready {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let scroll = try XCTUnwrap(transcript(in: host.view))
+        let initialHeight = scroll.contentSize.height
+
+        let sampler = Task { @MainActor in
+            var intervals: [Duration] = []
+            var previous = ContinuousClock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { break }
+                let now = ContinuousClock.now
+                intervals.append(previous.duration(to: now))
+                previous = now
+            }
+            return intervals
+        }
+        defer { sampler.cancel() }
+        let start = ContinuousClock.now
+        for index in stride(from: initialCount, to: tableRows.count, by: 3) {
+            table.text += tableRows[index..<min(index + 3, tableRows.count)].map(line).joined()
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        sampler.cancel()
+        let intervals = await sampler.value.sorted()
+        let longest = intervals.last ?? .zero
+        let p95 = intervals.isEmpty ? .zero : intervals[(intervals.count - 1) * 95 / 100]
+        print("Streamed Markdown table (180 rows × 6 columns): \(start.duration(to: .now)), " +
+              "main actor sample interval p95 \(p95), max \(longest), \(intervals.count) samples")
+
+        XCTAssertEqual(MarkdownBlock.parse(table.text), [.table(headings, headings.map { _ in .leading }, tableRows)])
+        let reference = UIHostingController(rootView: RichMessage(source: table.text))
+        let expectedHeight = reference.sizeThatFits(in: CGSize(width: scroll.bounds.width, height: .greatestFiniteMagnitude)).height
+        XCTAssertGreaterThan(expectedHeight, initialHeight)
+        func waitForFullTable() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while abs(scroll.contentSize.height - expectedHeight) > 2 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(scroll.contentSize.height, expectedHeight, accuracy: 2)
+        }
+        try await waitForFullTable()
+        table.streaming = false
+        try await Task.sleep(for: .milliseconds(100))
+        try await waitForFullTable()
+    }
+
+    @MainActor func testInstantLargeFirstChunkShowsStartOfReply() async throws {
+        try await checkReplyPosition(firstChunkIsLong: true)
+    }
+
+    @MainActor func testInstantLargeFirstChunkShowsStartAfterLongHistory() async throws {
+        try await checkReplyPosition(firstChunkIsLong: true, withHistory: true)
+    }
+
+    @MainActor func testLargeFirstChunkStaysAtStartAfterMarkdownFinishes() async throws {
+        try await checkReplyPosition(firstChunkIsLong: true, growsAfterFirst: true, finishDelay: .seconds(2))
+    }
+
+    @MainActor func testShortFirstChunkKeepsFollowingNewText() async throws {
+        try await checkReplyPosition(firstChunkIsLong: false)
+    }
+
+    @MainActor private func checkReplyPosition(firstChunkIsLong: Bool, growsAfterFirst: Bool = false,
+                                               finishDelay: Duration? = nil, withHistory: Bool = false) async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let model = ModelFile(title: "Test", repo: "fixture/scroll", file: "test.litertlm", size: 8,
+                              sha256: String(repeating: "a", count: 64), family: .gemma4)
+        let models = files.root.appending(path: "Models")
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        try model.weight.format.header.write(to: model.weight.localURL(in: models))
+        files.defaults.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
+        files.defaults.set(model.id, forKey: "selectedModel")
+        files.defaults.set(false, forKey: "chat.tools")
+
+        let long = (1...35).map { part in
+            "### Раздел \(part)\n\n" + String(repeating: "Абзац с разметкой **текста** и переносами. ", count: 5)
+        }.joined(separator: "\n\n")
+        let first = firstChunkIsLong ? long : "Короткое вступление.\n\n"
+        let second = firstChunkIsLong ? (growsAfterFirst ? "\n\n" + long : nil) : long
+        let inference = ScrollReply(first: first, second: second, finishDelay: finishDelay)
+        let fixture = files.prepare().chat
+        let store = ChatStore(directory: files.active)
+        if withHistory {
+            let history = (1...35).flatMap { i in
+                [ChatItem(user: true, text: "Вопрос \(i)"), ChatItem(user: false, text: "Короткий ответ \(i)")]
+            }
+            let snapshot = ChatSnapshot(items: history, contextStart: 0, currentScope: "local",
+                                        memory: .init(), usage: 1200, generating: false)
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                store.save(snapshot, changedFrom: 0) { completion.resume(with: $0) }
+            }
+        }
+        let chat = ChatSession(catalog: fixture.catalog, skills: fixture.skills, hub: fixture.hub,
+                               engine: inference, defaults: files.defaults, store: withHistory ? store : nil,
+                               studioAdapterDirectory: files.root.appending(path: "Adapters"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: ChatView(chat: chat, catalog: chat.catalog,
+                                                         showingChats: .constant(false), reading: .constant(false)))
+        window.rootViewController = host
+        defer { window.isHidden = true; window.rootViewController = nil }
+        window.isHidden = false
+        try await Task.sleep(for: .milliseconds(100))
+
+        if withHistory { try await waitForLatestMessage(in: host.view) }
+        chat.draft = "Покажи начало ответа"
+        chat.send()
+        let deadline = ContinuousClock.now + .seconds(5)
+        if finishDelay != nil {
+            try await waitForReplyStart(in: host.view, text: withHistory ? first : nil)
+            XCTAssertTrue(chat.busy)
+        }
+        while chat.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(chat.busy)
+        XCTAssertNil(chat.error)
+        XCTAssertEqual(chat.items.last?.text, first + (second ?? ""))
+        if firstChunkIsLong {
+            try await waitForReplyStart(in: host.view, text: withHistory ? first : nil)
+        } else {
+            try await waitForLatestMessage(in: host.view)
+        }
+    }
+
+    @MainActor private func waitForReplyStart(in view: UIView, text: String?) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        // The lazy stack revises its estimate of older rows as the new reply grows.
+        // Measure the last Markdown block separately and compare from the bottom.
+        let measured = text.map { source in
+            UIHostingController(rootView: RichMessage(source: source).padding(.horizontal, 16))
+                .sizeThatFits(in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)).height
+        }
+        var settled = 0
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            guard let scroll = transcript(in: view) else { settled = 0; continue }
+            let top = scroll.contentOffset.y + scroll.adjustedContentInset.top
+            let visible: Bool
+            if let measured {
+                let firstLine = scroll.contentSize.height - measured - 18 - top
+                visible = firstLine >= -3 && firstLine < scroll.bounds.height / 3
+            } else {
+                // In a fresh chat the only preceding row is one short prompt.
+                visible = top >= -3 && top < scroll.bounds.height / 3
+            }
+            settled = visible ? settled + 1 : 0
+            if settled == 3 { return }
+        }
+        XCTFail("The start of the large reply was not visible.")
+    }
+
     @MainActor func testReturnToLongChatShowsLatestMessage() async throws {
         let files = try ChatLibraryFixture()
         defer { files.close() }
@@ -505,6 +718,97 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertNil(chats.problem)
         await chats.select(active)
         XCTAssertEqual(chats.chat.items.first?.text, "Несохранённая копия")
+    }
+
+    @MainActor func testTitleOnlyCurrentDirectoryDoesNotBlockOpeningArchive() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let archive = PhoneConversation(id: UUID(), title: "Сохранённый чат", modified: .now)
+        try await files.seed("Сохранённая переписка")
+        let slot = try files.archiveActive(slot: UUID(), header: archive)
+        let payload = try files.historyPayload(in: slot)
+        let empty = PhoneConversation(id: UUID(), title: "Пустой чат", modified: .now)
+        try FileManager.default.createDirectory(at: files.active, withIntermediateDirectories: false)
+        try PropertyListEncoder().encode(empty).write(to: files.active.appending(path: "Title.plist"))
+
+        let chats = await files.load()
+        XCTAssertTrue(chats.chat.items.isEmpty)
+        XCTAssertFalse(chats.chat.hasUnavailableHistory)
+        XCTAssertEqual(chats.conversations.map(\.id), [archive.id])
+        await chats.select(archive.id)
+
+        XCTAssertNil(chats.problem)
+        XCTAssertEqual(chats.activeID, archive.id)
+        XCTAssertEqual(chats.chat.items.first?.text, "Сохранённая переписка")
+        XCTAssertEqual(try files.historyPayload(in: files.active), payload)
+        XCTAssertTrue(try files.archiveSlots().isEmpty)
+    }
+
+    @MainActor func testRetainedDamagedTitleDoesNotBecomeAnEmptyArchivedChat() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let archive = PhoneConversation(id: UUID(), title: "Сохранённый чат", modified: .now)
+        try await files.seed("Сохранённая переписка")
+        let slot = try files.archiveActive(slot: UUID(), header: archive)
+        let title = Data([1, 2, 3])
+        let manager = FileManager.default
+        try manager.createDirectory(at: files.active, withIntermediateDirectories: false)
+        try title.write(to: files.active.appending(path: "Title.plist"))
+
+        let chats = await files.load()
+        await chats.select(archive.id)
+        XCTAssertNil(chats.problem)
+        XCTAssertEqual(chats.activeID, archive.id)
+        XCTAssertEqual(chats.chat.items.first?.text, "Сохранённая переписка")
+        XCTAssertEqual(try Data(contentsOf: slot.appending(path: "Title.plist")), title)
+
+        let reopened = await files.load()
+        XCTAssertEqual(reopened.conversations.map(\.id), [archive.id])
+        XCTAssertNil(reopened.problem)
+    }
+
+    @MainActor func testDirectoryAtTitlePathDoesNotTrapReadableChatOrLoseItsFiles() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let manager = FileManager.default
+        let archive = PhoneConversation(id: UUID(), title: "Другой чат", modified: .now)
+        try await files.seed("Текст другого чата")
+        let slot = try files.archiveActive(slot: UUID(), header: archive)
+        let archivePayload = try files.historyPayload(in: slot)
+        try await files.seed("Текст текущего чата")
+        let activePayload = try files.historyPayload(in: files.active)
+        let brokenTitle = files.active.appending(path: "Title.plist", directoryHint: .isDirectory)
+        try manager.createDirectory(at: brokenTitle, withIntermediateDirectories: false)
+        let marker = "unrelated.txt"
+        let markerContents = Data("Отдельный файл".utf8)
+        try markerContents.write(to: brokenTitle.appending(path: marker))
+
+        func checkMarker(in directory: URL) throws {
+            let children = try XCTUnwrap(manager.enumerator(at: directory, includingPropertiesForKeys: nil))
+            let matching = children.compactMap { $0 as? URL }.filter { $0.lastPathComponent == marker }
+            XCTAssertEqual(matching.count, 1)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(matching.first)), markerContents)
+        }
+
+        let chats = await files.load()
+        let currentID = chats.activeID
+        XCTAssertEqual(chats.chat.items.first?.text, "Текст текущего чата")
+        await chats.select(archive.id)
+
+        XCTAssertNil(chats.problem)
+        XCTAssertEqual(chats.activeID, archive.id)
+        XCTAssertEqual(chats.chat.items.first?.text, "Текст другого чата")
+        XCTAssertEqual(try files.historyPayload(in: files.active), archivePayload)
+        let archivedCurrent = try XCTUnwrap(try files.archiveSlots().first)
+        XCTAssertEqual(try files.historyPayload(in: archivedCurrent), activePayload)
+        try checkMarker(in: archivedCurrent)
+
+        await chats.select(currentID)
+        XCTAssertNil(chats.problem)
+        XCTAssertEqual(chats.activeID, currentID)
+        XCTAssertEqual(chats.chat.items.first?.text, "Текст текущего чата")
+        XCTAssertEqual(try files.historyPayload(in: files.active), activePayload)
+        try checkMarker(in: files.active)
     }
 
     @MainActor func testHistoryWithoutIndexesSurvivesArchivingSwappingAndRestartUntilExplicitRemoval() async throws {
