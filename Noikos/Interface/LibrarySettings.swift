@@ -100,7 +100,7 @@ struct LibrarySettings: View {
                         Button(action: tune) { Label("Параметры модели", systemImage: "slider.horizontal.3") }
                     }
                 } footer: {
-                    Text("Чаты и вложения хранятся на iPhone до удаления. Веб-поиск, погода и внешние серверы используют сеть.")
+                    Text("Чаты и вложения хранятся на iPhone до удаления. Онлайн-поиск, загрузка страниц, погода и внешние серверы используют сеть.")
                 }
             }
             .navigationTitle("Настройки")

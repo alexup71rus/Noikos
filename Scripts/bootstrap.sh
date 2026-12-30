@@ -28,5 +28,15 @@ if [[ "${1:-}" == "--simulator" && ! -d Vendor/Simulator/llama.framework ]]; the
     cp -R .build/llama-source/build-apple/llama.xcframework/ios-*-simulator/llama.framework Vendor/Simulator/
 fi
 if [[ -d Vendor/Simulator/llama.framework ]]; then
-    echo 'OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -framework llama' > Vendor/Simulator/Link.xcconfig
+    echo 'OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK)' > Vendor/Simulator/Link.xcconfig
+fi
+
+# Noikos Search is a sibling checkout during development. Existing standalone
+# builds keep the other search providers when the optional dependency is absent.
+search_root="${NOIKOS_SEARCH_ROOT:-$PWD/../NoikosSearch}"
+if [[ -f "$search_root/apple/build.sh" ]]; then
+    "$search_root/apple/build.sh" ios "$PWD/Vendor/NoikosSearch"
+elif [[ -n ${NOIKOS_SEARCH_ROOT:-} ]]; then
+    echo "Missing Noikos Search project at $search_root" >&2
+    exit 1
 fi

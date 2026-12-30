@@ -33,7 +33,8 @@
   <key>LSRequiresIPhoneOS</key><true/>
   <key>NSCameraUsageDescription</key><string>Noikos считывает QR-коды с камеры по вашей просьбе.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>Noikos добавляет напоминания по вашей просьбе и работает со своими записями в «Напоминаниях».</string>
-  <key>NSLocalNetworkUsageDescription</key><string>Для подключения к серверу моделей или MCP в вашей локальной сети.</string>
+  <key>NSBonjourServices</key><array><string>_noikos-search._tcp</string></array>
+  <key>NSLocalNetworkUsageDescription</key><string>Для подключения к серверу моделей, MCP и синхронизации страниц Noikos Search с устройством рядом.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>UIFileSharingEnabled</key><true/>
   <key>LSSupportsOpeningDocumentsInPlace</key><true/>

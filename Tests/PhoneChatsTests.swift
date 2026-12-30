@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import SwiftUI
 @testable import Noikos
 
 @MainActor
@@ -93,7 +94,94 @@ private final class ChatLibraryFixture {
     }
 }
 
+private struct MountedChat: View {
+    @ObservedObject var chats: PhoneChats
+    var body: some View {
+        ChatView(chat: chats.chat, catalog: chats.chat.catalog, showingChats: .constant(false), reading: .constant(false))
+            .id(ObjectIdentifier(chats.chat))
+            .disabled(chats.changing)
+    }
+}
+
 final class PhoneChatsTests: XCTestCase {
+    @MainActor func testReturnToLongChatShowsLatestMessage() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        var items: [ChatItem] = []
+        for turn in 1...150 {
+            let paragraph = "В абзаце есть **разметка**, несколько предложений и немного текста для переноса на новую строку. "
+            let answer = String(repeating: paragraph + "\n\n", count: turn % 8 + 1)
+            items.append(ChatItem(user: true, text: "Вопрос \(turn)"))
+            items.append(ChatItem(user: false, text: "## Ответ \(turn)\n\n" + answer + "- Один\n- Два\n- Три"))
+        }
+        let library = SkillLibrary(directory: files.root.appending(path: "Cards"), defaults: files.defaults)
+        let weather = try library.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": "weather"]))
+        let card = try weather.render(["city": "Тула", "temperature_c": -3, "weather_code": 71, "is_day": true, "days": []])
+        let source = SearchPage(title: "Климат", url: try XCTUnwrap(URL(string: "https://example.org/climate")),
+                                snippet: "Сохранённый текст", savedDate: "2026-12-01")
+        let page = KiwixResult(archive: "Wiki", title: "Тула", text: "Текст статьи")
+        let evidence = [SearchEvidence(provider: "Noikos Search", pages: [source]),
+                        SearchEvidence(provider: "Kiwix", articles: [page])]
+        let last = items.count - 1
+        items[last].activities = evidence.map {
+            ToolActivity(name: $0.provider, detail: "", privateRead: true, search: $0, result: "Готово")
+        }
+        items[last].sources = [source]
+        items[last].references = [page]
+        items[last].artifacts = [card]
+        let snapshot = ChatSnapshot(items: items, contextStart: 0, currentScope: "local",
+                                    memory: .init(), usage: 1200, generating: false)
+        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+            ChatStore(directory: files.active).save(snapshot, changedFrom: 0) { completion.resume(with: $0) }
+        }
+        let chats = await files.load()
+        let original = chats.activeID
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: MountedChat(chats: chats))
+        window.rootViewController = host
+        defer { window.isHidden = true; window.rootViewController = nil }
+        window.isHidden = false
+        try await waitForLatestMessage(in: host.view)
+        for _ in 0..<2 {
+            await chats.newChat()
+            XCTAssertTrue(chats.chat.items.isEmpty)
+            window.layoutIfNeeded()
+            await chats.select(original)
+            XCTAssertNil(chats.problem)
+            XCTAssertFalse(chats.changing)
+            XCTAssertEqual(chats.activeID, original)
+            XCTAssertEqual(chats.chat.items.map(\.id), items.map(\.id))
+            XCTAssertEqual(chats.chat.items.last?.artifacts.first?.id, card.id)
+            XCTAssertEqual(chats.chat.items.last?.sources.first?.savedDate, source.savedDate)
+            XCTAssertEqual(chats.chat.items.last?.references.first?.text, page.text)
+            try await waitForLatestMessage(in: host.view)
+        }
+    }
+
+    // Exercise the hosted SwiftUI scroll view, including the preview → complete
+    // transcript transition. Checking the restored array alone misses layout loops.
+    @MainActor private func waitForLatestMessage(in view: UIView) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        var atBottom = 0
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            guard let scroll = transcript(in: view) else { atBottom = 0; continue }
+            let bottom = scroll.contentOffset.y + scroll.bounds.height - scroll.adjustedContentInset.bottom
+            atBottom = abs(bottom - scroll.contentSize.height) <= 3 ? atBottom + 1 : 0
+            if atBottom == 3 { return }
+        }
+        XCTFail("The reopened transcript did not settle on the most recent reply.")
+    }
+
+    @MainActor private func transcript(in view: UIView) -> UIScrollView? {
+        if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height * 2 { return scroll }
+        for child in view.subviews {
+            if let scroll = transcript(in: child) { return scroll }
+        }
+        return nil
+    }
+
     func testContextGaugeDoesNotReportFullBeforeTheLastToken() {
         func label(_ tokens: Int, estimated: Bool = false) -> String {
             ContextUsage(tokens: tokens, limit: 8192).percentage(estimated: estimated)

@@ -1,19 +1,56 @@
 import Foundation
+#if canImport(NoikosSearchKit)
+import NoikosSearchKit
+#endif
 
 enum SearchProvider: String, Sendable {
     case duckDuckGo = "DuckDuckGo"
     case wikipedia = "Википедия онлайн"
     case langSearch = "LangSearch"
     case brave = "Brave Search"
+    case noikos = "Noikos Search"
 }
 
 enum PublicTools {
     private static let searchResultLimit = 5
+    static let indexURL = URL.applicationSupportDirectory.appending(path: "Search/noikos-search.sqlite3")
 
-    static func search(_ query: String, provider: SearchProvider, preferRussianDomains: Bool) async throws -> String {
+    static func localSearch(_ database: URL, request: [String: Any]) async throws -> [String: Any] {
+#if canImport(NoikosSearchKit)
+        return try await NoikosSearchCore.run(database, request)
+#else
+        throw NoikosError("В этой сборке нет Noikos Search. Выберите другую поисковую систему в настройках.")
+#endif
+    }
+
+    static func savedPage(_ url: URL, database: URL) async throws -> WebArticle {
+        let item = try await localSearch(database, request: ["op": "get", "url": url.absoluteString])
+        guard let title = item["title"] as? String, let text = item["text"] as? String else {
+            throw NoikosError("Не удалось прочитать сохранённую страницу.")
+        }
+        return WebArticle(url: url, title: title, text: text, savedDate: savedDate(item["updated_at"]))
+    }
+
+    private static func savedDate(_ timestamp: Any?) -> String? {
+        guard let seconds = timestamp as? Int64 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(seconds)).ISO8601Format(.iso8601.year().month().day().dateSeparator(.dash))
+    }
+
+    static func search(_ query: String, provider: SearchProvider, preferRussianDomains: Bool,
+                       database: URL = indexURL) async throws -> String {
         let results: [[String: String]]
         var domainFilter: String?
         switch provider {
+        case .noikos:
+            let response = try await localSearch(database, request: ["op": "search", "query": query, "limit": searchResultLimit])
+            let pages = response["results"] as? [[String: Any]] ?? []
+            results = pages.compactMap { item in
+                guard let address = item["url"] as? String, let url = URL(string: address),
+                      (try? WebArticle.publicHost(url)) != nil,
+                      var result = searchResult(url: address, title: item["title"], snippet: item["snippet"]) else { return nil }
+                result["savedDate"] = savedDate(item["updated_at"])
+                return result
+            }
         case .duckDuckGo:
             let url = try DuckDuckGoSearch.url(query, russian: preferRussianDomains && containsCyrillic(query))
             let data = try await ToolHTTP.data(url, headers: ["Accept": "text/html"])

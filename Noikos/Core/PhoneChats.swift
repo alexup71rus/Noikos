@@ -126,7 +126,7 @@ private struct PhoneHistoryFiles: Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
-    func exchange(outgoing: PhoneConversation?, incoming: URL?, restoredIdentity: PhoneConversation?) throws -> URL? {
+    func exchange(outgoing: PhoneConversation?, incoming: URL?, restoredIdentity: PhoneConversation?) async throws -> URL? {
         let files = FileManager.default
         if let incoming {
             guard try isDirectory(incoming) else {
@@ -240,10 +240,20 @@ final class PhoneChats: ObservableObject {
     private var hasDraft: Bool { !chat.draft.isEmpty || !chat.attachments.isEmpty }
     private var activeRow: PhoneConversation? {
         guard hasTranscript || hasDraft else { return nil }
-        let text = chat.items.first?.text.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
-        let fallback = hasTranscript ? "Сохранённый чат" : "Черновик"
-        return PhoneConversation(id: activeID, title: title ?? (text.isEmpty ? fallback : String(text.prefix(86))),
+        return PhoneConversation(id: activeID, title: title ?? suggestedTitle,
                                  modified: chat.items.last?.createdAt ?? .now)
+    }
+    private var suggestedTitle: String {
+        var result = ""
+        var space = false
+        for character in chat.items.first?.text ?? "" {
+            if character.isWhitespace { space = !result.isEmpty; continue }
+            if space { result.append(" "); space = false }
+            result.append(character)
+            if result.count >= 86 { return String(result.prefix(86)) }
+        }
+        if !result.isEmpty { return result }
+        return hasTranscript ? "Сохранённый чат" : "Черновик"
     }
     var conversations: [PhoneConversation] {
         var list = history
@@ -302,8 +312,8 @@ final class PhoneChats: ObservableObject {
             let outgoing = activeRow
             let incoming = selected.flatMap { folders[$0.id] }
             let restoredIdentity = incoming?.needsIdentityWrite == true ? selected : nil
-            let slot = try files.exchange(outgoing: hasTranscript ? outgoing : nil,
-                                          incoming: incoming?.folder, restoredIdentity: restoredIdentity)
+            let slot = try await files.exchange(outgoing: hasTranscript ? outgoing : nil,
+                                                incoming: incoming?.folder, restoredIdentity: restoredIdentity)
             if let outgoing {
                 history.append(outgoing)
                 folders[outgoing.id] = slot.map { ArchivedChatLocation(folder: $0) }

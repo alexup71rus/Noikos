@@ -280,6 +280,9 @@ struct MessageView: View {
                                 .lineLimit(1)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            if let date = source.savedDateLabel {
+                                Text(date).font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                         .frame(width: 145, alignment: .leading)
                         .padding(10)
@@ -475,7 +478,7 @@ private struct SearchExcerpts: View {
                 Link(destination: page.url) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("[\(index + 1)] \(page.title)").fontWeight(.semibold).foregroundStyle(.primary)
-                        Label([page.url.host, page.published].compactMap { $0 }.joined(separator: " · "),
+                        Label([page.url.host, page.savedDateLabel ?? page.published].compactMap { $0 }.joined(separator: " · "),
                               systemImage: "arrow.up.right").font(.caption).foregroundStyle(.indigo)
                     }
                 }

@@ -14,7 +14,6 @@ struct ChatView: View {
     @State private var skillPicker = false
     @State private var editingRole = false
     @State private var games = false
-    @State private var position = ScrollPosition(edge: .bottom)
     @State private var following = true
     @State private var dragging = false
     @State private var expandedArtifact: UUID?
@@ -307,14 +306,6 @@ struct ChatView: View {
         .accessibilityIdentifier("studioAdapterPicker")
     }
 
-    private var welcomeSubtitle: String {
-        if catalog.isRemote, let provider = catalog.providers.first(where: { $0.id == catalog.activeProviderID }) {
-            return "Чат через \(provider.name)"
-        }
-        if chat.isCaptioning { return "Описание изображения · На iPhone" }
-        return chat.capabilities.vision ? "Текст и фото · На iPhone" : "Модель работает на iPhone"
-    }
-
     private var welcome: some View {
         GeometryReader { proxy in
             let compact = proxy.size.height < 545
@@ -325,10 +316,7 @@ struct ChatView: View {
                         .shadow(color: .indigo.opacity(0.19), radius: 17, y: 9)
                         .accessibilityHidden(true)
                     Text("Noikos").font(.system(size: 35, weight: .bold, design: .rounded)).tracking(-1).padding(.top, 8)
-                    if ready {
-                        Text(welcomeSubtitle)
-                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
-                    } else {
+                    if !ready {
                         Button { models = true } label: {
                             Label(catalog.downloading == nil ? "Скачать модель" : "Загрузка " + catalog.formattedProgress,
                                   systemImage: "arrow.down.circle")
@@ -422,6 +410,8 @@ struct ChatView: View {
         }
     }
 
+    private enum TranscriptAnchor { case end }
+
     private var conversation: some View {
         let messages = ForEach(chat.items) { item in
             let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
@@ -480,12 +470,19 @@ struct ChatView: View {
         }
         return ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) { messages }
-                    .padding(.horizontal, 16).padding(.vertical, 18)
-                    .frame(minHeight: artifactViewportHeight, alignment: .topLeading)
-                    .background { keyboardDismissBackground }
+                VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 22) { messages }
+                        .padding(.horizontal, 16).padding(.vertical, 18)
+                        .frame(minHeight: artifactViewportHeight, alignment: .topLeading)
+                        .background { keyboardDismissBackground }
+                    Color.clear.frame(height: 0).id(TranscriptAnchor.end)
+                }
             }
-            .scrollPosition($position)
+            // Lazy rows refine their height as the history is restored. Scrolling
+            // inside a content-size callback feeds that estimate back into layout.
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(following && !dragging && expandedArtifact == nil ? .bottom : nil, for: .sizeChanges)
+            .defaultScrollAnchor(.top, for: .alignment)
             .task(id: arriving) { [arriving] in
                 // Expire offscreen rows before a later scroll can replay the entrance.
                 guard !arriving.isEmpty else { return }
@@ -501,12 +498,13 @@ struct ChatView: View {
             .onChange(of: expandedArtifact) { _, artifact in
                 if let artifact { reader.scrollTo(artifact, anchor: .top) }
             }
-            .onChange(of: chat.items.count, initial: true) { _, _ in
+            // A restored preview and the complete transcript share their last ID.
+            .onChange(of: chat.items.last?.id) { _, _ in
                 if let expandedArtifact,
                    chat.items.contains(where: { $0.artifacts.contains(where: { $0.id == expandedArtifact }) }) { return }
                 expandedArtifact = nil
                 following = true
-                position.scrollTo(edge: .bottom)
+                reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
             }
             .onScrollPhaseChange { _, phase, context in
                 if phase == .interacting {
@@ -516,24 +514,12 @@ struct ChatView: View {
                     dragging = false
                 }
             }
-            .onScrollGeometryChange(for: Bool.self, of: nearBottom) { _, nearEnd in
-                if dragging || nearEnd { following = nearEnd }
-            }
-            .onScrollGeometryChange(for: CGSize.self) { g in
-                CGSize(width: g.containerSize.height, height: g.contentSize.height)
-            } action: { _, _ in
-                if let expandedArtifact {
-                    reader.scrollTo(expandedArtifact, anchor: .top)
-                } else if following && !dragging {
-                    position.scrollTo(edge: .bottom)
-                }
-            }
             .overlay(alignment: .bottom) {
                 if !following && expandedArtifact == nil {
                     Button {
                         dragging = false
                         following = true
-                        withAnimation(.easeOut(duration: 0.22)) { position.scrollTo(edge: .bottom) }
+                        withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo(TranscriptAnchor.end, anchor: .bottom) }
                     } label: {
                         Image(systemName: "arrow.down").font(.body.bold()).frame(width: 44, height: 44)
                             .background(.regularMaterial, in: Circle()).shadow(color: .black.opacity(0.12), radius: 5)

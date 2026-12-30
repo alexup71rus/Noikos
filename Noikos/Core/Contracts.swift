@@ -238,7 +238,9 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         } else if automaticSearch {
             let web = tools.contains { usesCatalog ? $0.name == "web_search" : ToolGroup.web.includes($0) }
             let offline = tools.contains(where: ToolGroup.kiwix.includes)
-            if web {
+            if web, tools.contains(where: { $0.name == "web_search" && $0.summary == CoreToolSpecs.localSearch.summary }) {
+                instructions.append("В web_search сохранённые копии страниц. Учитывай дату сведений.")
+            } else if web {
                 instructions.append("На обычные вопросы отвечай сам. Свежие и сомнительные сведения, а также факты по просьбе пользователя проверяй через web_search.")
                 if offline {
                     instructions.append("Используй kiwix_search только по явной просьбе искать в Kiwix или офлайн. Тогда не отправляй запрос в интернет.")

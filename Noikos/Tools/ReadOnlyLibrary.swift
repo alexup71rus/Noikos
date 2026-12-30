@@ -477,6 +477,11 @@ enum ReadOnlyLibrary {
         private let byteLimit = 16_000_000
         private let matchLimit = 12
 
+        init(query: String, resume: Position?) {
+            self.query = query
+            self.resume = resume
+        }
+
         mutating func visit(_ url: URL, kind: DocumentSource.Kind, root: Root, target: Target, isTop: Bool = false) throws {
             try Task.checkCancellation()
             let components = target.components

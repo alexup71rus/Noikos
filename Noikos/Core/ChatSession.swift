@@ -79,6 +79,8 @@ struct SearchPage: Codable, Identifiable {
     let url: URL
     var snippet: String?
     var published: String?
+    var savedDate: String?
+    var savedDateLabel: String? { savedDate.map { "Копия от \($0)" } }
     var id: URL { url }
 }
 
@@ -1001,7 +1003,9 @@ final class ChatSession: ObservableObject {
         var loadedCategories: [ChatToolCatalog.Category] = []
         var renderedInstantSkills = Set<String>()
         var webUnavailable = false
-        let links = ArticleLinks(items[index - 1].text)
+        let searchProvider = hub.webSearchProvider
+        let links = ArticleLinks(items[index - 1].text, offline: searchProvider == .noikos)
+        var savedReadURLs = Set<URL>()
         var pageRead = false
         var repairs = 0
         var toolNamesByStep: [[String]] = []
@@ -1018,7 +1022,9 @@ final class ChatSession: ObservableObject {
             var tools = atLimit || pageRead ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                         allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
                                                         webUnavailable: webUnavailable, loaded: loadedCategories)
-            if links.urls.isEmpty || links.forbidsReading {
+            if searchProvider != hub.webSearchProvider {
+                tools.removeAll(where: ToolGroup.web.includes)
+            } else if links.forbidsReading || (links.urls.isEmpty && savedReadURLs.isEmpty) {
                 tools.removeAll { $0.name == "web_read" }
             }
             // A user-authored skill defines its own output language and format.
@@ -1106,6 +1112,9 @@ final class ChatSession: ObservableObject {
                     guard available.contains(where: { $0.name == call.name }) else {
                         throw NoikosError("Инструмент больше недоступен.")
                     }
+                    if ToolGroup.web.toolNames.contains(call.name), searchProvider != hub.webSearchProvider {
+                        throw NoikosError("Поисковая система изменилась. Повторите запрос.")
+                    }
                     if call.name == ChatToolCatalog.toolName {
                         guard let name = call.arguments[ChatToolCatalog.categoryArgument] as? String,
                               let category = ChatToolCatalog.Category(rawValue: name),
@@ -1120,7 +1129,16 @@ final class ChatSession: ObservableObject {
                                                              privateRead: false, result: result))
                     } else {
                         result = try await execute(call, remote: request.remote != nil, limit: request.limit,
-                                                   preceding: messages + toolRound)
+                                                   preceding: messages + toolRound, savedReadURLs: savedReadURLs)
+                        if searchProvider == .noikos, call.name == "web_search",
+                           let pages = items[index].activities.last?.search?.pages {
+                            savedReadURLs.formUnion(pages.map(\.url))
+                            if deferTools, !savedReadURLs.isEmpty, !links.forbidsReading,
+                               !tools.contains(where: { $0.name == "web_read" }),
+                               available.contains(where: { $0.name == "web_read" }) {
+                                introducedTools = ["web_read"]
+                            }
+                        }
                     }
                     if call.name == SkillLibrary.activationName {
                         renderedInstantSkills.formUnion(active.values.filter(\.instant).map(\.id))
@@ -1464,27 +1482,29 @@ final class ChatSession: ObservableObject {
         return reply
     }
 
-    private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn]) async throws -> String {
+    private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn],
+                         savedReadURLs: Set<URL>) async throws -> String {
         let row = items.count - 1
         let idx = items[row].activities.count
         let detail = Self.json(call.arguments)
         let binding = runtime.binding(call.name)
-        let title = binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
+        let localSearch = hub.webSearchProvider == .noikos && ToolGroup.web.toolNames.contains(call.name)
+        let title = localSearch ? "Noikos Search" : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
-        let readsPersonalData = binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name))
+        let readsPersonalData = localSearch || (binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name)))
         let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
                                            writeState: mutates ? .awaitingApproval : nil, callID: call.id))
         do {
             let privateRead = remote && readsPersonalData
-            let outbound = (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
+            let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
             }
             if mutates || privateRead || outbound {
                 let searchProvider = hub.webSearchProvider
                 var explanation = privateRead ? "Результат получит внешний сервер модели.\n\n" : ""
                 if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
-                if call.name == "web_search" {
+                if call.name == "web_search", !localSearch {
                     explanation += "Запрос получит \(searchProvider.rawValue).\n\n"
                 } else if outbound { explanation += "Этот запрос будет отправлен в интернет.\n\n" }
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
@@ -1504,7 +1524,7 @@ final class ChatSession: ObservableObject {
                 }
                 if approved || keepLookups { items[row].interruption = nil }
                 guard approved else { throw ToolApprovalDenied() }
-                if call.name == "web_search", searchProvider != hub.webSearchProvider {
+                if ToolGroup.web.toolNames.contains(call.name), searchProvider != hub.webSearchProvider {
                     throw NoikosError("Поисковая система изменилась. Подтвердите новый запрос.")
                 }
             }
@@ -1585,8 +1605,8 @@ final class ChatSession: ObservableObject {
                 let occupied = max(usage, ContextMemory.estimatedTokens(preceding))
                 let free = ContextUsage(tokens: occupied, limit: limit).hardInputLimit - occupied
                 let documentBudget = min(limit, max(225, free - 128)) * 2
-                let response = try await hub.execute(call, question: items[row - 1].text, contextLimit: limit,
-                                                     toolResultBytes: documentBudget)
+                let response = try await hub.execute(call, question: items[row - 1].text, savedReadURLs: savedReadURLs,
+                                                     contextLimit: limit, toolResultBytes: documentBudget)
                 if !mutates { try Task.checkCancellation() }
                 if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))

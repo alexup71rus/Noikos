@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(NoikosSearchKit)
+import NoikosSearchKit
+#endif
 
 struct ToolsSettingsView: View {
     @ObservedObject var hub: ToolHub
@@ -105,11 +108,22 @@ struct WebSearchSettings: View {
                         Text(provider.rawValue).tag(provider)
                     }
                 }
+                if hub.webSearchProvider == .noikos {
+#if canImport(NoikosSearchKit)
+                    NoikosSearchButton(database: hub.searchDatabase)
+#else
+                    Text("В этой сборке нет Noikos Search. Выберите другую поисковую систему.").foregroundStyle(.secondary)
+#endif
+                }
                 if hub.webSearchProvider == .duckDuckGo {
                     Toggle("Предпочитать русскоязычные сайты", isOn: $hub.preferRussianSearchDomains)
                 }
             } footer: {
-                Text("DuckDuckGo ищет по интернету без ключа. Можно выбрать поиск только в Википедии. Для пересказа или перевода статьи вставьте в сообщение HTTPS-ссылку. iPhone прочитает страницу напрямую.")
+#if canImport(NoikosSearchKit)
+                if hub.webSearchProvider == .noikos {
+                    Text("Поиск и чтение ссылок используют только сохранённые страницы. Сначала запустите индексацию или перенесите базу с другого устройства.")
+                }
+#endif
             }
             if hub.webSearchProvider == .langSearch {
                 Section {
@@ -117,11 +131,13 @@ struct WebSearchSettings: View {
                 } footer: {
                     Text("LangSearch ищет запросы с кириллицей в зоне .ru. Если результатов нет, ищет по всему интернету. Ограничение не применяется к запросам с site:.")
                 }
+                providerSection(.langSearch, key: $langSearchKey, hasKey: hub.hasLangSearchKey,
+                                url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
             }
-            providerSection("LangSearch", key: $langSearchKey, hasKey: hub.hasLangSearchKey,
-                            url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
-            providerSection("Brave Search", key: $braveKey, hasKey: hub.hasBraveKey,
-                            url: URL(string: "https://api-dashboard.search.brave.com/register")!, save: hub.setBraveKey)
+            if hub.webSearchProvider == .brave {
+                providerSection(.brave, key: $braveKey, hasKey: hub.hasBraveKey,
+                                url: URL(string: "https://api-dashboard.search.brave.com/register")!, save: hub.setBraveKey)
+            }
         }
         .navigationTitle("Веб-поиск")
         .navigationBarTitleDisplayMode(.inline)
@@ -130,9 +146,10 @@ struct WebSearchSettings: View {
         } message: { Text(error) }
     }
 
-    private func providerSection(_ name: String, key: Binding<String>, hasKey: Bool, url: URL,
+    private func providerSection(_ provider: SearchProvider, key: Binding<String>, hasKey: Bool, url: URL,
                                  save: @escaping (String) throws -> Void) -> some View {
-        Section {
+        let name = provider.rawValue
+        return Section {
             SecureField(hasKey ? "Новый ключ \(name)" : "Ключ \(name)", text: key)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             if !key.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -155,8 +172,8 @@ struct WebSearchSettings: View {
         } header: {
             Text(name)
         } footer: {
-            if name == "LangSearch" {
-                Text("После сохранения ключа сервис появится в списке поисковых систем.")
+            if !hasKey {
+                Text("Чтобы включить поиск через \(name), вставьте ключ в поле выше и нажмите «Сохранить ключ».")
             }
         }
     }

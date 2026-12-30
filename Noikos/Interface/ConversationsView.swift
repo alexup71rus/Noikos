@@ -46,6 +46,7 @@ struct ConversationsView: View {
     let dismiss: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
+    @State private var opening: UUID?
     @State private var removing: PhoneConversation?
     @State private var clearAll = false
     @State private var editing: PhoneConversation?
@@ -75,6 +76,13 @@ struct ConversationsView: View {
                 .accessibilityIdentifier("newChat")
                 .padding(.horizontal, 20).padding(.vertical, 12)
             }
+        }
+        // The session changes only after the archive swap succeeds. Reveal its
+        // read-only preview while the remaining rows are still being restored.
+        .onChange(of: chats.activeID) { _, id in
+            guard opening == id else { return }
+            opening = nil
+            dismiss()
         }
         .disabled(chats.changing)
         .overlay { if chats.changing { ProgressView() } }
@@ -212,7 +220,13 @@ struct ConversationsView: View {
     private func conversation(_ row: PhoneConversation) -> some View {
         let active = row.id == chats.activeID
         return Button {
-            open { await chats.select(row.id) }
+            guard opening == nil else { return }
+            if active { dismiss(); return }
+            opening = row.id
+            Task {
+                await chats.select(row.id)
+                if chats.activeID != row.id { opening = nil }
+            }
         } label: {
             HStack(spacing: 11) {
                 Image(systemName: active ? "bubble.left.fill" : "bubble.left")

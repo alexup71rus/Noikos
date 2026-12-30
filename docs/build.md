@@ -15,6 +15,18 @@ NOIKOS_BUNDLE_ID = com.example.noikos
 
 При обновлении оставьте прежние команду подписи и Bundle ID. Значение по умолчанию `com.khodyrev.supergem` сохраняет доступ к контейнеру, Связке ключей и фоновым загрузкам Kiwix. Существующий `Signing.local.xcconfig` с `SUPERGEM_BUNDLE_ID` продолжает работать. При наличии обеих настроек приоритет у `NOIKOS_BUNDLE_ID`.
 
+## Встроенный Noikos Search
+
+Для автономного поиска установите Rust через rustup и выполните эти команды из корня приложения перед первым запуском Xcode.
+
+```sh
+git clone https://github.com/alexup71rus/Noikos-Search.git ../NoikosSearch
+git -C ../NoikosSearch checkout da20e236dd5d6a053c71598622170b17aec96819
+./Scripts/bootstrap.sh
+```
+
+Скрипт ищет движок в соседней папке `NoikosSearch`. Для другой папки задайте её абсолютный путь в `NOIKOS_SEARCH_ROOT`. После обновления движка повторите `./Scripts/bootstrap.sh`, чтобы пересобрать библиотеки в `Vendor/NoikosSearch`. В чистой сборке без исходников поисковика остаются обычные провайдеры.
+
 ## На симуляторе
 
 Для локальной генерации на симуляторе выполните `Scripts/bootstrap.sh --simulator`. Понадобится CMake. Готовый архив llama.cpp содержит только сборки для устройства и macOS, скрипт собирает вариант для симулятора из того же выпуска.

@@ -1,2 +1,3 @@
-OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -framework llama
+#include? "Vendor/NoikosSearch/Link.xcconfig"
+OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK)
 #include? "Vendor/Simulator/Link.xcconfig"

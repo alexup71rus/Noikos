@@ -3,6 +3,85 @@ import UIKit
 @testable import Noikos
 
 final class ToolRecoveryTests: XCTestCase {
+#if canImport(NoikosSearchKit)
+    @MainActor func testOfflineSearchAndReadNeverUseTheNetwork() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let database = folder.appendingPathComponent("search.sqlite3")
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            store.removePersistentDomain(forName: suite)
+        }
+        let hub = ToolHub(defaults: store, searchDatabase: database, hasSecret: { _ in false },
+                          webSearch: { _, _, _ in XCTFail("Unexpected online search"); return "" },
+                          webRead: { _ in XCTFail("Unexpected page download"); throw NoikosError("Test") })
+        hub.webEnabled = true
+        hub.webSearchProvider = .noikos
+        XCTAssertEqual(ToolHub(defaults: store, searchDatabase: database).webSearchProvider, .noikos)
+        XCTAssertTrue(hub.specs().first { $0.name == "web_search" }?.summary.contains("локальным") == true)
+        let url = "https://example.org/help"
+        let lastParagraph = "Дополнительный раздел описывает автоматическое восстановление."
+        let article = "Создайте резервную копию чатов.\n\n" +
+            String(repeating: "Промежуточный текст с пояснениями. ", count: 15) + "\n\n" + lastParagraph
+        _ = try await PublicTools.localSearch(database, request: [
+            "op": "add", "url": url, "title": "Справка", "text": article, "updated_at": 946684800
+        ])
+        let result = try await hub.execute(ToolCall(name: "web_search", arguments: ["query": "резервные копии чата"]))
+        XCTAssertTrue(result.contains(url) && result.contains("Создайте") && result.contains("Noikos Search"))
+        XCTAssertFalse(result.contains(lastParagraph))
+        let match = try XCTUnwrap(SearchEvidence.web(result).pages.first)
+        XCTAssertEqual(match.savedDate, "2000-01-01")
+        XCTAssertNil(match.published)
+        let question = "Прочитай без интернета \(url)"
+        XCTAssertTrue(ArticleLinks(question).forbidsReading)
+        XCTAssertEqual(ArticleLinks(question, offline: true).direct?.absoluteString, url)
+        XCTAssertTrue(ArticleLinks("Без интернета, не открывай \(url)", offline: true).forbidsReading)
+        let read = try await hub.execute(ToolCall(name: "web_read", arguments: ["url": url]), question: question)
+        XCTAssertTrue(read.contains("Создайте") && read.contains("Noikos Search"))
+        XCTAssertEqual(try SearchEvidence.web(read).pages.first?.savedDate, match.savedDate)
+        let engine = ToolRecoveryFixture([
+            .call("web_search", ["query": "резервные копии чата"]),
+            .call("web_read", ["url": url]),
+            .text("Готово.")
+        ])
+        let chat = try await submit("Найди справку без интернета", group: .web, makeHub: { _, _ in hub }, engine: engine)
+        let requests = await engine.requests
+        XCTAssertFalse(try XCTUnwrap(requests.first).tools.contains("web_read"))
+        XCTAssertTrue(try XCTUnwrap(requests.last).results.first?.contains("Создайте") == true)
+        XCTAssertTrue(requests.last?.results.last?.contains(lastParagraph) == true)
+        XCTAssertTrue(requests.last?.results.last?.contains("Копия от 2000-01-01") == true)
+        XCTAssertEqual(chat.items.last?.sources.first?.url.absoluteString, url)
+        XCTAssertEqual(chat.items.last?.activities.first?.search?.provider, "Noikos Search")
+
+        let readCall = ToolCall(name: "web_read", arguments: ["url": url])
+        do {
+            _ = try await hub.execute(readCall, question: "Найди справку")
+            XCTFail("An indexed URL outside the current turn should be rejected")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("текущего сообщения")) }
+        hub.webSearchProvider = .duckDuckGo
+        do {
+            _ = try await hub.execute(readCall, question: "Найди справку", savedReadURLs: [try XCTUnwrap(URL(string: url))])
+            XCTFail("A local search result should not authorize an online read")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("текущего сообщения")) }
+        hub.webSearchProvider = .noikos
+        let switchingEngine = ToolRecoveryFixture([
+            .beforeCall({ hub.webSearchProvider = .duckDuckGo }, ToolCall(name: "web_search", arguments: ["query": "копии чата"])),
+            .text("Готово.")
+        ])
+        _ = try await submit("Найди справку", group: .web, makeHub: { _, _ in hub }, engine: switchingEngine)
+        let switchedRequests = await switchingEngine.requests
+        XCTAssertFalse(try XCTUnwrap(switchedRequests.last).tools.contains("web_search"))
+        XCTAssertTrue(switchedRequests.last?.results.first?.contains("Поисковая система изменилась") == true)
+        hub.webSearchProvider = .noikos
+        let missing = "https://example.org/missing"
+        do {
+            _ = try await hub.execute(ToolCall(name: "web_read", arguments: ["url": missing]), question: missing)
+            XCTFail("Missing offline page should fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("индексе")) }
+    }
+#endif
+
     @MainActor func testSearchResultSurvivesOutputLimitForOrdinaryFollowUp() async throws {
         let engine = ToolRecoveryFixture([
             .call("fact_search", ["query": "музей"]), .call("web_search", ["query": "часы работы музея"]),
@@ -49,7 +128,11 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(reopen(["langsearch", "brave"]).webSearchProvider, .langSearch)
         XCTAssertEqual(reopen(["brave"]).webSearchProvider, .brave)
         let hub = reopen([])
-        XCTAssertEqual(hub.searchProviders, [.duckDuckGo, .wikipedia])
+#if canImport(NoikosSearchKit)
+        XCTAssertEqual(hub.searchProviders, [.noikos, .duckDuckGo, .wikipedia, .langSearch, .brave])
+#else
+        XCTAssertEqual(hub.searchProviders, [.duckDuckGo, .wikipedia, .langSearch, .brave])
+#endif
         XCTAssertEqual(hub.webSearchProvider, .duckDuckGo)
         XCTAssertTrue(try XCTUnwrap(hub.specs().first { $0.name == "web_search" }).summary.contains("интернету"))
         hub.webSearchProvider = .wikipedia
@@ -59,6 +142,30 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(reopen(["brave"]).webSearchProvider, .duckDuckGo)
         hub.webEnabled = false
         XCTAssertFalse(hub.specs().contains(where: ToolGroup.web.includes))
+    }
+
+    @MainActor func testExplicitProviderWithoutKeyDoesNotUseAnotherService() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let call = ToolCall(name: "web_search", arguments: ["query": "расписание музея"])
+        for (provider, otherAccount) in [(SearchProvider.langSearch, "brave"), (.brave, "langsearch")] {
+            let hub = ToolHub(defaults: store, hasSecret: { _ in false })
+            hub.webSearchProvider = provider
+            XCTAssertEqual(hub.webSearchProvider, provider)
+            let reopened = ToolHub(defaults: store, hasSecret: { $0 == otherAccount }, webSearch: { _, _, _ in
+                XCTFail("Search without the selected provider's key should be blocked")
+                return ""
+            })
+            XCTAssertEqual(reopened.webSearchProvider, provider)
+            do {
+                _ = try await reopened.execute(call)
+                XCTFail("Expected a missing key error")
+            } catch {
+                XCTAssertEqual(error.localizedDescription,
+                               "Сохраните ключ \(provider.rawValue) в настройках веб-поиска.")
+            }
+        }
     }
 
     @MainActor func testCardCallsAcceptEmptyArgumentsButDataSourcesStillValidateInputs() async throws {
@@ -1896,6 +2003,7 @@ private final class MCPWriteFixture: URLProtocol {
 private actor ToolRecoveryFixture: ChatInference {
     enum Step: @unchecked Sendable {
         case failure(LocalEngineError), call(String, [String: Any]), batch([ToolCall]), text(String)
+        case beforeCall(@MainActor @Sendable () -> Void, ToolCall)
         case bareToolJSON(String), limited(String)
         case overflow(tokens: Int, limit: Int)
         case waitForStop
@@ -1955,6 +2063,10 @@ private actor ToolRecoveryFixture: ChatInference {
             options.onContext(ContextUsage(tokens: tokens, limit: limit))
             throw LocalEngineError.promptTooLong
         case let .batch(calls): return Reply(text: "", calls: calls)
+        case let .beforeCall(action, call):
+            XCTAssertTrue(tools.contains { $0.name == call.name }, "Unavailable tool \(call.name)")
+            await action()
+            return Reply(text: "", calls: [call])
         case let .call(name, arguments):
             XCTAssertTrue(tools.contains { $0.name == name }, "Unavailable tool \(name)")
             return Reply(text: "", calls: [ToolCall(name: name, arguments: arguments)])

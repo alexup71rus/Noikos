@@ -226,14 +226,14 @@ struct RichMessage: View {
     var streaming = false
     var fillsWidth = true
 
-    @State private var document: [MarkdownBlock] = []
-    @State private var pending = ""
-    @State private var update: Task<Void, Never>?
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(document.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block).equatable()
+        Group {
+            if streaming {
+                StreamingMarkdown(source: source)
+            } else {
+                // A restored message must have content on the first layout pass.
+                // Starting with an empty row invalidates the lazy stack's height.
+                MarkdownDocument(source: source).equatable()
             }
         }
         .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
@@ -243,29 +243,50 @@ struct RichMessage: View {
             }
             return .systemAction
         })
-        .onChange(of: source, initial: true) { _, text in render(text, immediately: !streaming || document.isEmpty) }
-        .onChange(of: streaming) { _, isStreaming in if !isStreaming { render(source, immediately: true) } }
-        .onDisappear {
-            update?.cancel()
-            update = nil
-        }
     }
+}
 
-    private func render(_ text: String, immediately: Bool) {
-        pending = text
-        if immediately {
-            update?.cancel()
-            update = nil
-            document = MarkdownBlock.parse(text)
-        } else if update == nil {
-            update = Task { @MainActor in
-                do {
-                    try await Task.sleep(for: .milliseconds(65))
-                } catch { return }
-                document = MarkdownBlock.parse(pending)
-                update = nil
+private struct MarkdownDocument: View, Equatable {
+    let source: String
+
+    var body: some View {
+        let document = MarkdownBlock.parse(source)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(document.enumerated()), id: \.offset) { _, block in
+                MarkdownBlockView(block: block).equatable()
             }
         }
+    }
+}
+
+private struct StreamingMarkdown: View {
+    let source: String
+    @State private var displayed: String
+    @State private var pending = ""
+    @State private var update: Task<Void, Never>?
+
+    init(source: String) {
+        self.source = source
+        _displayed = State(initialValue: source)
+    }
+
+    var body: some View {
+        MarkdownDocument(source: displayed).equatable()
+            .onAppear { displayed = source }
+            .onChange(of: source) { _, text in
+                pending = text
+                guard update == nil else { return }
+                update = Task { @MainActor in
+                    do { try await Task.sleep(for: .milliseconds(65)) }
+                    catch { return }
+                    displayed = pending
+                    update = nil
+                }
+            }
+            .onDisappear {
+                update?.cancel()
+                update = nil
+            }
     }
 }
 
