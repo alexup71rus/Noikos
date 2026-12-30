@@ -1,5 +1,30 @@
 import SwiftUI
 
+struct DesktopDownloadLink: View {
+    private static let latestRelease = URL(string: "https://github.com/alexup71rus/Noikos-Desktop/releases/latest")!
+
+    var body: some View {
+        Link(destination: Self.latestRelease) {
+            HStack(spacing: 12) {
+                Image("NoikosMark").resizable().scaledToFit().frame(width: 38, height: 38)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Скачать для компьютера").font(.subheadline.weight(.semibold))
+                    Text("Последняя версия на GitHub")
+                        .font(.caption).foregroundStyle(Color(uiColor: .secondaryLabel))
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.up.right").font(.subheadline.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .accessibilityHint("Открывает последний релиз Noikos Desktop на GitHub")
+        .accessibilityIdentifier("downloadNoikosDesktop")
+    }
+}
+
 struct LibrarySettings: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
@@ -34,6 +59,7 @@ struct LibrarySettings: View {
                     .accessibilityIdentifier("chatRole")
                     .disabled(chat.loadingHistory || chat.hasUnavailableHistory)
                 }
+                Section { DesktopDownloadLink() }
                 Section("Знания") {
                     source("Kiwix", "books.vertical.fill", .orange, detail: kiwixDetail, enabled: $hub.kiwixEnabled) {
                         KiwixView(store: kiwix)

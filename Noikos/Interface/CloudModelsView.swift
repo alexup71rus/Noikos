@@ -458,6 +458,7 @@ private struct CloudProviderSettings: View {
             }
             .accessibilityLabel("Вставить подключение")
             .accessibilityIdentifier("pasteCloudProvider")
+            DesktopDownloadLink()
         }
     }
 

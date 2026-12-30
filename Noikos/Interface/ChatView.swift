@@ -12,6 +12,7 @@ struct ChatView: View {
     @State private var approval: ToolApproval?
     @State private var nextRequestNote = false
     @State private var skillPicker = false
+    @State private var editingRole = false
     @State private var games = false
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var following = true
@@ -31,6 +32,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) var phase
 
     private var ready: Bool { catalog.current != nil || catalog.isRemote }
+    private var supportsTools: Bool { !chat.isCaptioning && (!catalog.isRemote || catalog.remoteProfile.tools) }
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
     private var modelName: String {
         if catalog.isRemote { return catalog.remoteProfile.displayName }
@@ -84,6 +86,16 @@ struct ChatView: View {
         .sheet(isPresented: $tuning, onDismiss: { approval = chat.approval }) { ModelTuning(chat: chat, catalog: catalog) }
         .sheet(isPresented: $skillPicker, onDismiss: { chat.refreshServers(); approval = chat.approval }) {
             SkillPicker(chat: chat, library: chat.skills)
+        }
+        .sheet(isPresented: $editingRole) {
+            NavigationStack {
+                ChatRoleEditor(chat: chat)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Отмена") { editingRole = false }
+                        }
+                    }
+            }
         }
         .confirmationDialog("Выберите игру", isPresented: $games, titleVisibility: .visible) {
             ForEach(chat.availableSkills.filter(\.instant)) { skill in
@@ -296,7 +308,6 @@ struct ChatView: View {
     }
 
     private var welcomeSubtitle: String {
-        guard ready else { return "Выберите модель для общения" }
         if catalog.isRemote, let provider = catalog.providers.first(where: { $0.id == catalog.activeProviderID }) {
             return "Чат через \(provider.name)"
         }
@@ -306,24 +317,27 @@ struct ChatView: View {
 
     private var welcome: some View {
         GeometryReader { proxy in
+            let compact = proxy.size.height < 545
             ScrollView {
                 VStack(spacing: 0) {
                     Spacer(minLength: 12)
-                    Image("Prism").resizable().scaledToFit().frame(width: 86, height: 86)
+                    Image("NoikosMark").resizable().scaledToFit().frame(height: compact ? 72 : 90)
                         .shadow(color: .indigo.opacity(0.19), radius: 17, y: 9)
-                    Text("Noikos").font(.system(size: 35, weight: .bold, design: .rounded)).tracking(-1).padding(.top, 14)
-                    Text(welcomeSubtitle)
-                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
-                    if !ready {
+                        .accessibilityHidden(true)
+                    Text("Noikos").font(.system(size: 35, weight: .bold, design: .rounded)).tracking(-1).padding(.top, 8)
+                    if ready {
+                        Text(welcomeSubtitle)
+                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 6)
+                    } else {
                         Button { models = true } label: {
                             Label(catalog.downloading == nil ? "Скачать модель" : "Загрузка " + catalog.formattedProgress,
                                   systemImage: "arrow.down.circle")
                                 .font(.subheadline.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 6)
                         }
-                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(.top, 21)
+                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(.top, compact ? 10 : 18)
                     }
-                    Spacer(minLength: 28)
-                    if !chat.isCaptioning && chat.toolsEnabled && (!catalog.isRemote || catalog.remoteProfile.tools) {
+                    Spacer(minLength: compact ? 16 : 28)
+                    if supportsTools && chat.toolsEnabled && (proxy.size.height >= 380 || !focused) {
                         examples
                     }
                     Spacer(minLength: 12)
@@ -586,15 +600,9 @@ struct ChatView: View {
             TextField(chat.isCaptioning ? "Как описать изображение" : "Сообщение", text: $chat.draft, axis: .vertical)
                 .lineLimit(1...6).focused($focused).font(.body).padding(.horizontal, 7).padding(.top, 6)
                 .accessibilityIdentifier("composer")
-            HStack(spacing: 9) {
-                Menu {
-                    Button("Фото", systemImage: "photo") { choosingPhoto = true }
-                    Button("Файлы", systemImage: "folder") { importing = true }
-                } label: {
-                    Image(systemName: "plus").font(.title3.weight(.medium)).frame(width: 36, height: 36)
-                        .background(.quaternary, in: Circle()).frame(height: 42)
-                }.disabled(reading).accessibilityLabel("Прикрепить")
-                if !chat.isCaptioning && (!catalog.isRemote || catalog.remoteProfile.tools) { skillMenu }
+            HStack(spacing: 5) {
+                options
+                if supportsTools { skillMenu }
                 if ready { thinkingControl }
                 Spacer(minLength: 1)
                 Button {
@@ -605,6 +613,7 @@ struct ChatView: View {
                     Image(systemName: chat.busy ? "stop.fill" : "arrow.up").font(.system(size: 18, weight: .bold))
                         .foregroundStyle(.white).frame(width: 40, height: 40)
                         .background(canSend ? Color.indigo : Color.secondary.opacity(0.35), in: Circle())
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }.disabled(!canSend).accessibilityLabel(chat.busy ? "Остановить" : "Отправить").accessibilityIdentifier("send")
             }.buttonStyle(.plain)
         }
@@ -613,6 +622,64 @@ struct ChatView: View {
         .overlay(RoundedRectangle(cornerRadius: 27).stroke(.primary.opacity(0.055)))
         .shadow(color: .black.opacity(0.05), radius: 16, y: 5)
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private var options: some View {
+        Menu {
+            Button("Фото", systemImage: "photo") { choosingPhoto = true }.disabled(reading)
+            Button("Файлы", systemImage: "folder") { importing = true }.disabled(reading)
+            if !chat.isCaptioning {
+                Divider()
+                Menu("Роль · " + chat.roles.selected.title, systemImage: "text.bubble") {
+                    ForEach(ChatRole.allCases, id: \.self) { role in
+                        Button(role.title, systemImage: role == chat.roles.selected ? "checkmark" : role.symbol) {
+                            var roles = chat.roles
+                            roles.selected = role
+                            do { try chat.applyRoles(roles) }
+                            catch { chat.error = error.localizedDescription }
+                        }
+                    }
+                    Divider()
+                    Button("Промпт…", systemImage: "square.and.pencil") { editingRole = true }
+                        .disabled(chat.busy)
+                }
+                if supportsTools { toolsMenu }
+            }
+        } label: {
+            Image(systemName: "plus").font(.title3.weight(.medium)).frame(width: 36, height: 36)
+                .background(.quaternary, in: Circle())
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .accessibilityLabel(chat.isCaptioning ? "Прикрепить" : "Вложения и настройки чата")
+        .accessibilityIdentifier("composerOptions")
+    }
+
+    private var toolsMenu: some View {
+        Menu("Инструменты", systemImage: chat.toolsEnabled ? "wrench.and.screwdriver" : "slash.circle") {
+            if chat.toolsEnabled {
+                let tools = chat.availableTools
+                let groups = ToolGroup.allCases.filter { tools.contains(where: $0.includes) }
+                if chat.canResetToolChoice || !groups.isEmpty {
+                    Section("На один ответ") {
+                        if chat.canResetToolChoice {
+                            Button("Автовыбор", systemImage: "wand.and.stars") { chat.chooseSkill(nil) }
+                        }
+                        ForEach(groups, id: \.self) { group in
+                            Button(group.rawValue, systemImage: group == chat.selectedGroup ? "checkmark" : group.symbol) {
+                                chat.chooseSkill(nil, group: group)
+                            }
+                        }
+                    }
+                }
+            }
+            Button(chat.toolsEnabled ? "Выключить" : "Включить", systemImage: "power") {
+                chat.toolsEnabled.toggle()
+            }
+            Button("Настроить…", systemImage: "slider.horizontal.3") { settings = true }
+                .disabled(chat.busy)
+        }
+        .accessibilityValue(chat.toolsEnabled ? "Включены" : "Выключены")
     }
 
     private func openAttachment(_ item: Attachment) {
@@ -626,13 +693,15 @@ struct ChatView: View {
         let name = chat.selectedGroup?.rawValue ?? chat.availableSkills.first { $0.id == chat.selectedSkill }?.title
         return Button { skillPicker = true } label: {
             HStack(spacing: 6) {
-                Image(systemName: chat.toolsEnabled ? "square.stack.3d.up" : "slash.circle")
-                Text(!chat.toolsEnabled ? "Выкл." : name ?? "Навыки")
+                Image(systemName: chat.toolsEnabled ? (chat.selectedGroup?.symbol ?? "square.stack.3d.up") : "slash.circle")
+                Text(name ?? "Навыки")
                     .lineLimit(1).minimumScaleFactor(0.8)
             }.font(.subheadline.weight(.medium)).padding(.horizontal, 10).frame(height: 36)
                 .foregroundStyle(name == nil ? Color.secondary : Color.indigo)
                 .background(Color.indigo.opacity(name == nil ? 0.065 : 0.13), in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
         }
+        .accessibilityIdentifier("skillPicker")
     }
 
     @ViewBuilder private var thinkingControl: some View {
@@ -657,5 +726,18 @@ struct ChatView: View {
         Image(systemName: "brain.head.profile").font(.body.weight(.medium)).frame(width: 36, height: 36)
             .foregroundStyle(on ? Color.white : .secondary)
             .background(on ? Color.indigo : Color.secondary.opacity(0.07), in: Circle())
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+}
+
+private extension ToolGroup {
+    var symbol: String {
+        switch self {
+        case .kiwix: "books.vertical"
+        case .files: "folder"
+        case .facts: "brain.head.profile"
+        case .web: "globe"
+        case .mcp: "server.rack"
+        }
     }
 }

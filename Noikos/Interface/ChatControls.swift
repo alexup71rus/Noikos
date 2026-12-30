@@ -208,6 +208,12 @@ private struct AdapterRemoval: ViewModifier {
     }
 }
 
+extension ChatSession {
+    var canResetToolChoice: Bool {
+        selectedSkill != nil || selectedGroup != nil || attachments.contains { $0.qrOnly == true }
+    }
+}
+
 struct SkillPicker: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var library: SkillLibrary
@@ -217,11 +223,6 @@ struct SkillPicker: View {
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var groups: [ToolGroup] {
-        let tools = chat.availableTools
-        return ToolGroup.allCases.filter { tools.contains(where: $0.includes) }
-    }
-
     private var results: [SkillInfo] {
         library.skills.filter {
             term.isEmpty || ($0.title + " " + $0.summary + " " + $0.id).localizedStandardContains(term)
@@ -230,53 +231,17 @@ struct SkillPicker: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    private func focus(_ id: String? = nil, group: ToolGroup? = nil) {
-        chat.chooseSkill(id, group: group)
-        dismiss()
-    }
-
-    private var selection: some View {
-        Section {
-            Toggle("Разрешить инструменты", isOn: $chat.toolsEnabled)
-            if chat.toolsEnabled {
-                Button { focus() } label: {
-                    HStack {
-                        Label("Автовыбор", systemImage: "wand.and.stars")
-                        Spacer()
-                        if chat.selectedSkill == nil && chat.selectedGroup == nil { Image(systemName: "checkmark") }
-                    }
-                }
-                if !groups.isEmpty {
-                    Menu {
-                        ForEach(groups, id: \.self) { group in
-                            Button { focus(group: group) } label: {
-                                if chat.selectedGroup == group {
-                                    Label(group.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(group.rawValue)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Label(chat.selectedGroup?.rawValue ?? "Инструмент на один запрос", systemImage: "wrench.and.screwdriver")
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.medium))
-                        }
-                    }
-                }
-            }
-        } footer: {
-            Text(chat.toolsEnabled
-                 ? "Нажмите на название, чтобы выбрать навык на один запрос. «Открыть» покажет карточку без модели."
-                 : "Карточки можно открывать вручную без модели.")
-        }
-    }
-
     var body: some View {
         NavigationStack {
             List {
-                if term.isEmpty || !chat.toolsEnabled { selection }
+                if !chat.toolsEnabled {
+                    Toggle("Включить инструменты", isOn: $chat.toolsEnabled)
+                } else if chat.canResetToolChoice {
+                    Button("Автовыбор", systemImage: "wand.and.stars") {
+                        chat.chooseSkill(nil)
+                        dismiss()
+                    }
+                }
                 Section("Доступные навыки") {
                     if term.isEmpty {
                         Button("Создать навык", systemImage: "plus.circle") { creating = true }
@@ -292,7 +257,10 @@ struct SkillPicker: View {
                                     .font(.title2).foregroundStyle(enabled ? Color.indigo : .secondary)
                                     .frame(width: 38, height: 44).contentShape(Rectangle())
                             }.accessibilityLabel(skill.title).accessibilityValue(enabled ? "Включено" : "Выключено")
-                            Button { focus(skill.id) } label: {
+                            Button {
+                                chat.chooseSkill(skill.id)
+                                dismiss()
+                            } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(skill.title).foregroundStyle(.primary)

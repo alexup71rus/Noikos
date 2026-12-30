@@ -112,7 +112,7 @@ struct ConversationsView: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Image("Prism").resizable().scaledToFit().frame(width: 32, height: 32)
+            Image("NoikosMark").resizable().scaledToFit().frame(width: 32, height: 32)
                 .shadow(color: .indigo.opacity(0.22), radius: 7, y: 4)
                 .accessibilityHidden(true)
             Text("Чаты").font(.system(.title, design: .rounded, weight: .bold))

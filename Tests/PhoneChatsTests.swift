@@ -344,8 +344,26 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(chats.chat.attachments.map(\.id), [photo.id, note.id])
         XCTAssertEqual(chats.chat.attachments.first?.qrOnly, true)
         XCTAssertNil(chats.chat.attachments.last?.qrOnly)
+        XCTAssertTrue(chats.chat.canResetToolChoice)
         chats.chat.chooseSkill(nil)
         XCTAssertNil(chats.chat.attachments.first?.qrOnly)
+        XCTAssertFalse(chats.chat.canResetToolChoice)
+    }
+
+    @MainActor func testComposerToolChoiceReplacesSkillAndResetsWhenDisabled() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let chat = chats.chat
+        chat.chooseSkill("qr")
+        XCTAssertTrue(chat.canResetToolChoice)
+        chat.chooseSkill(nil, group: .web)
+        XCTAssertNil(chat.selectedSkill)
+        XCTAssertEqual(chat.selectedGroup, .web)
+        XCTAssertTrue(chat.canResetToolChoice)
+        chat.toolsEnabled = false
+        XCTAssertNil(chat.selectedGroup)
+        XCTAssertFalse(chat.canResetToolChoice)
     }
 
     @MainActor func testClearAllAlsoClearsDraftsAndNeverReplaysDelayedSave() async throws {

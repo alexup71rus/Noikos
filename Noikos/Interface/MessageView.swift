@@ -99,6 +99,40 @@ struct AttachmentButton: View {
     }
 }
 
+private struct ReplyAvatar: View {
+    let thinking: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion)) { tick in
+            let cycle = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+            Canvas { context, _ in
+                let mark = context.resolve(Image("NoikosMark"))
+                let ink = GraphicsContext.Shading.color(.indigo)
+                if thinking {
+                    context.draw(mark, in: CGRect(x: 0, y: 4, width: 20, height: 20))
+                    for i in 0..<3 {
+                        let phase = (cycle * 2 - Double(i) / 3) * Double.pi
+                        let lift: CGFloat = reduceMotion ? 0 : CGFloat(max(0, sin(phase)))
+                        let dot = CGRect(x: 11 + CGFloat(i) * 4.5, y: 2 - 2 * lift * lift, width: 3, height: 3)
+                        context.fill(Path(ellipseIn: dot), with: ink)
+                    }
+                } else {
+                    context.draw(mark, in: CGRect(x: 0, y: 0, width: 18, height: 18))
+                    context.blendMode = .clear
+                    context.fill(Path(roundedRect: CGRect(x: 11, y: 12, width: 13, height: 12), cornerRadius: 3), with: ink)
+                    context.blendMode = .normal
+                    for i in 0..<3 {
+                        let width: CGFloat = i < 2 || reduceMotion ? 10 : 3 + 7 * CGFloat(min(1, cycle * 1.4))
+                        let line = CGRect(x: 13, y: 14 + CGFloat(i * 4), width: width, height: 2)
+                        context.fill(Path(roundedRect: line, cornerRadius: 1), with: ink)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct MessageView: View {
     let item: ChatItem
     let generating: Bool
@@ -139,9 +173,15 @@ struct MessageView: View {
     private var assistantMessage: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                Image("Prism")
-                    .resizable().frame(width: 24, height: 24)
-                    .accessibilityHidden(true)
+                Group {
+                    if generating {
+                        ReplyAvatar(thinking: item.isReasoning || item.text.isEmpty)
+                    } else {
+                        Image("NoikosMark").resizable()
+                    }
+                }
+                .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
                 Text("Noikos").font(.subheadline.weight(.semibold))
                 Text(item.createdAt, style: .time)
                     .font(.caption2.monospacedDigit())
