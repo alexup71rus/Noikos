@@ -396,13 +396,13 @@ final class PhoneChatsTests: XCTestCase {
     }
 
     func testContextGaugeDoesNotReportFullBeforeTheLastToken() {
-        func label(_ tokens: Int, estimated: Bool = false) -> String {
-            ContextUsage(tokens: tokens, limit: 8192).percentage(estimated: estimated)
+        func label(_ tokens: Int) -> String {
+            ContextUsage(tokens: tokens, limit: 8192).percentage
         }
         XCTAssertEqual(label(0), "0%")
         XCTAssertEqual(label(1), "<1%")
         XCTAssertEqual(label(4670), "57%")
-        XCTAssertEqual(label(2700, estimated: true), "≈33%")
+        XCTAssertEqual(label(2700), "33%")
         XCTAssertEqual(label(8191), "99%")
         XCTAssertEqual(label(8192), "100%")
         XCTAssertEqual(label(8193), "100%")
@@ -425,9 +425,9 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(chats.chat.catalog.current?.id, model.id)
         XCTAssertFalse(chats.chat.usageIsEstimate)
         chats.chat.settings.contextLimit = 4096
-        XCTAssertEqual(chats.chat.contextUsage?.percentage(estimated: false), "7%")
+        XCTAssertEqual(chats.chat.contextUsage?.percentage, "7%")
         chats.chat.settings.contextLimit = 8192
-        XCTAssertEqual(chats.chat.contextUsage?.percentage(estimated: false), "3%")
+        XCTAssertEqual(chats.chat.contextUsage?.percentage, "3%")
         await chats.newChat()
         XCTAssertNil(chats.chat.contextUsage)
         await chats.select(id)

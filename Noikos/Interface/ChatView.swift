@@ -284,7 +284,7 @@ struct ChatView: View {
     private var contextButton: some View {
         let usage = chat.contextUsage
         let value = usage.map {
-            "Контекст заполнен на \($0.percentage(estimated: chat.usageIsEstimate)), \($0.tokens) из \($0.limit) токенов"
+            "Контекст заполнен на \($0.percentage), \($0.tokens) из \($0.limit) токенов"
         } ?? "\(chat.contextLimit) токенов"
         return Button { tuning = true } label: {
             HStack(spacing: 5) {

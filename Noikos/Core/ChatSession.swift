@@ -80,6 +80,34 @@ struct SearchPage: Codable, Identifiable {
     var snippet: String?
     var published: String?
     var savedDate: String?
+    var nextOffset: Int?
+    var startOffset: Int?
+    var revision: String?
+    var match: String?
+    var matchLabel: String {
+        switch match {
+        case "title": " · заголовок"
+        case "subject": " · по теме"
+        case "phrase": " · фраза"
+        case "near": " · слова рядом"
+        case "all": " · все слова"
+        case "partial": " · часть слов"
+        default: ""
+        }
+    }
+
+    func checkContinuation(after previous: [ToolActivity]) throws {
+        guard let revision, let startOffset, startOffset > 0 else { return }
+        for item in previous.reversed() {
+            if let prior = item.search?.pages.first(where: { $0.url == url })?.revision {
+                guard prior == revision else {
+                    throw NoikosError("Копия страницы обновилась. Начни чтение заново с offset=0.")
+                }
+                return
+            }
+        }
+    }
+
     var savedDateLabel: String? { savedDate.map { "Копия от \($0)" } }
     var id: URL { url }
 }
@@ -1006,8 +1034,11 @@ final class ChatSession: ObservableObject {
         var webUnavailable = false
         let searchProvider = hub.webSearchProvider
         let links = ArticleLinks(items[index - 1].text, offline: searchProvider == .noikos)
+        let internetRestricted = links.forbidsInternet
+        let blockOnlineWeb = internetRestricted && searchProvider != .noikos
         var savedReadURLs = Set<URL>()
-        var pageRead = false
+        var pageReads = 0
+        var readingFinished = false
         var repairs = 0
         var toolNamesByStep: [[String]] = []
         var guidanceByStep = [ChatGuidance]()
@@ -1020,10 +1051,11 @@ final class ChatSession: ObservableObject {
         for round in 0...ToolSpec.maximumRounds {
             try Task.checkCancellation()
             let atLimit = round == ToolSpec.maximumRounds || previousCalls.count >= ToolSpec.maximumCallsPerRequest
-            var tools = atLimit || pageRead ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
+            var tools = atLimit || readingFinished ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                         allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
-                                                        webUnavailable: webUnavailable, loaded: loadedCategories)
-            var reader: ChatGuidance.ReaderState? = pageRead ? .finished : nil
+                                                        webUnavailable: webUnavailable, blockOnlineWeb: blockOnlineWeb,
+                                                        loaded: loadedCategories)
+            var reader: ChatGuidance.ReaderState? = readingFinished ? .finished : nil
             if searchProvider != hub.webSearchProvider {
                 tools.removeAll(where: ToolGroup.web.includes)
             } else if links.forbidsReading || (links.urls.isEmpty && savedReadURLs.isEmpty) {
@@ -1031,6 +1063,11 @@ final class ChatSession: ObservableObject {
                     reader = searchProvider == .noikos ? .needsSavedLink : .needsLink
                 }
                 tools.removeAll { $0.name == "web_read" }
+            }
+            if pageReads > 0 { tools.removeAll { $0.name != "web_read" } }
+            if searchProvider == .noikos, let readerIndex = tools.firstIndex(where: { $0.name == "web_read" }) {
+                let allowFresh = hub.noikosAllowsFreshRead && !internetRestricted
+                tools[readerIndex] = CoreToolSpecs.savedWebRead(allowFresh: allowFresh)
             }
             // A user-authored skill defines its own output language and format.
             // Avoid giving it a competing language instruction or an unrelated tool catalog.
@@ -1050,7 +1087,8 @@ final class ChatSession: ObservableObject {
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
                                         automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
-                                        roleID: role.rawValue, reader: reader)
+                                        roleID: role.rawValue, reader: reader,
+                                        savedSearchReadAttempted: searchProvider == .noikos && !savedReadURLs.isEmpty ? pageReads > 0 : nil)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
@@ -1113,7 +1151,8 @@ final class ChatSession: ObservableObject {
                 do {
                     let available = try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                     allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
-                                                    webUnavailable: webUnavailable, loaded: loadedCategories)
+                                                    webUnavailable: webUnavailable, blockOnlineWeb: blockOnlineWeb,
+                                                    loaded: loadedCategories)
                     guard available.contains(where: { $0.name == call.name }) else {
                         throw NoikosError("Инструмент больше недоступен.")
                     }
@@ -1133,8 +1172,11 @@ final class ChatSession: ObservableObject {
                         items[index].activities.append(.init(name: ToolActivity.label(call.name), detail: Self.json(call.arguments),
                                                              privateRead: false, result: result))
                     } else {
+                        let includeKiwix = searchProvider == .noikos && call.name == "web_search" &&
+                            pinnedGroup == nil && pinnedSkill == nil && !active.values.contains(where: \.isAuthored) &&
+                            available.contains(where: ToolGroup.kiwix.includes)
                         result = try await execute(call, remote: request.remote != nil, limit: request.limit,
-                                                   preceding: messages + toolRound, savedReadURLs: savedReadURLs)
+                                                   preceding: messages + toolRound, savedReadURLs: savedReadURLs, includeKiwix: includeKiwix)
                         if searchProvider == .noikos, call.name == "web_search",
                            let pages = items[index].activities.last?.search?.pages {
                             savedReadURLs.formUnion(pages.map(\.url))
@@ -1154,7 +1196,8 @@ final class ChatSession: ObservableObject {
                        call.name == SkillLibrary.activationName || call.name == ChatToolCatalog.toolName,
                        let updated = try? toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                       allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
-                                                      webUnavailable: webUnavailable, loaded: loadedCategories) {
+                                                      webUnavailable: webUnavailable, blockOnlineWeb: blockOnlineWeb,
+                                                      loaded: loadedCategories) {
                         let prior = Set(available.map(\.name))
                         let added = updated.map(\.name).filter { !prior.contains($0) }
                         if !added.isEmpty { introducedTools = added }
@@ -1180,12 +1223,22 @@ final class ChatSession: ObservableObject {
                     var failure = ["error": error.localizedDescription]
                     if call.name == "web_read" {
                         failure["tool"] = call.name
-                        failure["next_step"] = "Сообщи причину сбоя этой попытки. Если нужен текст страницы, предложи прислать его или приложить файл."
+                        if call.arguments["fresh"] as? Bool == true {
+                            failure["next_step"] = "Ответь по уже полученным сохранённым источникам, если их достаточно. Укажи, что подтвердить не удалось."
+                        } else if searchProvider == .noikos && hub.noikosAllowsFreshRead && !internetRestricted {
+                            failure["next_step"] = "Если нужна именно эта страница, можно запросить её оригинал с fresh=true."
+                        } else {
+                            failure["next_step"] = "Сообщи причину сбоя. Если нужен текст страницы, предложи прислать его или приложить файл."
+                        }
                     }
                     result = Self.json(failure)
                 }
-                // Finish with a text-only answer. Untrusted page text cannot trigger further actions.
-                if call.name == "web_read" { pageRead = true }
+                if call.name == "web_read" {
+                    // Page content can lead only to another bounded read, with the original allowlist.
+                    pageReads += 1
+                    readingFinished = pageReads >= WebArticle.maximumReads || searchProvider != .noikos ||
+                        call.arguments["fresh"] as? Bool == true
+                }
                 let response = Turn(role: "tool", text: result, callID: call.id, introducedTools: introducedTools)
                 toolRound[0].calls.append(call)
                 toolRound.append(response)
@@ -1208,7 +1261,7 @@ final class ChatSession: ObservableObject {
 
     private func toolCatalog(pinnedSkill: String?, pinnedGroup: ToolGroup?, allowTools: Bool,
                              renderedInstantSkills: Set<String>, webUnavailable: Bool,
-                             loaded: [ChatToolCatalog.Category]) throws -> [ToolSpec] {
+                             blockOnlineWeb: Bool, loaded: [ChatToolCatalog.Category]) throws -> [ToolSpec] {
         let authored = active.values.first(where: \.isAuthored)
         guard allowTools && toolsEnabled else {
             if let authored, !authored.requestedTools.isEmpty {
@@ -1249,7 +1302,7 @@ final class ChatSession: ObservableObject {
                 tools.append(tool)
             }
         }
-        return tools
+        return blockOnlineWeb ? tools.filter { !ToolGroup.web.includes($0) } : tools
     }
 
     // Validate the full batch before the first action. Completed calls remain paired with their results during repair.
@@ -1337,6 +1390,9 @@ final class ChatSession: ObservableObject {
         // before any action runs instead of partially applying them.
         guard calls.count(where: { $0.name == SkillDraft.creationTool.name }) <= 1 else {
             throw LocalEngineError.invalidToolArguments("За один ответ можно подготовить один черновик навыка.")
+        }
+        guard calls.count == 1 || !calls.contains(where: { $0.name == "web_read" }) else {
+            throw LocalEngineError.invalidToolArguments("Чтение страницы должно быть единственным вызовом на шаге.")
         }
         var seen = completed
         var ids = usedIDs
@@ -1493,21 +1549,23 @@ final class ChatSession: ObservableObject {
     }
 
     private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn],
-                         savedReadURLs: Set<URL>) async throws -> String {
+                         savedReadURLs: Set<URL>, includeKiwix: Bool) async throws -> String {
         let row = items.count - 1
         let idx = items[row].activities.count
         let detail = Self.json(call.arguments)
         let binding = runtime.binding(call.name)
         let localSearch = hub.webSearchProvider == .noikos && ToolGroup.web.toolNames.contains(call.name)
-        let title = localSearch ? "Noikos Search" : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
+        let searchTitle = includeKiwix ? "Noikos Search + Kiwix" : "Noikos Search"
+        let title = localSearch ? searchTitle : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
         let readsPersonalData = localSearch || (binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name)))
         let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
                                            writeState: mutates ? .awaitingApproval : nil, callID: call.id))
         do {
+            let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs)
             let privateRead = remote && readsPersonalData
-            let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
+            let outbound = freshURL != nil || !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
             }
             if mutates || privateRead || outbound {
@@ -1516,6 +1574,8 @@ final class ChatSession: ObservableObject {
                 if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
                 if call.name == "web_search", !localSearch {
                     explanation += "Запрос получит \(searchProvider.rawValue).\n\n"
+                } else if let freshURL {
+                    explanation += "Загрузить оригинал страницы из интернета:\n\(freshURL.absoluteString)\n\n"
                 } else if outbound { explanation += "Этот запрос будет отправлен в интернет.\n\n" }
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
@@ -1532,8 +1592,11 @@ final class ChatSession: ObservableObject {
                 let keepLookups = items[row].completedWriteIDs.isEmpty && items[row].toolTurns.contains { turn in
                     turn.calls.contains { ChatReplay.retains($0.name, live: false) }
                 }
-                if approved || keepLookups { items[row].interruption = nil }
-                guard approved else { throw ToolApprovalDenied() }
+                if approved || keepLookups || freshURL != nil { items[row].interruption = nil }
+                guard approved else {
+                    if freshURL != nil { throw NoikosError("Загрузка оригинала отменена.") }
+                    throw ToolApprovalDenied()
+                }
                 if ToolGroup.web.toolNames.contains(call.name), searchProvider != hub.webSearchProvider {
                     throw NoikosError("Поисковая система изменилась. Подтвердите новый запрос.")
                 }
@@ -1616,7 +1679,7 @@ final class ChatSession: ObservableObject {
                 let free = ContextUsage(tokens: occupied, limit: limit).hardInputLimit - occupied
                 let documentBudget = min(limit, max(225, free - 128)) * 2
                 let response = try await hub.execute(call, question: items[row - 1].text, savedReadURLs: savedReadURLs,
-                                                     contextLimit: limit, toolResultBytes: documentBudget)
+                                                     contextLimit: limit, toolResultBytes: documentBudget, freshReadApproved: freshURL != nil)
                 if !mutates { try Task.checkCancellation() }
                 if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))
@@ -1626,10 +1689,29 @@ final class ChatSession: ObservableObject {
                     let seen = Set(items[row].references.map(\.id))
                     items[row].references += match.results.filter { !seen.contains($0.id) }
                 } else if ToolGroup.web.toolNames.contains(call.name) {
-                    let evidence = try SearchEvidence.web(response)
+                    var evidence = try SearchEvidence.web(response)
+                    if call.name == "web_read", call.arguments["offset"] != nil {
+                        try evidence.pages.first?.checkContinuation(after: items[row].activities)
+                    }
+                    if includeKiwix, toolsEnabled, hub.kiwixEnabled, hub.kiwix.enabledCount > 0,
+                       let query = call.arguments["query"] as? String {
+                        let match = try? await hub.kiwix.search(query.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                                question: items[row - 1].text)
+                        try Task.checkCancellation()
+                        guard toolsEnabled, hub.webEnabled, hub.webSearchProvider == .noikos else {
+                            throw NoikosError("Настройки поиска изменились.")
+                        }
+                        if hub.kiwixEnabled, hub.kiwix.enabledCount > 0 {
+                            evidence = SearchEvidence(provider: evidence.provider + " + Kiwix", pages: evidence.pages,
+                                                      articles: match?.results ?? [], unavailable: match?.unavailable ?? ["Kiwix"])
+                            let seen = Set(items[row].references.map(\.id))
+                            items[row].references += evidence.articles.filter { !seen.contains($0.id) }
+                        }
+                    }
                     items[row].activities[idx].search = evidence
                     result = ContextMemory.searchResult(evidence, limit: limit, preceding: preceding,
-                                                        readingPage: call.name == "web_read")
+                                                        readingPage: call.name == "web_read",
+                                                        query: call.arguments["query"] as? String)
                     let seen = Set(items[row].sources.map(\.url))
                     items[row].sources += evidence.pages.filter { !seen.contains($0.url) }
                 } else {

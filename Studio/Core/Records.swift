@@ -190,9 +190,11 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         let answer = messages[index]
         let phoneRules = phone != nil || answer.guidance != nil || answer.generation != nil
         let latest = messages[..<index].lastIndex { $0.role == .user }
+        let savedReader = answer.generation?.savedWebReadAllowsFresh != nil
         if phoneRules {
             if reachedLimit(before: index) { return [] }
-            if let latest, messages[latest..<index].contains(where: { $0.calls.contains { $0.name == "web_read" } }) { return [] }
+            if !savedReader, let latest,
+               messages[latest..<index].contains(where: { $0.calls.contains { $0.name == "web_read" } }) { return [] }
         }
         var names: [String]
         if let available = answer.availableTools {
@@ -205,10 +207,24 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         }
         if let latest, names.contains("web_read"),
            phoneRules || tools.contains(where: { $0.name == "web_read" && $0.summary == CoreToolSpecs.webRead.summary }) {
-            let links = ArticleLinks(messages[latest].text)
-            if links.urls.isEmpty || links.forbidsReading { names.removeAll { $0 == "web_read" } }
+            let links = ArticleLinks(messages[latest].text, offline: savedReader)
+            if links.forbidsReading || (!savedReader && links.urls.isEmpty) {
+                names.removeAll { $0 == "web_read" }
+            }
         }
         return names
+    }
+
+    private func permitsSavedPageReference(_ argument: String, after user: Int, before answer: Int) -> Bool {
+        guard argument.hasPrefix("page-") else { return false }
+        let steps = messages[(user + 1)..<answer]
+        let searches = Set(steps.filter { $0.generation?.savedWebSearch == true }.flatMap(\.calls)
+            .filter { $0.name == "web_search" }.map(\.id))
+        return steps.contains { step in
+            guard step.role == .tool, let id = step.resultFor, searches.contains(id),
+                  let result = ContextMemory.SearchExcerpt(text: step.text) else { return false }
+            return result.sources.contains { $0.id == "web:" + argument }
+        }
     }
 
     func visibleTools(before index: Int, from specs: [ToolSpec]) -> [ToolSpec] {
@@ -319,9 +335,23 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                         throw NoikosError("Добавьте описание функции \(call.name) в этот пример.")
                     }
                     try SkillSchema.validate(parsed.arguments, against: declared.schema, path: call.name)
-                    if call.name == "web_read", (phone != nil || message.guidance != nil || declared.summary == CoreToolSpecs.webRead.summary),
-                       let user = messages[..<index].last(where: { $0.role == .user }) {
-                        _ = try ArticleLinks(user.text).resolve(parsed.arguments["url"] as? String ?? "")
+                    let savedReader = message.generation?.savedWebReadAllowsFresh != nil
+                    if call.name == "web_read", (phone != nil || message.guidance != nil || savedReader || declared.summary == CoreToolSpecs.webRead.summary),
+                       let user = messages[..<index].lastIndex(where: { $0.role == .user }) {
+                        let address = parsed.arguments["url"] as? String ?? ""
+                        let links = ArticleLinks(messages[user].text, offline: savedReader)
+                        if savedReader {
+                            guard !links.forbidsReading,
+                                  links.urls.contains(where: { $0.absoluteString == address || ArticleLinks.reference($0) == address }) ||
+                                    permitsSavedPageReference(address, after: user, before: index) else {
+                                throw NoikosError("\(at). Укажите ссылку текущего запроса или ID страницы из предыдущего результата поиска.")
+                            }
+                            if parsed.arguments["fresh"] as? Bool == true, links.forbidsInternet {
+                                throw NoikosError("\(at). Загрузка оригинала запрещена в этом запросе.")
+                            }
+                        } else {
+                            _ = try links.resolve(address)
+                        }
                     }
                     for key in declared.schema["required"] as? [String] ?? [] {
                         if let value = parsed.arguments[key] as? String, value.clean.isEmpty {

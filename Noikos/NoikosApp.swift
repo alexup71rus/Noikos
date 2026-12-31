@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(NoikosSearchKit)
+import NoikosSearchKit
+#endif
 
 @main
 struct NoikosApp: App {
@@ -83,7 +86,12 @@ private struct ChatWindow: View {
             }, settle: settle))
         }
         .task { await chats.loadInitialHistory() }
-        .onChange(of: scenePhase, initial: true) { _, phase in KiwixStore.shared.setUSBActive(phase == .active) }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            KiwixStore.shared.setUSBActive(phase == .active)
+#if canImport(NoikosSearchKit)
+            NoikosNews.setActive(phase == .active, database: PublicTools.indexURL)
+#endif
+        }
         .tint(.indigo)
         .environment(\.locale, Locale(identifier: "ru_RU"))
     }

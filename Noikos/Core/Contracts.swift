@@ -174,6 +174,8 @@ struct ChatGuidance: Codable, Equatable, Sendable {
     // Recorded along with the actual step menu so Studio can rebuild the same prompt.
     enum ReaderState: String, Codable, Sendable { case needsLink, needsSavedLink, finished }
     var reader: ReaderState?
+    // Absent until this turn has saved web results; true after a read attempt.
+    var savedSearchReadAttempted: Bool?
 
     struct ModelContext: Codable, Equatable, Sendable {
         let catalogName: String?
@@ -250,8 +252,19 @@ struct ChatGuidance: Codable, Equatable, Sendable {
             instructions.append("Попытка чтения уже выполнена. Дай ответ по её результату. На этом шаге новые вызовы закрыты.")
         case nil: break
         }
+        if let savedSearchReadAttempted {
+            if tools.contains(where: { $0.name == "web_read" }) {
+                if savedSearchReadAttempted {
+                    instructions.append("Для фактов с сайта используй текст из web_read. Если сведений мало, отдельно прочитай нужный раздел или следующий результат. Скажи, какие сведения подтвердить не удалось.")
+                } else {
+                    instructions.append("Карточки Noikos Search — ориентиры. Перед фактическим ответом по сайтам вызови web_read отдельно с ID лучшей страницы. Если нужны только ссылки, перечисли источники: кликабельные ссылки уже приложены. Если хватает текста Kiwix, чтение сайта не нужно.")
+                }
+            } else {
+                instructions.append("Карточки Noikos Search — ориентиры. Скажи, если нужные сведения со страниц остались непроверенными. Ссылки на найденные страницы уже приложены.")
+            }
+        }
         if let group {
-            if tools.count == 1, [.kiwix, .web].contains(group) {
+            if tools.count == 1, tools[0].name != "web_read", [.kiwix, .web].contains(group) {
                 instructions.append("Пользователь выбрал «\(group.rawValue)». Перед ответом проверь сведения через \(tools[0].name). Опирайся на результат поиска.")
             } else if !tools.isEmpty {
                 instructions.append("Пользователь выбрал источник «\(group.rawValue)». Получи оттуда сведения для ответа.")
@@ -260,7 +273,11 @@ struct ChatGuidance: Codable, Equatable, Sendable {
             let web = tools.contains { usesCatalog ? $0.name == "web_search" : ToolGroup.web.includes($0) }
             let offline = tools.contains(where: ToolGroup.kiwix.includes)
             if web, tools.contains(where: { $0.name == "web_search" && $0.summary == CoreToolSpecs.localSearch.summary }) {
-                instructions.append("В web_search сохранённые копии страниц. Учитывай дату сведений.")
+                if offline && !hasSkill {
+                    instructions.append("web_search проверяет сохранённые страницы и включённые архивы Kiwix. Учитывай дату источника.")
+                } else {
+                    instructions.append("В web_search сохранённые копии страниц. Учитывай дату сведений.")
+                }
             } else if web {
                 instructions.append("На обычные вопросы отвечай сам. Свежие и сомнительные сведения, а также факты по просьбе пользователя проверяй через web_search.")
                 if offline {

@@ -189,8 +189,23 @@ extension ContextMemory {
     }
 
     static func searchResult(_ evidence: SearchEvidence, limit: Int, preceding: [Turn] = [],
-                             readingPage: Bool = false) -> String {
-        var result = SearchExcerpt(evidence)
+                             readingPage: Bool = false, query: String? = nil) -> String {
+        let savedCards = !readingPage && (evidence.provider == SearchProvider.noikos.rawValue ||
+                                          evidence.provider == SearchProvider.noikos.rawValue + " + Kiwix")
+        var result = SearchExcerpt(evidence, savedCards: savedCards, query: query)
+        if readingPage {
+            if let page = evidence.pages.first, let start = page.startOffset, let body = page.snippet,
+               let source = result.sources.first {
+                let next = page.nextOffset.map { "\nnext_offset: \($0)" } ?? ""
+                return "\(result.provider)\n\noffset: \(start)\(next)\n\n\(source.heading)\n\(body)"
+            }
+            // The reader already bounded this contiguous passage. Preserve headings and table rows.
+            if result.sources.count == 1, let body = evidence.pages.first?.snippet,
+               body.utf8.count <= WebArticle.savedBudget(limit) {
+                result.sources[0].facts = [body]
+            }
+            return result.render(bytes: WebArticle.budget(limit))
+        }
         let searchIDs = searchCallIDs(preceding)
         var seen: [String: Set<String>] = [:]
         for turn in preceding where turn.role == "tool" && searchIDs.contains(turn.callID ?? "") {
@@ -209,9 +224,20 @@ extension ContextMemory {
             seen[source.id, default: []].formUnion(source.facts.map(SearchExcerpt.normalized))
             return prior == nil || !source.facts.isEmpty ? source : nil
         }
-        result.sources = Array(sources.prefix(evidence.pages.isEmpty ? 3 : 5))
+        let pages = sources.filter { !$0.id.hasPrefix("kiwix:") }.prefix(5)
+        let articles = sources.filter { $0.id.hasPrefix("kiwix:") }.prefix(3)
+        // Give each source type space before adding further matches.
+        result.sources = Array(pages.prefix(1)) + articles.prefix(1) + pages.dropFirst() + articles.dropFirst()
+        if savedCards, !pages.isEmpty, !articles.isEmpty {
+            result.sources[1].minimumPassageBytes = 360
+            // An exact archive article is stronger evidence than an incidental mention on the web.
+            if result.sources[1].titleFit > result.sources[0].titleFit {
+                result.sources.swapAt(0, 1)
+            }
+        }
         if hasSources && result.sources.isEmpty { result.notes.append("Эти источники уже приведены выше.") }
-        return result.render(bytes: readingPage ? WebArticle.budget(limit) : max(1200, limit * 3 / 4))
+        return result.render(bytes: max(1200, limit * 3 / 4),
+                             minimumSources: pages.isEmpty || articles.isEmpty ? 0 : 2)
     }
 
     // The byte budget is advisory. Keep the latest result, call IDs and errors
@@ -342,25 +368,42 @@ extension ContextMemory {
 }
 
 private extension ContextMemory.SearchExcerpt {
-    init(_ evidence: SearchEvidence) {
+    init(_ evidence: SearchEvidence, savedCards: Bool, query: String?) {
+        func titleFit(_ title: String) -> Int {
+            guard savedCards, let query, !query.isEmpty else { return 0 }
+            func key(_ value: String) -> String {
+                value.lowercased().replacingOccurrences(of: "ё", with: "е")
+                    .replacingOccurrences(of: "\u{301}", with: "")
+                    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+            let target = key(query)
+            if key(title) == target { return 2 }
+            if let end = title.firstIndex(of: "("), key(String(title[..<end])) == target { return 1 }
+            return 0
+        }
+
         provider = Self.label(evidence.provider, bytes: 100)
         // Keep the UI's page numbers even when a previous call already
         // supplied a particular page. Adjacent rows share one passage.
         for (index, page) in evidence.pages.enumerated() {
             let title = Self.label(page.title, bytes: 144)
-            let address = Self.address(page.url)
+            let address = savedCards ? WebArticle.reference(page.url) + " · " + Self.label(page.url.host ?? "", bytes: 72) : Self.address(page.url)
+            if let offset = page.nextOffset {
+                notes.append("next_offset: \(offset)")
+            }
             let date = (page.savedDateLabel ?? page.published).map { " · " + Self.label($0, bytes: 40) } ?? ""
             // Providers sometimes prepend the same title to the extract.
             let facts = Self.facts(page.snippet ?? "").filter { Self.normalized($0) != Self.normalized(title) }
-            sources.append(Source(id: Self.webID(address),
-                                  heading: "[\(index + 1)] \(title)\n\(address)\(date)",
-                                  facts: facts, host: page.url.host?.lowercased()))
+            let passages = savedCards ? Self.cardHint(facts, query: query) : facts
+            sources.append(Source(id: Self.webID(address.components(separatedBy: " · ")[0]),
+                                  heading: "[\(index + 1)] \(title)\n\(address)\(date)\(savedCards ? page.matchLabel : "")",
+                                  facts: passages, host: page.url.host?.lowercased(), titleFit: titleFit(page.title)))
         }
         for article in evidence.articles {
-            let name = Self.label(article.title, bytes: 144)
+            let name = Self.label(article.title, bytes: 640)
             let archive = Self.label(article.archive, bytes: 100)
             sources.append(Source(id: "kiwix:\(archive)\n\(name)", heading: "Статья: \(name)\nАрхив: \(archive)",
-                                  facts: Self.facts(article.text)))
+                                  facts: Self.facts(article.text), titleFit: titleFit(article.title)))
         }
         if sources.isEmpty { notes.append("Совпадений нет.") }
         if !evidence.unavailable.isEmpty {
@@ -378,9 +421,10 @@ private extension ContextMemory.SearchExcerpt {
             if retained.count != query.count { parts?.percentEncodedQueryItems = retained.isEmpty ? nil : retained }
         }
         let address = parts?.string ?? url.absoluteString
-        if address.utf8.count <= 240 { return address }
-        let hash = SHA256.hash(data: Data(address.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
-        return label(url.host ?? "", bytes: 120) + "#" + hash
+        if address.utf8.count <= 240 {
+            return address == url.absoluteString ? address : address + " · " + WebArticle.reference(url)
+        }
+        return WebArticle.reference(url) + " · " + label(url.host ?? "", bytes: 72)
     }
 }
 

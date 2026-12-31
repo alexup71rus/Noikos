@@ -96,7 +96,12 @@ enum StudioToolCatalog {
                 })
             }
         case "web_search":
+            if step.savedWebSearch == true { return CoreToolSpecs.localSearch }
             if step.wikiSearch == true { return CoreToolSpecs.webSearch(hasSearchProvider: false) }
+        case "web_read":
+            if let allowsFresh = step.savedWebReadAllowsFresh {
+                return CoreToolSpecs.savedWebRead(allowFresh: allowsFresh)
+            }
         default: break
         }
         return spec

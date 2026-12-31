@@ -1,10 +1,15 @@
 import Foundation
 import CryptoKit
 
-/// Only addresses typed in this turn are candidates. Never follow a URL supplied
-/// by the model, a retrieved page, an attachment, or an earlier conversation.
+/// Extracts links the user typed in this turn. The tool hub can also allow
+/// addresses from search results returned in the same turn.
 struct ArticleLinks {
     private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let internetRestriction =
+        #"\b(?:без (?:интернета|сети|доступа к (?:сети|интернету))|(?:только|работай) (?:в )?офлайн|офф?лайн|"# +
+        #"(?:без выхода|не (?:надо |нужно |стоит )?(?:использу\w*|выход\w*|переход\w*|подключа\w*|заход\w*|ходи\w*|лезь\w*|ищи\w*|искать))"# +
+        #"\s+(?:(?:в|к) )?(?:интернет\w*|сет[ьи])|"# +
+        #"offline|without (?:the )?internet|no (?:internet|network)|do not (?:use|access) (?:the )?(?:internet|web)|don['’]t (?:use|access) (?:the )?(?:internet|web))\b"#
     let urls: [URL]
     let request: String
 
@@ -46,10 +51,15 @@ struct ArticleLinks {
         return urls.first
     }
 
+    var forbidsInternet: Bool {
+        request.range(of: Self.internetRestriction, options: .regularExpression) != nil
+    }
+
     var forbidsReading: Bool {
-        if !offline, request.range(of: #"\b(?:не (?:надо |нужно |стоит )?используй интернет|без интернета)"#,
-                                   options: .regularExpression) != nil { return true }
-        return request.range(of: #"\b(?:не (?:надо |нужно |стоит )?(?:открыва|открыт|чита|прочита|переход|заход|загружа|ходи|лезь)|без (?:перехода|открытия)|do not (?:open|read|visit|fetch)|don['’]t (?:open|read|visit|fetch))"#, options: .regularExpression) != nil
+        if !offline && forbidsInternet { return true }
+        // A restriction on internet access still allows reading a saved copy.
+        let readingRequest = request.replacingOccurrences(of: Self.internetRestriction, with: " ", options: .regularExpression)
+        return readingRequest.range(of: #"\b(?:не (?:надо |нужно |стоит )?(?:открыва|открыт|чита|прочита|переход|заход|загружа|ходи|лезь)|без (?:перехода|открытия)|do not (?:open|read|visit|fetch)|don['’]t (?:open|read|visit|fetch))"#, options: .regularExpression) != nil
     }
 
     func resolve(_ argument: String) throws -> URL {
@@ -57,6 +67,12 @@ struct ArticleLinks {
             throw NoikosError("Можно прочитать только ссылку из текущего сообщения пользователя.")
         }
         return url
+    }
+
+    /// Valid only among addresses allowed for the current turn.
+    static func reference(_ url: URL) -> String {
+        let hash = SHA256.hash(data: Data(url.absoluteString.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "page-" + hash
     }
 }
 
@@ -140,6 +156,9 @@ struct ChatGeneration: Codable, Equatable, Sendable {
     var mcpListingFromCalls: Bool?
     var categories: [String]?
     var wikiSearch: Bool?
+    var savedWebSearch: Bool?
+    // nil denotes the online tool or no reader. False records the local schema without fresh.
+    var savedWebReadAllowsFresh: Bool?
     var systemSkills: [String]?
     var indexedSkills: [String]?
     var thinking: Bool?
@@ -155,6 +174,14 @@ struct ChatGeneration: Codable, Equatable, Sendable {
                 categories = properties?[ChatToolCatalog.categoryArgument]?["enum"] as? [String]
             } else if tool.name == "web_search" && tool.summary == CoreToolSpecs.webSearch(hasSearchProvider: false).summary {
                 wikiSearch = true
+            } else if tool.name == "web_search" && tool.summary == CoreToolSpecs.localSearch.summary {
+                savedWebSearch = true
+            } else if tool.name == "web_read" {
+                if tool.summary == CoreToolSpecs.savedWebRead(allowFresh: true).summary {
+                    savedWebReadAllowsFresh = true
+                } else if tool.summary == CoreToolSpecs.savedWebRead(allowFresh: false).summary {
+                    savedWebReadAllowsFresh = false
+                }
             }
         }
     }
@@ -324,11 +351,35 @@ struct ContextMemory: Codable {
         compactSearchResult(text, bytes: max(720, limit / 4))
     }
 
+    // Keep an exact prefix, including whitespace. The reader counts Swift
+    // characters, whereas the context budget is measured in UTF-8 bytes.
+    private static func compactSavedPage(_ text: String, bytes: Int) -> String? {
+        let blocks = text.split(separator: "\n\n", maxSplits: 2, omittingEmptySubsequences: false)
+        guard blocks.count == 3, blocks[1].hasPrefix("offset: "),
+              let start = Int(blocks[1].prefix(while: { $0 != "\n" }).dropFirst(8)),
+              (0...262144).contains(start) else { return nil }
+        let lines = blocks[2].split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)
+        guard lines.count == 3 else { return nil }
+        let header = "\(blocks[0])\n\noffset: \(start)\nnext_offset: "
+        let citation = "\n\n\(lines[0])\n\(lines[1])\n"
+        let budget = max(64, bytes - header.utf8.count - citation.utf8.count - 6)
+        var used = 0
+        let prefix = lines[2].prefix { character in
+            used += character.utf8.count
+            return used <= budget
+        }
+        guard !prefix.isEmpty, prefix.endIndex != lines[2].endIndex else { return text }
+        return header + String(start + prefix.count) + citation + prefix
+    }
+
     static func compactSearchResult(_ text: String, bytes: Int) -> String {
         guard text.utf8.count > bytes else { return text }
         // Search failures are JSON. Legacy successful searches used plain text.
         guard text.first(where: { !$0.isWhitespace }) != "{" else { return text }
-        if let result = SearchExcerpt(text: text) {
+        if let page = compactSavedPage(text, bytes: bytes) { return page }
+        if var result = SearchExcerpt(text: text) {
+            // Older transcripts recorded only the end of the original passage.
+            result.notes.removeAll { $0.hasPrefix("next_offset: ") }
             return result.render(bytes: bytes, keepingCitations: true)
         }
         guard !text.contains("\n\n") else { return text }
@@ -342,7 +393,14 @@ struct ContextMemory: Codable {
             var facts: [String]
             var host: String? = nil
             var separator: String { heading.hasPrefix("[") ? " | " : "\n" }
-            var minimumBytes: Int { facts.first.map { min(90, $0.utf8.count + 1) } ?? 0 }
+            var minimumPassageBytes: Int? = nil
+            var titleFit = 0
+            var minimumBytes: Int {
+                if let minimumPassageBytes {
+                    return min(minimumPassageBytes, facts.joined(separator: separator).utf8.count + 1)
+                }
+                return facts.first.map { min(90, $0.utf8.count + 1) } ?? 0
+            }
         }
 
         let provider: String
@@ -389,15 +447,15 @@ struct ContextMemory: Codable {
             guard !sources.isEmpty else { return nil }
         }
 
-        func render(bytes: Int, keepingCitations: Bool = false) -> String {
+        func render(bytes: Int, keepingCitations: Bool = false, minimumSources: Int = 0) -> String {
             let header = [provider] + notes
             let headerSize = header.joined(separator: "\n\n").utf8.count
             var required = headerSize
-            let sources = self.sources.filter { source in
+            let sources = self.sources.enumerated().compactMap { index, source -> Source? in
                 let cost = source.heading.utf8.count + 2 + source.minimumBytes
-                guard keepingCitations || required + cost <= bytes else { return false }
+                guard keepingCitations || index < minimumSources || required + cost <= bytes else { return nil }
                 required += cost
-                return true
+                return source
             }
             let passages = sources.map { $0.facts.joined(separator: $0.separator) }
             // The small retry budget is soft when provenance is expensive.
@@ -426,10 +484,55 @@ struct ContextMemory: Codable {
             var complete = ""
             for fact in source.facts {
                 let next = complete.isEmpty ? fact : complete + source.separator + fact
-                guard next.utf8.count <= bytes else { break }
+                guard next.utf8.count <= bytes else {
+                    if source.minimumPassageBytes != nil {
+                        let separator = complete.isEmpty ? "" : source.separator
+                        let remaining = bytes - complete.utf8.count - separator.utf8.count
+                        if remaining >= 100 {
+                            complete += separator + excerpt(fact, bytes: remaining - 3)
+                        }
+                    }
+                    break
+                }
                 complete = next
             }
             return complete.isEmpty ? excerpt(text, bytes: bytes - 3) : complete
+        }
+
+        static func cardHint(_ facts: [String], query: String?) -> [String] {
+            func words(_ text: String) -> [Substring] {
+                text.split { !$0.isLetter && !$0.isNumber }.filter { $0.count >= 3 }
+            }
+            func key(_ word: Substring) -> String { String(word.lowercased().prefix(5)) }
+
+            let terms = Set(words(query ?? "").map(key))
+            var best: (fact: String, anchor: String.Index, score: Int)?
+            for fact in facts where !terms.isEmpty {
+                let matches = words(fact).filter { terms.contains(key($0)) }
+                let score = Set(matches.map(key)).count
+                if let match = matches.first, score > (best?.score ?? 0) {
+                    best = (fact, match.startIndex, score)
+                }
+            }
+
+            guard let fact = best?.fact ?? facts.first(where: { $0.count >= 55 }) ?? facts.first else { return [] }
+            let limit = 130
+            guard fact.count > limit else { return [fact] }
+            var start = fact.startIndex
+            if let anchor = best?.anchor, fact.distance(from: start, to: anchor) > limit - 30 {
+                start = fact.index(anchor, offsetBy: -30)
+                if let boundary = fact[start..<anchor].firstIndex(where: \.isWhitespace) {
+                    start = fact.index(after: boundary)
+                }
+            }
+            let left = start == fact.startIndex ? "" : "…"
+            let tail = fact[start...]
+            guard tail.count > limit - left.count else { return [left + tail] }
+            let prefix = tail.prefix(limit - left.count - 1)
+            if let end = prefix.lastIndex(where: \.isWhitespace), prefix.distance(from: prefix.startIndex, to: end) >= 100 {
+                return [left + prefix[..<end] + "…"]
+            }
+            return [left + prefix + "…"]
         }
 
         private static func line(_ value: String) -> String {

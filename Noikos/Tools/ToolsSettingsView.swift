@@ -109,6 +109,9 @@ struct WebSearchSettings: View {
                     }
                 }
 #if canImport(NoikosSearchKit)
+                if hub.webSearchProvider == .noikos {
+                    Toggle("Дополнять из интернета", isOn: $hub.noikosAllowsFreshRead)
+                }
                 NoikosSearchButton(database: hub.searchDatabase)
 #else
                 if hub.webSearchProvider == .noikos {
@@ -121,7 +124,9 @@ struct WebSearchSettings: View {
             } footer: {
 #if canImport(NoikosSearchKit)
                 if hub.webSearchProvider == .noikos {
-                    Text("Поиск и чтение ссылок используют только сохранённые страницы. Сначала запустите индексацию или перенесите базу с другого устройства.")
+                    Text(hub.noikosAllowsFreshRead
+                         ? "Поиск работает по сохранённым страницам. Для загрузки оригинала Noikos спросит разрешение."
+                         : "Noikos ищет и читает сохранённые страницы.")
                 }
 #endif
             }
@@ -129,7 +134,7 @@ struct WebSearchSettings: View {
                 Section {
                     Toggle("Сначала поиск по сайтам .ru", isOn: $hub.preferRussianSearchDomains)
                 } footer: {
-                    Text("LangSearch ищет запросы с кириллицей в зоне .ru. Если результатов нет, ищет по всему интернету. Ограничение не применяется к запросам с site:.")
+                    Text("Для кириллицы без фильтра «site:». Если в .ru нет результатов, поиск продолжится по всему интернету.")
                 }
                 providerSection(.langSearch, key: $langSearchKey, hasKey: hub.hasLangSearchKey,
                                 url: URL(string: "https://langsearch.com/dashboard")!, save: hub.setLangSearchKey)
@@ -171,10 +176,6 @@ struct WebSearchSettings: View {
             Link("Получить ключ \(name)", destination: url)
         } header: {
             Text(name)
-        } footer: {
-            if !hasKey {
-                Text("Чтобы включить поиск через \(name), вставьте ключ в поле выше и нажмите «Сохранить ключ».")
-            }
         }
     }
 

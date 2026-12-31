@@ -145,6 +145,7 @@ enum PhoneChatTests {
 
     static func run() throws {
         try checkArticleImport()
+        try checkSavedArticleImport()
         try checkDecisions()
         try checkHistoryCompaction()
         try checkReopenedGroup()
@@ -444,6 +445,70 @@ enum PhoneChatTests {
               imported.messages[1].calls.first?.id == call.id, imported.messages[2].resultFor == call.id,
               imported.messages[2].text == "An article." else { throw NoikosError("Article tool import failed") }
         try imported.check()
+    }
+
+    private static func checkSavedArticleImport() throws {
+        let question = "Без интернета. Как создать резервную копию?"
+        let sentAt = Date(timeIntervalSinceReferenceDate: 700_000_000)
+        let reference = ArticleLinks.reference(URL(string: "https://example.org/help")!)
+        let search = ToolCall(name: "web_search", arguments: ["query": "резервная копия"])
+        let read = ToolCall(name: "web_read", arguments: ["url": reference])
+        let more = ToolCall(name: "web_read", arguments: ["url": reference, "offset": 120])
+        let turns = [
+            Turn(role: "assistant", text: "", calls: [search]),
+            Turn(role: "tool", text: "Noikos Search\n\n[1] Справка\n\(reference) · example.org\nРезервная копия.",
+                 callID: search.id, introducedTools: ["web_read"]),
+            Turn(role: "assistant", text: "", calls: [read]),
+            Turn(role: "tool", text: "Создайте копию.\n\nnext_offset: 120", callID: read.id),
+            Turn(role: "assistant", text: "", calls: [more]),
+            Turn(role: "tool", text: "Затем проверьте копию.", callID: more.id)
+        ]
+        let reader = CoreToolSpecs.savedWebRead(allowFresh: false)
+        let menus = [[CoreToolSpecs.localSearch], [CoreToolSpecs.localSearch, reader], [reader], [reader]]
+        let guidance = [ChatGuidance(group: .web, reader: .needsSavedLink),
+                        ChatGuidance(group: .web, savedSearchReadAttempted: false),
+                        ChatGuidance(group: .web, savedSearchReadAttempted: true),
+                        ChatGuidance(group: .web, savedSearchReadAttempted: true)]
+        var generations = [ChatGeneration]()
+        for (index, menu) in menus.enumerated() {
+            var step = ChatGeneration(.model)
+            step.recordMenu(menu)
+            let system = guidance[index].instruction(tools: menu, prefix: [ChatGuidance.base])
+            let prompt = [Turn(role: "system", text: system), Turn(role: "user", text: question, sentAt: sentAt)] +
+                turns.prefix(index * 2)
+            step.fingerprint = ChatReplay.fingerprint(prompt, tools: menu)
+            generations.append(step)
+        }
+        let source = try snapshot(pairs: 1, firstTools: turns)
+        var rows = source.rows
+        for index in rows.indices {
+            let decoded = try PropertyListSerialization.propertyList(from: rows[index], format: nil)
+            guard var item = (decoded as? [String: Any])?["item"] as? [String: Any] else {
+                throw NoikosError("Missing chat item")
+            }
+            item["text"] = index == 0 ? question : "Создайте резервную копию и проверьте её."
+            if index == 0 { item["createdAt"] = sentAt }
+            if index == 1 {
+                item["toolNamesByStep"] = menus.map { $0.map(\.name) }
+                item["guidanceByStep"] = try PropertyListSerialization.propertyList(from: PropertyListEncoder().encode(guidance), format: nil)
+                item["generationByStep"] = try PropertyListSerialization.propertyList(from: PropertyListEncoder().encode(generations), format: nil)
+            }
+            rows[index] = try PropertyListSerialization.data(fromPropertyList: ["item": item], format: .binary, options: 0)
+        }
+        let packet = PhoneSnapshot(index: source.index, rows: rows)
+        guard let imported = try PhoneChat.decode(packet, catalog: tools).first else {
+            throw NoikosError("Missing saved article import")
+        }
+        if let issue = imported.issue { throw NoikosError("Saved article import: " + issue) }
+        guard
+              imported.targets == [1, 3, 5, 7], imported.messages[2].introduced == ["web_read"],
+              imported.targets.map({ imported.toolNames(before: $0) }) == menus.map({ $0.map(\.name) }) else {
+            throw NoikosError("Saved article menus changed on import")
+        }
+        try imported.check()
+        var invented = imported
+        invented.messages[5].calls[0].arguments = #"{"url":"page-1234567890abcdef","offset":120}"#
+        guard (try? invented.check()) == nil else { throw NoikosError("Reader accepted an ID absent from search results") }
     }
 
     private static func checkContinuation(_ source: PhoneSnapshot) throws {

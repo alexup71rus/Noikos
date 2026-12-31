@@ -2,6 +2,23 @@ import XCTest
 @testable import Noikos
 
 final class KiwixTests: XCTestCase {
+    func testPropertyQueryPrefersSubjectWithoutDisplacingWholeTitles() {
+        let titles = ["Длина", "Волга", "Масса", "Венера", "Массаи", "Плотность", "Вода"]
+        XCTAssertEqual(ZIMReader.rankedTitles(titles, query: "длина Волги"), ["Волга"])
+        XCTAssertEqual(ZIMReader.rankedTitles(titles, query: "масса венеры"), ["Венера"])
+        XCTAssertEqual(ZIMReader.rankedTitles(titles, query: "плотность воды"), ["Вода"])
+        XCTAssertEqual(ZIMReader.rankedTitles(titles + ["Длина Волги"], query: "длина Волги"), ["Длина Волги"])
+        XCTAssertFalse(ZIMReader.rankedTitles(titles, query: "Венера масса").contains("Массаи"))
+        XCTAssertTrue(ZIMReader.rankedTitles(titles, query: "длина Волги", wholeTitle: true).isEmpty)
+    }
+
+    func testTitleRankingKeepsProgrammingLanguageSymbols() {
+        for title in ["C", "C++", "C#"] {
+            XCTAssertEqual(ZIMReader.rankedTitles(["C++", "C#", "C"], query: title), [title])
+        }
+        XCTAssertEqual(ZIMReader.rankedTitles(["C", "C#", "C++"], query: "язык C#"), ["C#"])
+    }
+
     func testTitleMatchKeepsInflectedPhrasesTogether() {
         func matches(_ title: String, _ query: String) -> Bool {
             KiwixStore.matchesTitle(title, terms: query.lowercased().split { !$0.isLetter && !$0.isNumber })
@@ -158,8 +175,7 @@ extension KiwixTests {
 
         store.setUSBActive(true)
         let usb = folder.appending(path: "USB")
-        let packed = try XCTUnwrap(Data(base64Encoded: Self.packedUSBTestZIM, options: .ignoreUnknownCharacters))
-        let data = try (packed as NSData).decompressed(using: .zlib) as Data
+        let data = try Self.syntheticZIM()
         let id = UUID()
         let upload = usb.appending(path: id.uuidString + ".upload")
         try data.write(to: upload)
@@ -198,6 +214,11 @@ extension KiwixTests {
         let reopened = KiwixStore(directory: folder, defaults: defaults)
         let saved = try XCTUnwrap(reopened.archives.first)
         XCTAssertEqual(try Data(contentsOf: folder.appending(path: saved.id.uuidString + ".zim")), data)
+    }
+
+    static func syntheticZIM() throws -> Data {
+        let packed = try XCTUnwrap(Data(base64Encoded: packedUSBTestZIM, options: .ignoreUnknownCharacters))
+        return try (packed as NSData).decompressed(using: .zlib) as Data
     }
 
     // The compressed single-article ZIM fixture also used by the desktop USB tests.

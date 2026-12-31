@@ -6,13 +6,13 @@ extension ContextUsage {
         return min(1, max(0, Double(tokens) / Double(limit)))
     }
 
-    func percentage(estimated: Bool) -> String {
+    var percentage: String {
         let value: String
         if fraction == 0 { value = "0" }
         else if fraction < 0.01 { value = "<1" }
         else if fraction < 1 { value = String(min(99, Int((fraction * 100).rounded()))) }
         else { value = "100" }
-        return (estimated ? "≈" : "") + value + "%"
+        return value + "%"
     }
 }
 
@@ -92,7 +92,7 @@ struct ModelTuning: View {
                             HStack {
                                 Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
                                 Spacer()
-                                Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage(estimated: chat.usageIsEstimate))")
+                                Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
                                     .monospacedDigit()
                             }.font(.footnote).foregroundStyle(.secondary)
                             ProgressView(value: usage.fraction)
