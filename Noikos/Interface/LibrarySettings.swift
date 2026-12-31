@@ -51,7 +51,7 @@ struct LibrarySettings: View {
                 Section {
                     NavigationLink { ChatRoleEditor(chat: chat) } label: {
                         LabeledContent {
-                            Text(chat.roles.selected.title)
+                            Text(chat.roles.defaultRole.title)
                         } label: {
                             Label("Системный промпт", systemImage: "text.bubble")
                         }
@@ -84,12 +84,17 @@ struct LibrarySettings: View {
                     NavigationLink {
                         SkillsSettingsView(library: chat.skills, improve: chat.skillImprover, remote: catalog.isRemote)
                     } label: { Label("Навыки и карточки", systemImage: "square.stack.3d.up") }
+                    if chat.skills.enabledSkills.contains(where: { chat.skills.canOpenCard($0.id) }) {
+                        NavigationLink { LocalCardsView(chat: chat, library: chat.skills) } label: {
+                            Label("Локальные карточки", systemImage: "rectangle.on.rectangle")
+                        }
+                    }
                     NavigationLink { ToolsSettingsView(hub: hub).onAppear { chat.refreshServers() } } label: {
                         Label("Инструменты и MCP", systemImage: "wrench.and.screwdriver")
                     }
                     Toggle("Разрешить инструменты", isOn: $chat.toolsEnabled)
                 } footer: {
-                    Text("Выключите инструменты, чтобы приостановить доступ модели ко всем источникам и навыкам.")
+                    Text("Разрешение инструментов применяется в новых чатах.")
                 }
                 Section {
                     Button(action: showModel) {

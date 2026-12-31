@@ -232,13 +232,13 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         if usesCatalog, let config = PromptDefaults.current {
             if !hasSkill && !atLimit {
                 let groups = Self.availableGroups(tools, config: config)
-                if !groups.isEmpty {
+                if (rolePromptVersion ?? 0) < 3, !groups.isEmpty {
                     instructions.append(config.actions.replacingOccurrences(of: "{{groups}}", with: groups.joined(separator: ", ")))
                 }
                 if roleID != nil && rolePromptVersion != nil && groups.contains(ToolGroup.files.rawValue) {
                     instructions.append("Проект может быть в подключённой папке. Для поиска проекта там проверь список источников в группе «Документы».")
                 }
-                if tools.contains(where: { $0.name == ToolSpec.loaderName }) {
+                if (rolePromptVersion ?? 0) < 3, tools.contains(where: { $0.name == ToolSpec.loaderName }) {
                     instructions.append(config.loader)
                 }
             }
@@ -272,7 +272,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         } else if automaticSearch {
             let web = tools.contains { usesCatalog ? $0.name == "web_search" : ToolGroup.web.includes($0) }
             let offline = tools.contains(where: ToolGroup.kiwix.includes)
-            if web, tools.contains(where: { $0.name == "web_search" && $0.summary == CoreToolSpecs.localSearch.summary }) {
+            if web, tools.contains(where: { $0.name == "web_search" && $0.summary == ToolSpec.localSearchSummary }) {
                 if offline && !hasSkill {
                     instructions.append("web_search проверяет сохранённые страницы и включённые архивы Kiwix. Учитывай дату источника.")
                 } else {
@@ -330,6 +330,7 @@ enum ToolGroup: String, CaseIterable, Codable, Sendable {
 }
 
 struct ToolSpec {
+    static let localSearchSummary = "Поиск по локальным копиям сайтов. Сведения могут устареть."
     static let activationName = "activate_skill"
     static let loaderName = "load_tools"
     static let loaderCategoryArgument = "category"
@@ -381,7 +382,7 @@ enum ThinkingSupport: String, Codable, Sendable {
     case none, toggle, always, effort
 }
 
-struct ModelCapabilities: Equatable, Sendable {
+struct ModelCapabilities: Codable, Equatable, Sendable {
     var thinking: ThinkingSupport = .none
     var maxContext: Int? = nil
     var vision = false
@@ -427,12 +428,4 @@ struct ContextUsage: Sendable {
 
     var hardInputLimit: Int { limit - min(384, limit / 4) }
     var softInputLimit: Int { limit * 4 / 5 }
-}
-
-// The welcome screen only edits the composer. These strings are never used
-// to detect intent, pin a skill, or alter the tool catalog.
-enum ChatExample {
-    static func game(_ title: String) -> String {
-        "Запусти игру «\(title)» из моих навыков."
-    }
 }

@@ -1,72 +1,134 @@
 <style>
-* { box-sizing: border-box }
 :root { color-scheme: light dark }
-body { margin: 0; font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: var(--ground); color: var(--ink); min-width: 0 }
-main { min-height: var(--height); padding: 16px 14px; background: radial-gradient(ellipse at 90% 0, var(--halo), transparent 68%); max-width: 540px; margin: auto }
-header { display: flex; align-items: center; gap: 11px; margin-bottom: 15px }
-header svg { width: 43px; height: 43px; padding: 10px; flex: none; border-radius: 13px; color: var(--solid-ink); background: var(--solid); fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
-h1 { margin: 0; font-size: 23px; font-weight: 750; letter-spacing: -.5px; line-height: 1.14 }
-header p { margin: 3px 0 0; font-size: 12px; color: var(--muted) }
-nav { display: grid; grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr)); gap: 4px; background: var(--track); border-radius: 13px; padding: 4px; margin-bottom: 13px }
-button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
-button, select { touch-action: manipulation; cursor: pointer }
-button { min-height: 44px; border: 1px solid var(--line); padding: 6px 9px; background: var(--surface); border-radius: 10px; font-weight: 650 }
-nav button { background: transparent; border-color: transparent; font-size: 12px; padding-inline: 3px; color: var(--muted) }
-nav button[aria-pressed=true] { background: var(--surface); color: var(--accent); border-color: var(--line) }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
-label { min-width: 0; display: block; color: var(--muted); font-weight: 620; font-size: 12px }
-input, select, textarea { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-height: 44px; font-size: 16px; font-weight: 525; margin-top: 4px }
-textarea { resize: vertical }
-.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px }
+* { box-sizing: border-box }
 [hidden] { display: none !important }
-.result { margin-top: 12px; border: 1px solid var(--line); background: var(--tint); border-radius: 15px; padding: 11px 12px; overflow-wrap: anywhere }
-.caption { color: var(--muted); font-size: 12px; font-weight: 650; margin: 0 }
-output, .value { display: block; font-size: 27px; line-height: 1.15; font-weight: 780; letter-spacing: -.5px; color: var(--accent); font-variant-numeric: tabular-nums; margin: 3px 0 }
-.note { color: var(--muted); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere }
-.primary { background: var(--solid); color: var(--solid-ink); border-color: transparent }
-.primary:disabled { opacity: .63; cursor: default }
-details { margin-top: 9px }
-summary { color: var(--accent); min-height: 42px; align-content: center; font-weight: 650; cursor: pointer; touch-action: manipulation }
-
-body { --height: 516px; --ground: #f9f1e7; --halo: #f4d8c0; --surface: #fffbf6; --track: #f1e3d4; --line: #dfc5ae; --tint: #f7e8d8; --ink: #472e24; --muted: #6f5446; --accent: #934625; --solid: #9c4b26; --solid-ink: #fff }
-@media (prefers-color-scheme: dark) {
- body { --ground: #2a201d; --halo: #603b29; --surface: #3c2b25; --track: #38281f; --line: #795947; --tint: #482e22; --ink: #fff2e9; --muted: #e2c6b5; --accent: #f3bb91; --solid: #f0ad81; --solid-ink: #3b241b }
+body { margin: 0; color: var(--ink); background: var(--background); font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif }
+main { height: 100dvh; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; padding: 16px; background: radial-gradient(ellipse at 92% 0, var(--halo), transparent 55%), linear-gradient(155deg, var(--top), var(--background) 78%) }
+.content { max-width: 640px; margin: auto }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; margin-bottom: 10px }
+h1 { margin: 0; font-size: 22px; font-weight: 720; line-height: 1.1; letter-spacing: -.5px }
+header svg { width: 30px; height: 30px; flex: none; fill: none; stroke: var(--accent); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round }
+nav { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 1px; border-radius: 14px; padding: 3px; margin-bottom: 12px; background: var(--track) }
+button, input, select { font: inherit; color: inherit; min-width: 0 }
+button, select { touch-action: manipulation; cursor: pointer }
+button { min-height: 44px; border: 0; border-radius: 11px; background: var(--surface); padding: 7px 9px; color: var(--accent); font-weight: 680 }
+button:disabled { opacity: .38; cursor: default }
+nav button { background: transparent; padding-inline: 2px; color: var(--muted); font-size: 12px }
+nav button[aria-pressed=true] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 5px var(--shadow) }
+:is(button, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+label { min-width: 0; display: block; color: var(--muted); font-weight: 630; font-size: 12px }
+input, select { display: block; width: 100%; margin-top: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; padding: 7px 9px; min-height: 44px; font-size: 16px; font-weight: 500; color: var(--ink) }
+select { -webkit-appearance: none; appearance: none; padding-right: 25px; text-overflow: ellipsis; height: 44px }
+label:has(> select) { position: relative }
+label:has(> select)::after { content: ''; pointer-events: none; position: absolute; width: 6px; height: 6px; bottom: 20px; right: 12px; transform: rotate(45deg); border: solid var(--accent); border-width: 0 1.7px 1.7px 0 }
+@media (hover: hover) {
+ select:hover, input:hover { border-color: var(--accent) }
+ button:hover:not([aria-pressed=true]) { color: var(--ink); background: var(--line) }
 }
-nav { --columns: 3 }
-#convert-fields, #size-fields { margin-top: 8px }
-#swap { margin-top: 8px; width: 100%; color: var(--accent) }
+input::placeholder { color: var(--muted); opacity: .8 }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+.result { min-width: 0; border-radius: 17px; padding: 13px 14px; margin-bottom: 12px; overflow-wrap: anywhere; position: relative; isolation: isolate; overflow: hidden }
+.result::before { content: ''; position: absolute; inset: 0; z-index: -1; background: radial-gradient(ellipse at 100% 0, var(--glow), transparent 72%), var(--tint) }
+.caption { color: var(--muted); font-size: 12px; font-weight: 650; margin: 0 }
+output { display: block; font-size: clamp(24px, 8vw, 37px); line-height: 1.06; font-weight: 690; letter-spacing: -.035em; color: var(--accent); font-variant-numeric: tabular-nums; margin: 4px 0 0 }
+output.long { font-size: clamp(19px, 6vw, 25px); letter-spacing: -.025em }
+.note { color: var(--muted); font-size: 12px; margin: 6px 0 0; overflow-wrap: anywhere }
+.note:empty { display: none }
+
+body { --columns: 3; --background: #f3f5fc; --top: #eff3fe; --halo: #dee4ff; --surface: #ffffffc9; --track: #4a58a116; --line: #8190c32e; --tint: #e2e8fc; --glow: #f6f0ff; --ink: #1d2852; --muted: #4d587d; --accent: #354ba2; --shadow: #363b7020 }
+@media (prefers-color-scheme: dark) {
+  body { --background: #212440; --top: #252b50; --halo: #434a7d; --surface: #e2e9ff18; --track: #10152b53; --line: #b6c7ff2b; --tint: #323c69; --glow: #525182; --ink: #f2f3ff; --muted: #c4c9e8; --accent: #c0cbff; --shadow: #080b252e }
+}
+.convert-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+#size-fields { margin-top: 8px }
+.unit-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr); align-items: end; gap: 5px; margin-top: 8px }
+#swap { font-size: 21px; padding: 0; background: var(--track) }
 #ingredient-label { margin-top: 8px }
+.content:has(#size-fields:not([hidden])) .convert-settings { grid-template-columns: 1fr }
+#size-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) }
+#size-fields.height { grid-template-columns: 1.3fr 1fr 1fr; align-items: end }
+#height-cm { position: relative; margin-right: 7px }
+#height-cm::after { content: '='; position: absolute; bottom: 11px; right: -14px; font-size: 15px }
+#measurement:has(#motif:not([hidden])) { position: relative; padding-right: 70px }
+#motif { position: absolute; width: 62px; height: 56px; top: 50%; right: 0; transform: translateY(-50%); fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+#motif .fill { fill: var(--accent); fill-opacity: .12 }
+#equivalents { display: grid; grid-template-columns: repeat(var(--cells), minmax(0, 1fr)); margin-top: 11px; border-top: 1px solid var(--line); padding-top: 10px; gap: 9px 5px }
+#equivalents:empty { display: none }
+#equivalents div { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
+#equivalents strong { font-size: clamp(16px, 4vw, 21px); font-weight: 680; letter-spacing: -.025em; font-variant-numeric: tabular-nums }
+#equivalents small { font-size: 11px; color: var(--muted); font-weight: 630 }
+#equivalents .selected strong { color: var(--accent) }
+#size-source { text-align: center; margin: 11px 0 0; font-size: 11px; color: var(--muted) }
+#size-source:empty { display: none }
+#result, #value, #size-fields input { font-variant-numeric: tabular-nums }
+@media (max-width: 360px) {
+  #equivalents strong { font-size: 15px }
+  .convert-settings:not(:has([hidden])) { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) }
+  #size-fields.height { grid-template-columns: 1.5fr 1fr 1.1fr }
+  #motif { width: 50px }
+  #measurement:has(#motif:not([hidden])) { padding-right: 55px }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .result.refresh output { animation: arrive .19s ease-out }
+  @keyframes arrive { from { opacity: .6; transform: translateY(3px) } }
+}
 </style>
 <main lang="ru">
+<div class="content">
  <header>
-  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16l-4-4M20 16H4l4 4"/><path d="M8 8v3m4-3v2m4 6v-3m-4 3v-2"/></svg>
-  <div><h1>Конвертер</h1><p>Единицы, мерки и размеры</p></div>
+  <h1>Конвертер</h1>
+  <svg viewBox="0 0 34 34" aria-hidden="true"><rect x="3" y="11" width="28" height="12" rx="3" transform="rotate(-35 17 17)"/><path d="m9 15 3 4m3-8 2 3m4-7 3 4"/></svg>
  </header>
  <nav aria-label="Режим">
   <button type="button" data-mode="physical">Величины</button>
   <button type="button" data-mode="sizes">Размеры</button>
   <button type="button" data-mode="cooking">Кухня</button>
  </nav>
- <label>Категория<select id="category"></select></label>
+ <div class="result" aria-live="polite">
+  <div id="measurement">
+   <p class="caption" id="caption"></p><output id="result"></output>
+   <svg id="motif" aria-hidden="true" viewBox="0 0 72 56" hidden>
+    <g id="shoe">
+     <path class="fill" d="M5 31c0-6 2-14 4-17 8 6 13 6 20-3l11 9c5 4 10 5 19 6 5 1 8 4 8 8v3H6Z"/>
+     <path d="M5 32h62M31 13l-4 5m10-1-4 5m10-1-4 5M8 22l7 3 4 7M5 47h62M5 44v6m62-6v6"/>
+    </g>
+    <g id="shirt">
+     <path class="fill" d="M27 6l-12 5-9 12 11 7 4-6v26h30V24l4 6 11-7-9-12-12-5c-1 10-17 10-18 0Z"/>
+     <path d="M21 31h30m-26-3-4 3 4 3m22-6 4 3-4 3"/>
+    </g>
+    <g id="ruler">
+     <rect class="fill" x="27" y="3" width="19" height="50" rx="3"/>
+     <path d="M27 10h10m-10 6h5m-5 6h10m-10 6h5m-5 6h10m-10 6h5m-5 6h10M17 5v46m-4-42 4-4 4 4m-8 38 4 4 4-4"/>
+    </g>
+   </svg>
+  </div>
+  <div id="equivalents"></div>
+  <p class="note" id="note"></p>
+ </div>
+ <div class="convert-settings">
+  <label><span id="category-name">Категория</span><select id="category"></select></label>
+  <label id="value-label">Значение<input id="value" type="text" inputmode="decimal" maxlength="24"></label>
+ </div>
  <div id="convert-fields">
-  <label>Значение<input id="value" type="text" inputmode="decimal" maxlength="24"></label>
-  <div class="fields">
+  <div class="unit-row">
    <label>Из<select id="from"></select></label>
+   <button type="button" id="swap" aria-label="Поменять единицы местами" title="Поменять единицы местами">⇄</button>
    <label>В<select id="to"></select></label>
   </div>
   <label id="ingredient-label" hidden>Продукт<select id="ingredient">
    <option value="flour">Пшеничная мука</option><option value="sugar">Сахар-песок</option><option value="water">Вода</option>
   </select></label>
-  <button type="button" id="swap">⇄ Поменять местами</button>
  </div>
  <div id="size-fields" class="fields" hidden>
-  <label>Сетка<select id="system"></select></label>
-  <label>Размер<select id="size"></select></label>
+  <label id="system-label">Система<select id="system"></select></label>
+  <label id="size-label">Размер<select id="size"></select></label>
+  <label id="measure-label"><span id="measure-name"></span><input id="measure" type="text" inputmode="decimal" maxlength="6" placeholder="см"></label>
+  <label id="height-cm">Сантиметры<input id="cm" type="text" inputmode="decimal" maxlength="6" placeholder="см"></label>
+  <label id="height-ft">Футы<input id="feet" type="text" inputmode="numeric" maxlength="2" placeholder="ft"></label>
+  <label id="height-in">Дюймы<input id="inches" type="text" inputmode="decimal" maxlength="6" placeholder="in"></label>
  </div>
- <div class="result" aria-live="polite">
-  <p class="caption" id="caption"></p><output id="result"></output>
-  <p class="note" id="note"></p>
- </div>
+ <p id="size-source"></p>
+</div>
 </main>
 <script>
 (() => {
@@ -75,7 +137,7 @@ nav { --columns: 3 }
  const controls = [...document.querySelectorAll('[data-mode]')];
  const categories = {
   physical: {length: 'Длина', mass: 'Масса', temperature: 'Температура', volume: 'Объём', area: 'Площадь', speed: 'Скорость', time: 'Время', pressure: 'Давление', energy: 'Энергия', data: 'Данные'},
-  sizes: {women: 'Женская одежда', men: 'Мужская одежда', shoes: 'Взрослая обувь'},
+  sizes: {shoes: 'Обувь', women: 'Женская одежда · верх', men: 'Мужская одежда · верх', height: 'Рост'},
   cooking: {cookingVolume: 'Мерные ложки и объём', ingredients: 'Объём и масса продуктов', mass: 'Масса'}
  };
  // Each factor multiplies the input to express it in the category's base unit.
@@ -93,38 +155,57 @@ nav { --columns: 3 }
   data: [['mb', 'МБ', 1e6], ['mib', 'МиБ', 2 ** 20], ['b', 'Б', 1], ['kb', 'кБ', 1e3], ['kib', 'КиБ', 2 ** 10], ['gb', 'ГБ', 1e9], ['gib', 'ГиБ', 2 ** 30]],
   cookingVolume: [['cup', 'чашка США', cup], ['ml', 'мл', 1], ['tbsp', 'ст. л. США', cup / 16], ['tsp', 'ч. л. США', cup / 48], ['metricCup', 'чашка 250 мл', 250], ['metricTbsp', 'ложка 15 мл', 15], ['metricTsp', 'ложка 5 мл', 5], ['l', 'л', 1000]]
  };
+ // Match Russian shoe labels by the corresponding EU code. Never add a
+ // constant to the size: the adidas grid has thirds and skipped RU labels.
+ const eu = ['36','36 2/3','37 1/3','38','38 2/3','39 1/3','40','40 2/3','41 1/3','42','42 2/3','43 1/3','44','44 2/3','45 1/3','46','46 2/3','47 1/3','48','48 2/3','49 1/3','50','50 2/3','51 1/3','52 2/3','53 1/3','54 2/3','55 2/3'];
+ const ru = [35.5,36,36.5,37,37.5,38,38.5,39,40,40.5,41,42,42.5,43,44,44.5,45,46,46.5,47,48,49,49.5,50,52,53,54,null];
+ const lengths = [22.1,22.5,22.9,23.3,23.8,24.2,24.6,25,25.5,25.9,26.3,26.7,27.1,27.6,28,28.4,28.8,29.3,29.7,30.1,30.5,31,31.4,31.8,32.6,33.5,34.3,35.2];
  const sizes = {
-  women: {
-   labels: ['EU', 'US', 'Обхват груди'],
-   rows: [[32,0,'74–78'],[34,2,'78–82'],[36,4,'82–86'],[38,6,'86–90'],[40,8,'90–94'],[42,10,'94–98'],[44,12,'98–102'],[46,14,'102–107'],[48,16,'107–113'],[50,18,'113–119'],[52,20,'119–125'],[54,22,'125–131'],[56,24,'131–137'],[58,26,'137–143']],
-   note: 'Ориентир по таблице H&M для одежды на верхнюю часть тела.'
-  },
-  men: {
-   labels: ['EU', 'US', 'Обхват груди'],
-   rows: Array.from({length: 13}, (_, i) => [38 + 2 * i, (28 + 2 * i) + 'R', (74 + 4 * i) + '–' + (78 + 4 * i)]),
-   note: 'Ориентир по таблице H&M для одежды на верхнюю часть тела.'
-  },
-  shoes: {
-   labels: ['EU', 'UK', 'US муж.', 'US жен.', 'Длина стопы'],
-   rows: ['36','36 2/3','37 1/3','38','38 2/3','39 1/3','40','40 2/3','41 1/3','42','42 2/3','43 1/3','44','44 2/3','45 1/3','46','46 2/3','47 1/3','48','48 2/3','49 1/3','50','50 2/3','51 1/3','52 2/3','53 1/3','54 2/3','55 2/3'].map((eu, i) => [
-    eu, i < 24 ? 3.5 + i / 2 : i - 8, i < 23 ? 4 + i / 2 : i - 7, i < 22 ? 5 + i / 2 : null,
-    [22.1,22.5,22.9,23.3,23.8,24.2,24.6,25,25.5,25.9,26.3,26.7,27.1,27.6,28,28.4,28.8,29.3,29.7,30.1,30.5,31,31.4,31.8,32.6,33.5,34.3,35.2][i]
-   ]),
-   note: 'Ориентир по таблице adidas. У других марок и моделей сетка может отличаться.'
-  }
+  shoes: eu.map((EU, i) => ({RU: ru[i], EU, UK: i < 24 ? 3.5 + i / 2 : i - 8,
+    US_M: i < 23 ? 4 + i / 2 : i - 7, US_W: i < 22 ? 5 + i / 2 : null,
+    cm: lengths[i]})),
+  // Match a nominal RU chest (twice the size) against the brand's intervals.
+  women: [74,78,82,86,90,94,98,102,107,113,119,125,131,137].map((lo,i,steps) =>
+    ({EU: 32 + 2*i, US: 2*i, lo, hi: steps[i + 1] ?? 143})),
+  men: Array.from({length: 13}, (_,i) =>
+    ({EU: 38 + 2*i, US: (28 + 2*i) + 'R', lo: 74 + 4*i, hi: 78 + 4*i}))
  };
- const defaultCategory = {physical: 'length', sizes: 'women', cooking: 'cookingVolume'};
+ const grids = {RU: 'RU', EU: 'EU', UK: 'UK', US: 'US', US_M: 'US муж.', US_W: 'US жен.'};
+ function systems() {
+  return category === 'shoes' ? ['RU','EU','UK','US_M','US_W','cm'] : ['RU','EU','US','cm'];
+ }
+ function choices(key) {
+  const rows = sizes[category];
+  if (key === 'RU' && category !== 'shoes') {
+   const options = [];
+   for (let ruSize = 38; ruSize * 2 <= rows.at(-1).hi; ruSize += 2) {
+    options.push({value: ruSize, row: rows.find(row => ruSize*2 >= row.lo && ruSize*2 < row.hi)});
+   }
+   return options;
+  }
+  return rows.filter(row => row[key] != null).map(row => ({value: row[key], row}));
+ }
+ const defaultCategory = {physical: 'length', sizes: 'shoes', cooking: 'cookingVolume'};
  const format = new Intl.NumberFormat('ru-RU', {maximumSignificantDigits: 6});
  const scientific = new Intl.NumberFormat('ru-RU', {notation: 'scientific', maximumSignificantDigits: 6});
  const fmt = number => Math.abs(number) && (Math.abs(number) < .000001 || Math.abs(number) >= 1e12) ? scientific.format(number) : format.format(number);
  const remembered = new Map();
- let mode = Object.hasOwn(categories, data.mode) ? data.mode : 'physical';
+ let activeSize, unresolvedSize;
+ let mode = Object.hasOwn(categories, data.mode) ? data.mode :
+  Object.hasOwn(categories.sizes, data.category) || data.size != null ? 'sizes' :
+  Object.hasOwn(categories.cooking, data.category) && !Object.hasOwn(categories.physical, data.category) ? 'cooking' : 'physical';
  let category = Object.hasOwn(categories[mode], data.category) ? data.category : defaultCategory[mode];
  const categoryState = {...defaultCategory, [mode]: category};
  const setOptions = (select, options) => select.replaceChildren(...options.map(([value, text]) => new Option(text, value)));
  function show(label, result, note) {
+  const panel = document.querySelector('.result');
+  if (byID('caption').textContent !== label && !document.activeElement?.matches('input')) {
+   panel.classList.remove('refresh');
+   requestAnimationFrame(() => panel.classList.add('refresh'));
+  }
   byID('caption').textContent = label;
   byID('result').textContent = result;
+  byID('result').classList.toggle('long', result.length > 18);
   byID('note').textContent = note;
  }
  function currentUnits() {
@@ -132,19 +213,105 @@ nav { --columns: 3 }
   const density = {flour: 120 / cup, sugar: 198 / cup, water: 1}[byID('ingredient').value];
   return [['cup', 'чашка США', cup * density], ['g', 'г', 1], ['ml', 'мл', density], ['tbsp', 'ст. л. США', cup / 16 * density], ['tsp', 'ч. л. США', cup / 48 * density], ['kg', 'кг', 1000]];
  }
- function sizeName(value) {
-  return typeof value === 'number' ? format.format(value) : String(value);
+ const sizeName = value => typeof value === 'number' ? format.format(value) : String(value).replace(' 1/3', '⅓').replace(' 2/3', '⅔');
+ const number = raw => /^\d+(?:[.,]\d*)?$/.test(raw.trim()) ? Number(raw.trim().replace(',', '.')) : NaN;
+ function code(raw) {
+  const text = String(raw).trim().replace(',', '.').replace('⅓', ' 1/3').replace('⅔', ' 2/3').replace('½', '.5').replace(/R$/i, '');
+  const parts = text.match(/^(\d+)\s+([12])\/3$/);
+  return parts ? Number(parts[1]) + Number(parts[2])/3 : number(text);
+ }
+ function measureName() { return category === 'shoes' ? 'Стопа' : 'Обхват груди'; }
+ function equivalents(labels, selected) {
+  const cells = labels.map(([key, value]) => {
+   const cell = document.createElement('div');
+   const label = document.createElement('small');
+   const result = document.createElement('strong');
+   label.textContent = grids[key] ?? key;
+   result.textContent = value;
+   cell.classList.toggle('selected', key === selected);
+   cell.append(label, result);
+   return cell;
+  });
+  byID('equivalents').style.setProperty('--cells', String(cells.length));
+  byID('equivalents').replaceChildren(...cells);
+ }
+ function comparison(rows, key, value) {
+  const shoe = category === 'shoes';
+  const unit = key === 'cm' ? ' см' : '';
+  const label = key === 'cm' ? measureName() : grids[key];
+  const options = rows.map(row => {
+   const ruSizes = key === 'RU' ? [] : choices('RU').filter(option => option.row === row).map(option => sizeName(option.value));
+   const alternatives = ruSizes.length ? 'RU ' + ruSizes.join(' / ') : 'EU ' + sizeName(row.EU);
+   const detail = shoe ? sizeName(row.cm) : row.lo + '–' + row.hi;
+   return [alternatives, detail + ' см'];
+  });
+  show('Между размерами', label + ' ' + sizeName(value) + unit, '');
+  equivalents(options);
+ }
+ function calculateSize() {
+  equivalents([]);
+  activeSize = undefined;
+  if (category === 'height') return calculateHeight();
+  const key = byID('system').value;
+  if (!key) return show('Размер', '—', 'Выберите исходную сетку.');
+  const raw = key === 'cm' ? byID('measure').value : byID('size').value;
+  const value = code(raw);
+  const shoe = category === 'shoes';
+  const rows = sizes[category];
+  if (!raw) return show(key === 'cm' ? measureName() : 'Размер', '—', '');
+  if (!Number.isFinite(value)) return show('Нет соответствия', '—', 'Проверьте размер или мерку.');
+  let row;
+  if (key === 'cm' && !shoe) {
+   const matches = rows.filter(r => value >= r.lo && value <= r.hi);
+   if (!matches.length) return show('Обхват груди', '—', 'В таблице от ' + rows[0].lo + ' до ' + rows.at(-1).hi + ' см.');
+   if (matches.length > 1) return comparison(matches, key, value);
+   row = matches[0];
+  } else {
+   const options = choices(key);
+   const index = options.findIndex(item => code(item.value) >= value - 1e-6);
+   if (index < 0 || value < code(options[0].value)) {
+    const unit = key === 'cm' ? ' см' : '';
+    return show('Вне сетки', '—', 'В таблице от ' + sizeName(options[0].value) + ' до ' + sizeName(options.at(-1).value) + unit + '.');
+   }
+   if (index > 0 && code(options[index].value) > value + 1e-6) {
+    return comparison([options[index-1].row,options[index].row],key,value);
+   }
+   row = options[index].row;
+  }
+  activeSize = row;
+  const russian = choices('RU').filter(item => item.row === row).map(item => sizeName(item.value));
+  const values = systems().filter(k => k !== key && k !== 'cm').flatMap(k => {
+   const text = k === 'RU' ? russian.join(' / ') : row[k] == null ? '' : sizeName(row[k]);
+   return text ? [[k,text]] : [];
+  });
+  const primary = key === 'cm' ? (russian.length ? 'RU ' + russian.join(' / ') : 'EU ' + sizeName(row.EU)) :
+    shoe ? sizeName(row.cm) + ' см' : row.lo + '–' + row.hi + ' см';
+  const caption = key === 'cm' ? measureName() + ' · ' + sizeName(value) + ' см' : measureName();
+  show(caption, primary, '');
+  equivalents(key === 'cm' ? values.filter(([k]) => !primary.startsWith(k + ' ')) : values, String(data.to ?? '').toUpperCase());
+ }
+ function calculateHeight() {
+  const metric = heightSource === 'cm';
+  const feet = number(byID('feet').value || '0');
+  const inches = number(byID('inches').value || '0');
+  const cm = metric ? number(byID('cm').value) : (feet * 12 + inches) * 2.54;
+  const empty = metric ? !byID('cm').value : !byID('feet').value && !byID('inches').value;
+  if (empty || !Number.isFinite(cm) || cm <= 0 || cm > 300 || (!metric && (!Number.isInteger(feet) || inches >= 12))) {
+   for (const id of metric ? ['feet','inches'] : ['cm']) byID(id).value = '';
+   return show('Рост', '—', empty ? '' : !metric && inches >= 12 ? 'Дюймы от 0 до 11,99.' : 'Проверьте рост.');
+  }
+  const tenths = Math.round(cm / 2.54 * 10);
+  const ft = Math.floor(tenths / 120);
+  const inch = tenths % 120 / 10;
+  if (metric) {
+   byID('feet').value = ft;
+   byID('inches').value = fmt(inch);
+  } else byID('cm').value = fmt(cm);
+  const imperial = ft + '′ ' + fmt(inch) + '″';
+  show(metric ? fmt(cm) + ' см' : imperial, metric ? imperial : fmt(cm) + ' см', '');
  }
  function calculate() {
-  if (mode === 'sizes') {
-   const chart = sizes[category];
-   const column = Number(byID('system').value);
-   const row = chart.rows[Number(byID('size').value)];
-   const result = chart.labels.slice(0, -1).flatMap((label, i) => i !== column && row[i] !== null ? [label + ' ' + sizeName(row[i])] : []);
-   const measure = chart.labels.length - 1;
-   show('Соответствие размеров', result.join(' · '), chart.labels[measure] + ' ' + sizeName(row[measure]) + ' см. ' + chart.note);
-   return;
-  }
+  if (mode === 'sizes') return calculateSize();
   const input = byID('value').value.trim().replace(/[\s\u00a0\u202f]/g, '');
   const value = /^[+\-−]?(?:\d+(?:[,.]\d*)?|[,.]\d+)(?:[eE][+\-]?\d+)?$/.test(input) ? Number(input.replace(',', '.').replace('−', '-')) : NaN;
   if (!Number.isFinite(value)) {
@@ -161,7 +328,7 @@ nav { --columns: 3 }
     show('Результат', '—', 'Температура ниже абсолютного нуля.');
     return;
    }
-   result = {C: celsius, F: celsius * 9 / 5 + 32, K: celsius + 273.15}[to[0]];
+   result = from[0] === to[0] ? value : {C: celsius, F: celsius * 9 / 5 + 32, K: celsius + 273.15}[to[0]];
    if (Math.abs(result) < 1e-13) result = 0;
   } else {
    result = value * from[2] / to[2];
@@ -171,22 +338,67 @@ nav { --columns: 3 }
   const note = approximate ? 'Оценка для выбранного продукта. Масса зависит от помола, влажности и наполнения мерки.' : '';
   show(fmt(value) + ' ' + from[1], Number.isFinite(result) ? (approximate ? '≈ ' : '') + fmt(result) + ' ' + to[1] : '—', Number.isFinite(result) ? note : 'Значение слишком велико.');
  }
- function loadSizes(initialSize) {
-  const chart = sizes[category];
-  setOptions(byID('system'), chart.labels.slice(0, -1).map((text, i) => [String(i), text]));
-  const defaultSize = category === 'women' ? '38' : category === 'men' ? '48' : '42';
-  const index = chart.rows.findIndex(row => String(row[0]) === String(initialSize ?? defaultSize));
-  loadSizeOptions(index >= 0 ? index : 0);
+ let heightSource = 'cm';
+ function fillSize(source, initial) {
+  const measured = source === 'cm';
+  byID('size-label').hidden = measured;
+  byID('measure-label').hidden = !measured;
+  byID('measure-name').textContent = measureName() + ', см';
+  if (measured) {
+   byID('measure').value = String(initial ?? '').replace('.', ',');
+   return;
+  }
+  const options = choices(source);
+  const target = code(initial);
+  const match = options.find(item => Math.abs(code(item.value) - target) < .000001);
+  const items = options.map(item => [String(item.value), sizeName(item.value)]);
+  if (initial != null && initial !== '' && !match) items.unshift([String(initial),String(initial)]);
+  if (initial == null || initial === '') items.unshift(['','Выбрать']);
+  setOptions(byID('size'),items);
+  byID('size').value = match?.value ?? initial ?? '';
  }
- function loadSizeOptions(preferredIndex) {
-  const column = Number(byID('system').value);
-  const options = sizes[category].rows.flatMap((row, i) => row[column] === null ? [] : [[String(i), sizeName(row[column])]]);
-  setOptions(byID('size'), options);
-  if (options.some(([value]) => value === String(preferredIndex))) byID('size').value = preferredIndex;
+ function loadSizes(state) {
+  const height = category === 'height';
+  const shoe = category === 'shoes';
+  byID('size-fields').classList.toggle('height',height);
+  for (const id of ['system-label','size-label','measure-label']) byID(id).hidden = height;
+  for (const id of ['height-cm','height-ft','height-in']) byID(id).hidden = !height;
+  for (const id of ['shoe','shirt','ruler']) byID(id).setAttribute('display', id === (height ? 'ruler' : shoe ? 'shoe' : 'shirt') ? 'inline' : 'none');
+  byID('size-source').textContent = height ? '' : shoe ? 'Ориентир по сетке adidas' : 'Ориентир по обхвату груди · H&M';
+  unresolvedSize = undefined;
+  const supplied = state.size ?? state.value;
+  const tagged = String(supplied ?? '').match(/^(?:([A-Za-z_]+)\s+)?(\d+(?:[.,]\d+|[⅓⅔½]|\s+[12]\/3)?)(?:\s+([A-Za-z_]+))?$/);
+  const from = String(state.from || tagged?.[1] || tagged?.[3] || '').trim().toUpperCase();
+  const raw = tagged?.[2] ?? supplied;
+  if (height) {
+   heightSource = from === 'FT' || from === 'IN' ? 'ft' : 'cm';
+   const imperial = String(raw ?? '').match(/^(\d+)\s*['′]\s*(\d+(?:[.,]\d+)?)\s*["″]?$/);
+   if (imperial) heightSource = 'ft';
+   const total = from === 'IN' ? number(String(raw)) : number(String(raw))*12;
+   byID('feet').value = state.feet ?? imperial?.[1] ?? (Number.isFinite(total) ? Math.floor(total/12) : '');
+   byID('inches').value = state.inches ?? imperial?.[2] ?? (Number.isFinite(total) ? fmt(total%12) : '');
+   byID('cm').value = raw == null ? '' : from === 'M' ? fmt(number(String(raw))*100) : String(raw).replace('.',',');
+   return;
+  }
+  const options = systems().map(key => [key, key === 'cm' ? 'По мерке' : grids[key]]);
+  setOptions(byID('system'), options);
+  const key = from === 'CM' ? 'cm' : from || (/[⅓⅔]|[12]\/3/.test(raw) ? 'EU' : 'RU');
+  if (!systems().includes(key)) {
+   unresolvedSize = {from, size: raw};
+   byID('system').prepend(new Option('Уточнить', ''));
+   byID('system').value = '';
+   byID('size-label').hidden = byID('measure-label').hidden = true;
+   return;
+  }
+  byID('system').value = key;
+  fillSize(key, raw);
  }
  function remember() {
   if (mode === 'sizes') {
-   remembered.set(mode + category, {system: byID('system').value, size: byID('size').value});
+   const from = byID('system').value;
+   remembered.set(mode + category, category === 'height' ?
+    {from: heightSource, value: byID('cm').value, feet: byID('feet').value, inches: byID('inches').value} :
+    unresolvedSize ?? {from, size: byID(from === 'cm' ? 'measure' : 'size').value});
   } else {
    remembered.set(mode + category, {value: byID('value').value, from: byID('from').value, to: byID('to').value});
   }
@@ -195,15 +407,16 @@ nav { --columns: 3 }
   const state = remembered.get(mode + category) ?? initial;
   for (const button of controls) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
   byID('category').value = category;
+  byID('category-name').textContent = mode === 'sizes' ? 'Что измеряем' : 'Категория';
   byID('convert-fields').hidden = mode === 'sizes';
+  byID('value-label').hidden = mode === 'sizes';
   byID('size-fields').hidden = mode !== 'sizes';
   byID('ingredient-label').hidden = category !== 'ingredients';
+  byID('motif').toggleAttribute('hidden',mode !== 'sizes');
+  equivalents([]);
+  byID('size-source').textContent = '';
   if (mode === 'sizes') {
-   loadSizes(initial.size);
-   if (state.system !== undefined) {
-    byID('system').value = state.system;
-    loadSizeOptions(state.size);
-   }
+   loadSizes(state);
   } else {
    const available = currentUnits();
    for (const id of ['from', 'to']) {
@@ -228,7 +441,25 @@ nav { --columns: 3 }
   categoryState[mode] = category;
   restore();
  });
- byID('system').addEventListener('change', () => { loadSizeOptions(byID('size').value); calculate(); });
+ byID('system').addEventListener('change', () => {
+  const key = byID('system').value;
+  if (!key) return;
+  byID('system').querySelector('option[value=""]')?.remove();
+  const previous = activeSize;
+  let next = unresolvedSize?.size;
+  unresolvedSize = undefined;
+  if (previous) {
+   if (key === 'cm') next = previous.cm ?? (previous.lo + previous.hi) / 2;
+   else next = choices(key).find(item => item.row === previous)?.value;
+  }
+  fillSize(key, next);
+  calculate();
+ });
+ byID('measure').addEventListener('input', calculate);
+ for (const id of ['cm','feet','inches']) byID(id).addEventListener('input', () => {
+  heightSource = id === 'cm' ? 'cm' : 'ft';
+  calculate();
+ });
  for (const id of ['from', 'to', 'ingredient', 'size']) byID(id).addEventListener('change', calculate);
  byID('value').addEventListener('input', calculate);
  byID('swap').addEventListener('click', () => {

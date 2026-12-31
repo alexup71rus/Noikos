@@ -59,6 +59,22 @@ struct Artifact: Identifiable, Codable {
     let html: String
     var qr: QRSeed?
     var initialResult: String?
+
+    // The transcript keeps its original HTML. When displaying a known built-in
+    // diagram, reuse the original data and swap only the canvas implementation.
+    var presentationHTML: String {
+        guard html.contains("id=\"diagram\""), !html.contains("name=\"noikos-diagram\""),
+              let start = html.range(of: "</script>\n<style>")?.lowerBound,
+              let end = html.range(of: "\n</body></html>", options: .backwards)?.lowerBound else { return html }
+        let begin = html.index(start, offsetBy: "</script>\n".count)
+        guard begin < end else { return html }
+        let hash = SHA256.hash(data: Data(html[begin..<end].utf8)).map { String(format: "%02x", $0) }.joined()
+        guard ["a98b0ff257752a82d3ef0715961c436dec3542cfa9a85140470676756542512c",
+               "bcdc40bff00b6d1395d40a23ab03844a4cf9fb7f46ed6ce87b2a9bea1f998f1b"].contains(hash),
+              let url = Bundle.main.url(forResource: "card", withExtension: "html", subdirectory: "Bundled/diagram"),
+              let current = try? String(contentsOf: url, encoding: .utf8) else { return html }
+        return String(html[..<begin]) + current + String(html[end...])
+    }
 }
 
 struct QRSeed: Codable {
@@ -111,7 +127,7 @@ struct ActiveSkill {
     }
 
     @MainActor
-    func render(_ arguments: [String: Any], quiz: QuizDeck? = nil) throws -> Artifact {
+    func render(_ arguments: [String: Any]) throws -> Artifact {
         guard activation.valid else { throw NoikosError("Навык изменился или отключён.") }
         try checkRenderAvailability()
         guard let tool else {
@@ -130,26 +146,8 @@ struct ActiveSkill {
         }
         var payload = arguments
         var initialResult: String?
-        if rendererID == "randomizer", tool.name == "render_randomizer",
-           arguments["mode"] as? String == "dice" || (arguments["mode"] == nil && arguments["sides"] != nil) {
-            // Only dice have sides. A count alone is also valid for draws and teams.
-            payload["mode"] = "dice"
-            let count = arguments["count"] as? Int ?? 2
-            let sides = arguments["sides"] as? Int ?? 6
-            guard (1...12).contains(count), (2...1000).contains(sides) else {
-                throw NoikosError("Допустимо от 1 до 12 кубиков с числом граней от 2 до 1000.")
-            }
-            // The original throw is reproducible when the chat is reopened.
-            // Further throws happen locally in the card.
-            let roll = (0..<count).map { _ in Int.random(in: 1...sides) }
-            payload["initialRoll"] = roll
-            initialResult = "Первый бросок: " + roll.map(String.init).joined(separator: ", ") +
-                ". Сумма: " + String(roll.reduce(0, +)) + ". Повторный бросок доступен в карточке."
-        }
-        if rendererID == "quiz", tool.name == "render_quiz" {
-            // Only archive excerpts read on this device can supply Kiwix attribution.
-            payload["kiwixQuestions"] = quiz?.questions.map(\.payload) ?? []
-            payload["kiwixNotice"] = quiz?.notice
+        if rendererID == "randomizer", tool.name == "render_randomizer" {
+            initialResult = try RandomSelection.prepare(&payload)
         }
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard data.count <= 256 * 1024 else {
@@ -384,12 +382,41 @@ final class SkillLibrary: ObservableObject {
         errors = problems
     }
 
-    func revalidate(_ skill: ActiveSkill, disabled: Set<String>) -> Bool {
+    private func isAvailable(_ id: String, in permitted: Set<String>?) -> Bool {
+        entries[id] != nil && (permitted?.contains(id) ?? !disabledSkillIDs.contains(id))
+    }
+
+    private func exclusions(in permitted: Set<String>?) -> Set<String> {
+        permitted.map { Set(entries.keys).subtracting($0) } ?? disabledSkillIDs
+    }
+
+    func revalidate(_ skill: ActiveSkill, disabled: Set<String>, permitted: Set<String>? = nil) -> Bool {
         guard skill.activation.valid else { return false }
-        let unchanged = skill.activation.revisions == revisions(for: skill.id, disabled: disabled)
+        let unchanged = skill.activation.revisions == revisions(for: skill.id, disabled: permitted == nil ? disabled : exclusions(in: permitted))
         // A renderer can still be awaiting data after the session removes this skill.
         skill.activation.valid = unchanged
         return unchanged
+    }
+
+    // A chat can resume an unchanged skill without storing its instructions,
+    // template or server settings in the transcript.
+    func chatRevisions(in permitted: Set<String>) -> [String: String] {
+        let disabled = exclusions(in: permitted)
+        var result: [String: String] = [:]
+        for info in skills where permitted.contains(info.id) {
+            let dependencies = revisions(for: info.id, disabled: disabled)
+            var digest = SHA256()
+            for id in dependencies.keys.sorted() {
+                guard let revision = dependencies[id] else { continue }
+                digest.update(data: Data(id.utf8))
+                digest.update(data: Data([0, revision.instant ? 1 : 0]))
+                digest.update(data: Data(revision.settings))
+                digest.update(data: revision.instructions.map { Data($0) } ?? Data(repeating: 0, count: 32))
+                digest.update(data: revision.template.map { Data($0) } ?? Data(repeating: 0, count: 32))
+            }
+            result[info.id] = Data(digest.finalize()).base64EncodedString()
+        }
+        return result
     }
 
     private func revisions(for id: String, disabled: Set<String>) -> [String: SkillRevision] {
@@ -423,16 +450,16 @@ final class SkillLibrary: ObservableObject {
 
     func bundledIDs(in ids: [String]) -> [String] { ids.filter(bundledIDs.contains) }
 
-    func specs(excluding ignored: Set<String> = []) -> [ToolSpec] {
-        let skills = enabledSkills.filter { !ignored.contains($0.id) }
+    func specs(excluding ignored: Set<String> = [], permitted: Set<String>? = nil) -> [ToolSpec] {
+        let skills = skills.filter { isAvailable($0.id, in: permitted) && !ignored.contains($0.id) }
         guard !skills.isEmpty else { return [] }
         return [SkillCatalogSpecs.activation(names: skills.map(invocationName)), SkillCatalogSpecs.listing]
     }
 
-    func catalog(_ arguments: [String: Any], excluding ignored: Set<String> = []) -> String {
+    func catalog(_ arguments: [String: Any], excluding ignored: Set<String> = [], permitted: Set<String>? = nil) -> String {
         let query = (arguments["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let page = max(1, min(100000, arguments["page"] as? Int ?? 1))
-        let available = enabledSkills.filter { !ignored.contains($0.id) }
+        let available = skills.filter { isAvailable($0.id, in: permitted) && !ignored.contains($0.id) }
         let words = query.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         var matches = available.filter { info in
             let text = info.title + " " + info.summary + " " + info.id
@@ -463,16 +490,25 @@ final class SkillLibrary: ObservableObject {
         return (try? SkillSchema.validate([String: Any](), against: tool.schema)) != nil
     }
 
-    func activate(_ call: ToolCall) throws -> ActiveSkill {
+    private static let changedChatSkill = NoikosError("Навык изменился после начала чата. Откройте новый чат, чтобы использовать обновлённый навык.")
+
+    private func checkChatManifest(_ entry: Entry) throws {
+        guard case .folder(let folder) = entry.source else { return }
+        guard let current = try? Self.manifestDigest(readManifest(in: folder)),
+              current == entry.revision.settings else { throw Self.changedChatSkill }
+    }
+
+    func activate(_ call: ToolCall, permitted: Set<String>? = nil) throws -> ActiveSkill {
         guard call.name == Self.activationName, let name = call.arguments["name"] as? String,
               let entry = entries[name] ?? titleIDs[name].flatMap({ entries[$0] }) else {
             throw NoikosError("Неизвестный навык. Уточни имя через list_skills.")
         }
         let id = entry.info.id
-        guard isEnabled(id) else { throw NoikosError("Навык «\(entry.info.title)» выключен.") }
+        guard isAvailable(id, in: permitted) else { throw NoikosError("Навык «\(entry.info.title)» выключен.") }
+        if permitted != nil { try checkChatManifest(entry) }
         switch entry.source {
         case .folder(let folder):
-            // Read at invocation time so ordinary file edits take effect immediately.
+            // Files can change before the library receives its next reload.
             let file = folder.appending(path: "skill.md")
             var instructions: String?
             if files.fileExists(atPath: file.path) {
@@ -483,46 +519,57 @@ final class SkillLibrary: ObservableObject {
                 throw NoikosError("Инструкции навыка недоступны.")
             }
             let template = try entry.templateFile.map { try readText($0, limit: 512 * 1024) }
-            var snapshot = revisions(for: id, disabled: disabledSkillIDs)
+            var snapshot = revisions(for: id, disabled: exclusions(in: permitted))
             snapshot[id]?.instructions = instructions.map(Self.digest)
             snapshot[id]?.template = template.map(Self.digest)
+            guard permitted == nil || snapshot[id] == entry.revision else { throw Self.changedChatSkill }
             return ActiveSkill(
                 id: id, instructions: instructions ?? "", isAuthored: false, source: nil, servers: entry.info.servers, tool: entry.tool,
                 instant: entry.info.instant, cardSkillID: nil, tools: entry.info.tools, uses: entry.info.uses,
                 activation: SkillActivation(snapshot),
-                checkRenderAvailability: renderAvailability(for: entry.info),
+                checkRenderAvailability: renderAvailability(for: entry.info, permitted: permitted),
                 title: entry.info.title, cardTitle: nil, template: template, height: entry.height
             )
         case .authored:
-            return try activateAuthored(entry.info)
+            return try activateAuthored(entry.info, permitted: permitted)
         }
     }
 
-    func activateTextOnly(_ id: String) throws -> ActiveSkill {
-        guard isEnabled(id), let info = entries[id]?.info, info.isAuthored else {
+    func activateTextOnly(_ id: String, permitted: Set<String>? = nil) throws -> ActiveSkill {
+        guard isAvailable(id, in: permitted), let info = entries[id]?.info, info.isAuthored else {
             throw NoikosError("Навык недоступен.")
         }
-        return try activateAuthored(info, cards: false)
+        return try activateAuthored(info, cards: false, permitted: permitted)
     }
 
-    private func activateAuthored(_ info: SkillInfo, cards: Bool = true) throws -> ActiveSkill {
+    private func activateAuthored(_ info: SkillInfo, cards: Bool = true, permitted: Set<String>?) throws -> ActiveSkill {
         let record = try readAuthoredSkill(at: authoredFile(for: info.id))
         let draft = record.draft(id: info.id)
-        var snapshot = revisions(for: info.id, disabled: disabledSkillIDs)
-        snapshot[info.id] = try authoredRevision(record)
+        var snapshot = revisions(for: info.id, disabled: exclusions(in: permitted))
+        let revision = try authoredRevision(record)
+        guard permitted == nil || snapshot[info.id] == revision else { throw Self.changedChatSkill }
+        snapshot[info.id] = revision
         var card: Entry?
         var template: String?
         var instructions = draft.instructions
         if let cardID = draft.cardSkillID {
-            if cards, isEnabled(cardID), let entry = reusableCard(cardID), let tool = entry.tool, let file = entry.templateFile,
-               let html = try? readText(file, limit: 512 * 1024) {
-                card = entry
-                template = html
-                snapshot[cardID]?.template = Self.digest(html)
+            if cards, isAvailable(cardID, in: permitted), let entry = reusableCard(cardID),
+               let file = entry.templateFile {
+                if permitted != nil { try checkChatManifest(entry) }
+                let html = try? readText(file, limit: 512 * 1024)
+                let digest = html.map(Self.digest)
+                guard permitted == nil || snapshot[cardID]?.template == digest else { throw Self.changedChatSkill }
+                snapshot[cardID]?.template = digest
+                if let html {
+                    card = entry
+                    template = html
+                }
+            }
+            if let card, let tool = card.tool {
                 instructions += """
 
 
-                Карточка «\(entry.info.title)» доступна через \(tool.name). Если она нужна для выполнения инструкций, вызови инструмент и передай только известные значения. После вызова дай запрошенный текстовый результат.
+                Карточка «\(card.info.title)» доступна через \(tool.name). Если она нужна для выполнения инструкций, вызови инструмент и передай только известные значения. После вызова дай запрошенный текстовый результат.
                 """
             } else {
                 let title = entries[cardID]?.info.title ?? cardID
@@ -533,24 +580,72 @@ final class SkillLibrary: ObservableObject {
             id: info.id, instructions: instructions, isAuthored: true, source: draft.source, servers: [], tool: card?.tool,
             instant: false, cardSkillID: card?.info.id, uses: cards ? draft.uses : [],
             activation: SkillActivation(snapshot),
-            checkRenderAvailability: renderAvailability(for: info, card: card?.info),
+            checkRenderAvailability: renderAvailability(for: info, card: card?.info, permitted: permitted),
             title: draft.title, cardTitle: card?.info.title, template: template, height: card?.height ?? 340
         )
     }
 
-    private func renderAvailability(for info: SkillInfo, card: SkillInfo? = nil) -> @MainActor () throws -> Void {
+    private func renderAvailability(for info: SkillInfo, card: SkillInfo? = nil, permitted: Set<String>?) -> @MainActor () throws -> Void {
         { [weak self] in
-            guard self?.isEnabled(info.id) == true else { throw NoikosError("Навык «\(info.title)» выключен.") }
+            guard self?.isAvailable(info.id, in: permitted) == true else { throw NoikosError("Навык «\(info.title)» выключен.") }
             if let card {
-                guard let self, self.isEnabled(card.id), self.reusableCard(card.id)?.tool?.name == card.artifactTool else {
+                guard let self, self.isAvailable(card.id, in: permitted), self.reusableCard(card.id)?.tool?.name == card.artifactTool else {
                     throw NoikosError("Карточка «\(card.title)» сейчас недоступна.")
                 }
             }
         }
     }
 
+    // Only archive complete, unchanged copies that the app itself installed.
+    // The fingerprint covers card.html, manifest.json and skill.md, in that order.
+    private static let retiredBundles: [String: Set<String>] = [
+        "astronomy": ["3387703be2384bb754fca914ce3eefdb4418d3c5cf6e1025cf6b4a75df66a1ae"],
+        "beacons": ["835d89d051e97b71f37f37a06a2db639b556fdd69e76fb34ef5aab059aac8a89"],
+        // The first game manifest predated the "instant" field.
+        "game": [
+            "20d1c535d0a7318c5ce7d8b63b50ef132f9a69a2a98740a5919646ed8b9728bb",
+            "8aed551a9649531cadfbfd583cbe029bbeb8fcb6ffde68fdf149a61f48ff99d6"
+        ],
+        "loom": ["09977087f45df26c3770380f245f0b1cf2cc1f0dbac41f99d405b456b1fe9bd3"],
+        "quiz": ["35e6d5f6bde73118ad7f3d99c15867ab39b9873d91deaa1f2db7be84b83bcbcf"],
+        "trip": ["6e9f532b7c6620a37309ee8b77876f07f1766dfb1808ca2c602113b4bf9525c6"],
+    ]
+
+    private func retireOriginals() throws {
+        for (id, fingerprints) in Self.retiredBundles {
+            let folder = directory.appending(path: id)
+            let marker = directory.appending(path: ".seeded-" + id)
+            let archive = directory.appending(path: ".retired-" + id)
+            let names = ["card.html", "manifest.json", "skill.md"]
+            guard files.fileExists(atPath: marker.path), !files.fileExists(atPath: archive.path),
+                  let attributes = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  attributes.isDirectory == true, attributes.isSymbolicLink != true,
+                  (try? files.contentsOfDirectory(atPath: folder.path).sorted()) == names else { continue }
+            var hash = SHA256()
+            for name in names {
+                let file = folder.appending(path: name)
+                guard (try? checkFile(file, limit: 512 * 1024)) != nil else { break }
+                hash.update(data: Data(SHA256.hash(data: try Data(contentsOf: file))))
+            }
+            if fingerprints.contains(hash.finalize().map({ String(format: "%02x", $0) }).joined()) {
+                try files.moveItem(at: folder, to: archive)
+            }
+        }
+    }
+
+    private static let previousCardTemplates = [
+        "chart": "3cb36227c6b152e49c2e6a72dec48f3df021304a9fdcc00804a1ec181114ef7a",
+        "converter": "242d53456e3389fec42bd4236ad8a1d3e3c4d4921b793610c5bdba716203f75f",
+        "diagram": "a98b0ff257752a82d3ef0715961c436dec3542cfa9a85140470676756542512c",
+        "expenses": "285c3e3f4464fb0b6050e0a61462dea338fb02bc5d7a2d705ea0aa18292aa9de",
+        "randomizer": "d7f9319ce1882c86bb9c897cc1d12d9e41d8e005198bef0f911af8a7bc4ef144",
+        "recipes": "d3c530345a3f2b9bc4ef274ce09e8fc9de3726daef41377bbf32ab10c9da8eb5",
+    ]
+
     private func seedBundledSkills(errors: inout [String]) throws {
         guard let bundledDirectory else { return }
+        do { try retireOriginals() }
+        catch { errors.append(error.localizedDescription) }
         let samples = try files.contentsOfDirectory(
             at: bundledDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
         )
@@ -563,6 +658,27 @@ final class SkillLibrary: ObservableObject {
                 let seeded = files.fileExists(atPath: marker.path)
                 if let attributes = try? target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
                    attributes.isDirectory != true || attributes.isSymbolicLink == true { continue }
+                if seeded, id == "randomizer", let fingerprint = Self.previousCardTemplates[id] {
+                    try updateOriginalFiles([
+                        "card.html": fingerprint,
+                        "manifest.json": "21f2113c362e755cbb3b228c72655e143883c544159e522f896368e20dde02d9",
+                        "skill.md": "7fba4e1f3902b2c10a871fb30dd1a521da11b6409323c1716f7ca639034fc9c1",
+                    ], from: sample, at: target)
+                } else if seeded, id == "converter", let fingerprint = Self.previousCardTemplates[id] {
+                    try updateOriginalFiles([
+                        "card.html": fingerprint,
+                        "manifest.json": "62be7bb52c15b78f1072704d6fec88904ec44c9f23ab470df8f2be81dc23fa45",
+                        "skill.md": "f8a49baeea15de5e5a4b21e1f212d6d3eb2a43b62346ae4d4d8515867751d852"
+                    ], from: sample, at: target)
+                } else if seeded, id == "expenses", let fingerprint = Self.previousCardTemplates[id] {
+                    try updateOriginalFiles([
+                        "card.html": fingerprint,
+                        "manifest.json": "a62ced293ad670be95bf9271f4ef4f2d4fba612a26fb96ac4c0ea1c1025d2ebf",
+                        "skill.md": "135818f3fcb7536306cff068b9c40195649eefac4b08c8228b27b6f05744c7fe",
+                    ], from: sample, at: target)
+                } else if seeded, let fingerprint = Self.previousCardTemplates[id] {
+                    try updateOriginalFiles(["card.html": fingerprint], from: sample, at: target)
+                }
                 if let originals = Self.previousBundleFiles[id], files.fileExists(atPath: target.path) {
                     try updateOriginalFiles(originals, from: sample, at: target)
                 }
@@ -632,9 +748,6 @@ final class SkillLibrary: ObservableObject {
             "manifest.json": "dc3f4fa729b21919dd49db8ab804b584cf75543e6266ff55cee7cf8ccbe3a1d5",
             "skill.md": "82744a71f07c93a1bf3042fd3955747259daa1b4b945da907243228cecaa98bc"
         ],
-        "randomizer": [
-            "card.html": "1cef093385915e500884a658a8277494c3e45b4e01a08dedc418ecececaacac8"
-        ],
         "recipes": [
             "card.html": "aee33bcd4077615ceff295049a67aa9259bee3d7b6ed60ff3a6bd32e0aa2381c",
             "manifest.json": "025b0453d23c243b3976f8dd6755a10e45a49608db943bc1478916e0b411023d",
@@ -660,7 +773,14 @@ final class SkillLibrary: ObservableObject {
             let fingerprint = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
             let originalChartCard = sample.lastPathComponent == SkillDraft.chartID && filename == "card.html"
                 && fingerprint == "551fae953cae718856bd8b9cbe14097c802c502aa4f5660017939000b47bba13"
-            guard fingerprint == priorHash || originalChartCard else { return }
+            let originalRandomizerCard = sample.lastPathComponent == "randomizer" && filename == "card.html"
+                && ["1cef093385915e500884a658a8277494c3e45b4e01a08dedc418ecececaacac8",
+                    "a3467c020f9ca39a188564f734e8641b652cfcf41088ecad1c7168c382adec32"].contains(fingerprint)
+            let previousRelease = filename == "card.html" && (
+                (sample.lastPathComponent == "converter" && fingerprint == "35cf8db8bb79e8f326ef36c1e08878a9994a780d6bfebeb66535541ffea7f1c3") ||
+                (sample.lastPathComponent == "diagram" && fingerprint == "bcdc40bff00b6d1395d40a23ab03844a4cf9fb7f46ed6ce87b2a9bea1f998f1b")
+            )
+            guard fingerprint == priorHash || previousRelease || originalChartCard || originalRandomizerCard else { return }
             pending.append((copy, bundled))
         }
         // Check the whole set before writing anything. Preserve user edits,
@@ -784,14 +904,25 @@ final class SkillLibrary: ObservableObject {
         }
     }
 
+    private func readManifest(in folder: URL) throws -> [String: Any] {
+        let raw = try readText(folder.appending(path: "manifest.json"), limit: 128 * 1024)
+        guard let manifest = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            throw NoikosError("В manifest.json нужен объект с настройками навыка.")
+        }
+        return manifest
+    }
+
+    private static func manifestDigest(_ manifest: [String: Any]) throws -> SHA256.Digest {
+        SHA256.hash(data: try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys]))
+    }
+
     private func readEntry(_ folder: URL) throws -> Entry {
         let id = folder.lastPathComponent
         guard Self.validIdentifier(id) else {
             throw NoikosError("Идентификатор папки может содержать латинские буквы, цифры, дефис и подчёркивание.")
         }
-        let manifestData = try readText(folder.appending(path: "manifest.json"), limit: 128 * 1024)
-        guard let manifest = try JSONSerialization.jsonObject(with: Data(manifestData.utf8)) as? [String: Any],
-              let title = manifest["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let manifest = try readManifest(in: folder)
+        guard let title = manifest["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let summary = manifest["description"] as? String, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               title.count <= 100, summary.count <= 240 else {
             throw NoikosError("В manifest.json нужны название title и краткое описание description.")
@@ -864,8 +995,7 @@ final class SkillLibrary: ObservableObject {
                 throw NoikosError("Карточка instant не поддерживает показ по результату инструмента.")
             }
         }
-        let metadata = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
-        let revision = SkillRevision(settings: SHA256.hash(data: metadata), instructions: instructionHash,
+        let revision = SkillRevision(settings: try Self.manifestDigest(manifest), instructions: instructionHash,
                                      template: try file.map { Self.digest(try readText($0, limit: 512 * 1024)) },
                                      instant: instant)
         return Entry(

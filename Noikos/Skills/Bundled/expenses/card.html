@@ -1,76 +1,82 @@
 <style>
-* { box-sizing: border-box }
 :root { color-scheme: light dark }
-body { margin: 0; font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; background: var(--ground); color: var(--ink); min-width: 0 }
-main { min-height: var(--height); padding: 16px 14px; background: radial-gradient(ellipse at 90% 0, var(--halo), transparent 68%); max-width: 540px; margin: auto }
-header { display: flex; align-items: center; gap: 11px; margin-bottom: 15px }
-header svg { width: 43px; height: 43px; padding: 10px; flex: none; border-radius: 13px; color: var(--solid-ink); background: var(--solid); fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
-h1 { margin: 0; font-size: 23px; font-weight: 750; letter-spacing: -.5px; line-height: 1.14 }
-header p { margin: 3px 0 0; font-size: 12px; color: var(--muted) }
-nav { display: grid; grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr)); gap: 4px; background: var(--track); border-radius: 13px; padding: 4px; margin-bottom: 13px }
-button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
-button, select { touch-action: manipulation; cursor: pointer }
-button { min-height: 44px; border: 1px solid var(--line); padding: 6px 9px; background: var(--surface); border-radius: 10px; font-weight: 650 }
-nav button { background: transparent; border-color: transparent; font-size: 12px; padding-inline: 3px; color: var(--muted) }
-nav button[aria-pressed=true] { background: var(--surface); color: var(--accent); border-color: var(--line) }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
-label { min-width: 0; display: block; color: var(--muted); font-weight: 620; font-size: 12px }
-input, select, textarea { width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-height: 44px; font-size: 16px; font-weight: 525; margin-top: 4px }
-textarea { resize: vertical }
-.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px }
+* { box-sizing: border-box }
 [hidden] { display: none !important }
-.result { margin-top: 12px; border: 1px solid var(--line); background: var(--tint); border-radius: 15px; padding: 11px 12px; overflow-wrap: anywhere }
+body { margin: 0; color: var(--ink); background: var(--background); font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif }
+main { height: 100dvh; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; padding: 16px; background: radial-gradient(ellipse at 92% 0, var(--halo), transparent 55%), linear-gradient(155deg, var(--top), var(--background) 78%) }
+.content { max-width: 640px; margin: auto }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; margin-bottom: 10px }
+h1 { margin: 0; font-size: 22px; font-weight: 720; line-height: 1.1; letter-spacing: -.5px }
+header svg { width: 30px; height: 30px; flex: none; fill: none; stroke: var(--accent); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round }
+nav { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 1px; border-radius: 14px; padding: 3px; margin-bottom: 12px; background: var(--track) }
+button, input, select { font: inherit; color: inherit; min-width: 0 }
+button, select { touch-action: manipulation; cursor: pointer }
+button { min-height: 44px; border: 0; border-radius: 11px; background: var(--surface); padding: 7px 9px; color: var(--accent); font-weight: 680 }
+button:disabled { opacity: .38; cursor: default }
+nav button { background: transparent; padding-inline: 2px; color: var(--muted); font-size: 12px }
+nav button[aria-pressed=true] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 5px var(--shadow) }
+:is(button, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+label { min-width: 0; display: block; color: var(--muted); font-weight: 630; font-size: 12px }
+input, select { display: block; width: 100%; margin-top: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; padding: 7px 9px; min-height: 44px; font-size: 16px; font-weight: 500; color: var(--ink) }
+input::placeholder { color: var(--muted); opacity: .8 }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+.result { min-width: 0; border-radius: 17px; padding: 13px 14px; margin-bottom: 12px; overflow-wrap: anywhere; position: relative; isolation: isolate; overflow: hidden }
+.result::before { content: ''; position: absolute; inset: 0; z-index: -1; background: radial-gradient(ellipse at 100% 0, var(--glow), transparent 72%), var(--tint) }
 .caption { color: var(--muted); font-size: 12px; font-weight: 650; margin: 0 }
-output, .value { display: block; font-size: 27px; line-height: 1.15; font-weight: 780; letter-spacing: -.5px; color: var(--accent); font-variant-numeric: tabular-nums; margin: 3px 0 }
-.note { color: var(--muted); font-size: 12px; margin: 7px 0 0; overflow-wrap: anywhere }
-.primary { background: var(--solid); color: var(--solid-ink); border-color: transparent }
-.primary:disabled { opacity: .63; cursor: default }
-details { margin-top: 9px }
-summary { color: var(--accent); min-height: 42px; align-content: center; font-weight: 650; cursor: pointer; touch-action: manipulation }
+output { display: block; font-size: clamp(24px, 8vw, 37px); line-height: 1.06; font-weight: 690; letter-spacing: -.035em; color: var(--accent); font-variant-numeric: tabular-nums; margin: 4px 0 0 }
+output.long { font-size: clamp(19px, 6vw, 25px); letter-spacing: -.025em }
+.note { color: var(--muted); font-size: 12px; margin: 6px 0 0; overflow-wrap: anywhere }
+.note:empty { display: none }
 
-body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; --track: #dcebe0; --line: #b7cfbc; --tint: #e5f2e7; --ink: #143522; --muted: #44634d; --accent: #216242; --solid: #236043; --solid-ink: #fff }
+body { --columns: 2; --background: #eef5f1; --top: #eaf5ee; --halo: #d7eee2; --surface: #ffffffd6; --track: #28644c15; --line: #40836830; --tint: #d8ecdf; --glow: #eff5d6; --ink: #183b31; --muted: #48635a; --accent: #1a5b46; --shadow: #2e624420 }
 @media (prefers-color-scheme: dark) {
- body { --ground: #18251d; --halo: #2a503a; --surface: #25372a; --track: #203328; --line: #4a6d55; --tint: #254632; --ink: #e9f8eb; --muted: #bed6c2; --accent: #b8e4ba; --solid: #a7d6a9; --solid-ink: #192e1e }
+  body { --background: #1b2b29; --top: #1f3531; --halo: #31574b; --surface: #e1ffed15; --track: #101d1c58; --line: #b1e6cf2c; --tint: #294d42; --glow: #465e42; --ink: #f0fff6; --muted: #b7d3c8; --accent: #aae6c8; --shadow: #0715112b }
 }
-#shared-head,.payment { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .85fr) 44px; column-gap: 6px; align-items: end }
+.payment, #shared-head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) 44px; gap: 6px; align-items: end }
 #shared-head { color: var(--muted); font-size: 12px; font-weight: 650 }
 .payment input { margin-top: 5px }
-.payment button { padding: 0; color: var(--accent); font-size: 20px }
-#add { margin-top: 7px; color: var(--accent) }
+.payment button { background: transparent; padding: 0; font-size: 21px }
+#add { margin-top: 7px; color: var(--accent); background: var(--track) }
 #detail { padding: 0; margin: 0; list-style: none }
-#detail li { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums }
+#detail li { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums }
+#tip-row { display: flex; align-items: end; gap: 8px; margin-top: 8px }
+#tip-row label { flex: 1 }
+#add-tip, #remove-tip, #add-names { background: transparent; padding-inline: 0 }
+.participant { align-self: center; color: var(--muted); font-weight: 560 }
 </style>
 <main lang="ru">
+<div class="content">
  <header>
-  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21zM8.5 8h7m-7 4h7m-7 4H12"/></svg>
-  <div><h1>Расходы</h1><p>Общие траты и расчёты</p></div>
+  <h1>Расходы</h1>
+  <svg viewBox="0 0 34 34" aria-hidden="true"><path d="M8 5h18v24l-4.5-2.5L17 29l-4.5-2.5L8 29zM12.5 11h9m-9 5h9m-9 5h5"/></svg>
  </header>
  <nav aria-label="Режим">
   <button type="button" data-mode="split">Счёт</button>
-  <button type="button" data-mode="shared">Покупки</button>
-  <button type="button" data-mode="debt">Долги</button>
-  <button type="button" data-mode="tip">Чаевые</button>
+  <button type="button" data-mode="shared">Общие траты</button>
  </nav>
- <div class="fields">
-  <label data-fields="split tip">Сумма счёта, ₽<input id="amount" type="text" inputmode="decimal"></label>
-  <label data-fields="split tip">Человек<input id="people" type="text" inputmode="numeric"></label>
-  <label data-fields="tip">Чаевые, %<input id="tipPercent" type="text" inputmode="decimal"></label>
-  <label data-fields="debt">Кто должен<input id="borrower" type="text" maxlength="60" placeholder="Например, Аня"></label>
-  <label data-fields="debt">Кому<input id="lender" type="text" maxlength="60" placeholder="Например, Игорю"></label>
-  <label data-fields="debt">Сумма долга, ₽<input id="debtAmount" type="text" inputmode="decimal"></label>
-  <label data-fields="debt">Уже вернули, ₽<input id="repaid" type="text" inputmode="decimal"></label>
- </div>
- <div data-fields="shared">
-  <div id="shared-head" aria-hidden="true"><span>Участник</span><span>Оплатил, ₽</span></div>
-  <div id="payments"></div>
-  <button id="add" type="button">Добавить участника</button>
-  <p class="note">Укажите общую сумму оплат каждого. Если человек ничего не платил, укажите 0.</p>
- </div>
  <div class="result" aria-live="polite">
   <p class="caption" id="caption"></p><output id="result"></output>
   <p class="note" id="note"></p>
   <ul id="detail"></ul>
  </div>
+ <div data-fields="split">
+  <div class="fields">
+   <label>Сумма счёта, ₽<input id="amount" type="text" inputmode="decimal" placeholder="0,00"></label>
+   <label>Человек<input id="people" type="text" inputmode="numeric" placeholder="1"></label>
+  </div>
+  <button type="button" id="add-tip" aria-controls="tip-row">+ Чаевые</button>
+  <div id="tip-row" hidden>
+   <label>Чаевые, %<input id="tipPercent" type="text" inputmode="decimal" placeholder="0"></label>
+   <button type="button" id="remove-tip" aria-label="Убрать чаевые">Убрать</button>
+  </div>
+ </div>
+ <div data-fields="shared">
+  <div id="shared-head" aria-hidden="true"><span>Участник</span><span>Оплатил, ₽</span></div>
+  <div id="payments"></div>
+  <button id="add" type="button">Добавить участника</button>
+  <button id="add-names" type="button">+ Имена</button>
+ </div>
+</div>
 </main>
 <script>
 (() => {
@@ -81,15 +87,26 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
  const currency = new Intl.NumberFormat('ru-RU', {style: 'currency', currency: 'RUB', minimumFractionDigits: 2});
  const money = cents => currency.format(cents / 100);
  const payments = byID('payments');
- let mode = modes.has(data.mode) ? data.mode : 'split';
- const defaults = {amount: 2400, people: 3, tipPercent: 10, debtAmount: 1500, repaid: 0};
- for (const [key, fallback] of Object.entries(defaults)) {
-  const prop = key === 'debtAmount' ? (mode === 'debt' ? 'amount' : null) : (key === 'amount' && mode === 'debt' ? null : key);
-  byID(key).value = String(data[prop] ?? fallback).replace('.', ',');
+ let mode = modes.has(data.mode) ? data.mode : data.payments ? 'shared' : 'split';
+ for (const key of ['amount', 'people', 'tipPercent']) {
+  byID(key).value = String(data[key] ?? '').replace('.', ',');
  }
- for (const key of ['borrower', 'lender']) byID(key).value = typeof data[key] === 'string' ? data[key] : '';
+ function showTip(open) {
+  byID('tip-row').hidden = !open;
+  byID('add-tip').hidden = open;
+ }
+ showTip(byID('tipPercent').value.trim() !== '');
+ byID('add-tip').addEventListener('click', () => {
+  showTip(true);
+  byID('tipPercent').focus();
+ });
+ byID('remove-tip').addEventListener('click', () => {
+  byID('tipPercent').value = '';
+  showTip(false);
+  calculate();
+ });
  function minor(raw) {
-  const text = raw.trim();
+  const text = raw.trim().replace(/(?<=\d)[ \u00a0\u202f](?=\d)/g, '');
   if (!/^\d{1,8}(?:[,.]\d{1,2})?$/.test(text)) return NaN;
   const [whole, fraction = ''] = text.split(/[,.]/);
   return Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
@@ -97,6 +114,7 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
  function show(label, result, note, lines = []) {
   byID('caption').textContent = label;
   byID('result').textContent = result;
+  byID('result').classList.toggle('long', result.length > 17);
   byID('note').textContent = note;
   byID('detail').replaceChildren(...lines.map(text => {
    const li = document.createElement('li');
@@ -110,20 +128,21 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
  function splitMessage(total, people) {
   const low = Math.floor(total / people);
   const larger = total % people;
-  return larger ? (people - larger) + ' × ' + money(low) + ' + ' + larger + ' × ' + money(low + 1) : 'На человека ' + money(low);
+  return larger ? (people - larger) + ' × ' + money(low) + ' + ' + larger + ' × ' + money(low + 1) : 'По ' + money(low) + ' с человека';
  }
  function calculate() {
   if (mode === 'shared') {
    const entries = [...payments.querySelectorAll('.payment')].map(row => {
     const [name, amount] = row.querySelectorAll('input');
-    return [name.value.trim(), minor(amount.value)];
+    const raw = amount.value.trim();
+    return [name.value.trim() || name.placeholder, raw ? minor(raw) : 0];
    });
    const distinct = new Set(entries.map(([name]) => name.toLocaleLowerCase('ru')));
-   if (entries.length < 2 || entries.some(([name, amount]) => !name || !Number.isFinite(amount)) || distinct.size !== entries.length) {
-    show('Общие покупки', '—', 'Введите разные имена и суммы для двух или более участников.');
-    return;
-   }
+   if (entries.length > 12) return show('Общие траты', '—', 'Не больше 12 участников.');
+   if (distinct.size !== entries.length) return show('Общие траты', '—', 'Имена совпадают. Уточните, кто сколько оплатил.');
+   if (entries.some(([,amount]) => !Number.isFinite(amount))) return show('Общие траты', '—', 'Проверьте суммы оплат.');
    const total = entries.reduce((sum, [,amount]) => sum + amount, 0);
+   if (!total) return show('Общая сумма', money(0), '');
    const amounts = entries.map(([name, amount], index) => ({name, balance: amount - share(total, entries.length, index)}));
    const creditors = amounts.filter(item => item.balance > 0);
    const debtors = amounts.filter(item => item.balance < 0);
@@ -139,58 +158,46 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
      if (creditor.balance === 0) index++;
     }
    }
-   show('Общая сумма', money(total), transfers.length ? splitMessage(total, entries.length) + ' · Переводы ниже' : 'Все уже внесли свою долю.', transfers);
+   show('Общая сумма', money(total), transfers.length ? splitMessage(total, entries.length) : 'Все уже внесли свою долю.', transfers);
    return;
   }
-  if (mode === 'debt') {
-   const total = minor(byID('debtAmount').value);
-   const paid = minor(byID('repaid').value);
-   if (!Number.isFinite(total + paid)) {
-    show('Осталось вернуть', '—', 'Проверьте сумму долга и сколько уже вернули.');
-    return;
-   }
-   if (paid > total) {
-    show('Переплата', money(paid - total), 'Возвращённая сумма превышает исходный долг.');
-    return;
-   }
-   const borrower = byID('borrower').value.trim();
-   const lender = byID('lender').value.trim();
-   const direction = borrower && lender ? borrower + ' → ' + lender + ' · ' : '';
-   show('Осталось вернуть', money(total - paid), paid === total ? 'Долг закрыт.' : direction + 'Вернули ' + money(paid));
-   return;
-  }
-  const total = minor(byID('amount').value);
-  const rawPeople = byID('people').value.trim();
+  const raw = byID('amount').value.trim();
+  const total = minor(raw);
+  const rawPeople = byID('people').value.trim() || '1';
   const people = /^\d+$/.test(rawPeople) ? Number(rawPeople) : NaN;
-  if (!Number.isFinite(total) || !(people >= 1 && people <= 999)) {
-   show('Сумма к оплате', '—', 'Введите сумму с точностью до копейки и число людей от 1 до 999.');
-   return;
-  }
-  if (mode === 'tip') {
-   const rate = minor(byID('tipPercent').value);
-   if (!(rate >= 0 && rate <= 10000)) {
-    show('Чаевые', '—', 'Укажите процент чаевых от 0 до 100.');
-    return;
-   }
-   const tips = Math.floor((total * rate + 5000) / 10000);
-   show('Чаевые', money(tips), 'С чаевыми ' + money(total + tips) + ' · ' + splitMessage(total + tips, people));
-   return;
-  }
-  const last = share(total, people, people - 1);
-  const first = share(total, people, 0);
-  show('Доля на человека', last === first ? money(last) : money(last) + ' – ' + money(first), 'Счёт ' + money(total), last === first ? [] : [splitMessage(total, people)]);
+  if (!raw) return show('Сумма к оплате', '—', '');
+  if (!Number.isFinite(total)) return show('Сумма к оплате', '—', 'Проверьте сумму счёта.');
+  if (!(people >= 1 && people <= 999)) return show('Сумма к оплате', '—', 'От 1 до 999 человек.');
+  const rate = minor(byID('tipPercent').value.trim() || '0');
+  if (!(rate >= 0 && rate <= 10000)) return show('Чаевые', '—', 'Укажите от 0 до 100 %.');
+  const tips = Math.floor((total * rate + 5000) / 10000);
+  const due = total + tips;
+  const last = share(due, people, people - 1);
+  const first = share(due, people, 0);
+  const detail = [];
+  if (people > 1) detail.push('Всего ' + money(due));
+  if (tips) detail.push('Чаевые ' + money(tips));
+  show(people > 1 ? 'С человека' : 'К оплате', last === first ? money(last) : money(last) + ' – ' + money(first),
+       detail.join(' · '), last === first ? [] : [splitMessage(due, people)]);
  }
  function updateRows() {
   const rows = [...payments.querySelectorAll('.payment')];
   rows.forEach((row, i) => {
    const number = i + 1;
-   row.querySelector('.name').setAttribute('aria-label', 'Имя участника ' + number);
+   const name = row.querySelector('.name');
+   name.placeholder = 'Участник ' + number;
+   name.hidden = !showNames;
+   const label = row.querySelector('.participant');
+   label.textContent = name.placeholder;
+   label.hidden = showNames;
+   name.setAttribute('aria-label', 'Имя участника ' + number);
    row.querySelector('.amount').setAttribute('aria-label', 'Сумма оплаты участника ' + number + ', ₽');
    const button = row.querySelector('button');
    button.setAttribute('aria-label', 'Удалить участника ' + number);
    button.disabled = rows.length <= 2;
   });
   byID('add').hidden = rows.length >= 12;
+  byID('add-names').hidden = showNames;
  }
  function addPayment(name = '', amount = '') {
   const row = document.createElement('div');
@@ -200,7 +207,8 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
   person.type = 'text';
   person.maxLength = 60;
   person.value = name;
-  person.placeholder = 'Имя';
+  const label = document.createElement('span');
+  label.className = 'participant';
   const paid = document.createElement('input');
   paid.className = 'amount';
   paid.type = 'text';
@@ -211,26 +219,32 @@ body { --height: 535px; --ground: #edf4ee; --halo: #c9e6d3; --surface: #f9fdf8; 
   remove.type = 'button';
   remove.textContent = '×';
   remove.addEventListener('click', () => {
-   const focus = row.nextElementSibling?.querySelector('input') ?? row.previousElementSibling?.querySelector('input');
+   const focus = row.nextElementSibling?.querySelector('input:not([hidden])') ?? row.previousElementSibling?.querySelector('input:not([hidden])');
    row.remove();
    updateRows();
    calculate();
    focus?.focus();
   });
-  row.append(person, paid, remove);
+  row.append(label, person, paid, remove);
   payments.append(row);
-  return person;
+  return showNames ? person : paid;
  }
- const initial = typeof data.payments === 'string' ? data.payments.split(/\r?\n/).slice(0, 12).flatMap(line => {
+ const initial = typeof data.payments === 'string' ? data.payments.split(/\r?\n/).filter(line => line.trim()).map(line => {
   const split = line.indexOf(':');
-  return split > 0 ? [[line.slice(0, split).trim(), line.slice(split + 1).trim()]] : [];
+  if (split < 0) return ['', line.trim()];
+  return [line.slice(0, split).trim(), line.slice(split + 1).trim()];
  }) : [];
- if (!initial.length) initial.push(['Аня', '1800'], ['Игорь', '600'], ['Оля', '0']);
+ let showNames = initial.some(([name]) => name);
+ byID('add-names').addEventListener('click', () => {
+  showNames = true;
+  updateRows();
+  payments.querySelector('.name').focus();
+ });
  while (initial.length < 2) initial.push(['', '']);
  for (const [name, amount] of initial) addPayment(name, amount);
  updateRows();
  byID('add').addEventListener('click', () => {
-  const input = addPayment('', '0');
+  const input = addPayment();
   updateRows();
   calculate();
   input.focus();

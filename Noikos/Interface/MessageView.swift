@@ -60,7 +60,7 @@ struct AttachmentButton: View {
     private var summary: String {
         if failed { return "Фото недоступно" }
         guard item.hasPhoto else { return item.summary }
-        if localQR { return "Фото · QR на iPhone" }
+        if localQR || item.qrOnly == true { return "Фото · QR на iPhone" }
         if vision { return "Фото · В модель" }
         if needsProjector { return "Фото · Нужен модуль зрения" }
         return item.usedOCR ? item.summary : "Фото · OCR на iPhone"

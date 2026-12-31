@@ -380,8 +380,8 @@ final class ToolRecoveryTests: XCTestCase {
         ])
         _ = try await submit("Найди справку", group: .web, makeHub: { _, _ in hub }, engine: switchingEngine)
         let switchedRequests = await switchingEngine.requests
-        XCTAssertFalse(try XCTUnwrap(switchedRequests.last).tools.contains("web_search"))
-        XCTAssertTrue(switchedRequests.last?.results.first?.contains("Поисковая система изменилась") == true)
+        XCTAssertTrue(try XCTUnwrap(switchedRequests.last).tools.contains("web_search"))
+        XCTAssertTrue(switchedRequests.last?.results.first?.contains("Noikos Search") == true)
         hub.webSearchProvider = .noikos
         let missing = "https://example.org/missing"
         do {
@@ -514,16 +514,16 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(requests.last?.results.contains { $0.contains("Для показа вызови") } == true)
     }
 
-    @MainActor func testUnfinishedCardExpiresOnOtherTopicOrDisable() async throws {
+    @MainActor func testUnfinishedCardExpiresOnOtherTopicDespiteDefaultChange() async throws {
         for disable in [false, true] {
             let engine = ToolRecoveryFixture([
-                .call("activate_skill", ["name": "Рандомайзер"]), .text("Сколько кубиков?"),
+                .call("activate_skill", ["name": "Рандомайзер"]), .text("Сколько чисел?"),
                 .text("Четыре."), .text("Пять.")
             ])
-            let chat = try await submit("Бросим кубики?", followUps: ["Дважды два?", "А плюс один?"],
+            let chat = try await submit("Выберем числа?", followUps: ["Дважды два?", "А плюс один?"],
                                         disableAfterFirst: disable ? "randomizer" : nil, engine: engine)
             let requests = await engine.requests
-            XCTAssertEqual(requests.dropFirst(2).first?.tools.contains("render_randomizer"), !disable)
+            XCTAssertTrue(requests.dropFirst(2).first?.tools.contains("render_randomizer") == true)
             XCTAssertFalse(requests.last?.tools.contains("render_randomizer") == true)
             XCTAssertFalse(requests.last?.results.contains { $0.contains("Для показа вызови") } == true)
             XCTAssertTrue(chat.items.flatMap(\.artifacts).isEmpty)
@@ -605,12 +605,12 @@ final class ToolRecoveryTests: XCTestCase {
 
     @MainActor func testDiscoverActivateRenderAndContinue() async throws {
         let engine = ToolRecoveryFixture([
-            .call("list_skills", ["query": "кубики"]),
+            .call("list_skills", ["query": "числа"]),
             .call("activate_skill", ["name": "Рандомайзер"]),
-            .call("render_randomizer", ["mode": "dice", "count": 2]),
+            .call("render_randomizer", ["mode": "numbers", "count": 2]),
             .text("Готово."), .text("Два.")
         ])
-        let chat = try await submit("Выбери кубики", followUps: ["Сколько их?"], engine: engine)
+        let chat = try await submit("Выбери числа", followUps: ["Сколько их?"], engine: engine)
         let requests = await engine.requests
         XCTAssertTrue(requests.first?.tools.contains("list_skills") == true)
         XCTAssertFalse(requests.first?.tools.contains("render_randomizer") == true)
@@ -628,6 +628,23 @@ final class ToolRecoveryTests: XCTestCase {
         let requests = await engine.requests
         XCTAssertEqual(requests.first?.tools, ["render_qr"])
         XCTAssertEqual(chat.items.last?.artifacts.first?.qr?.kind, .scan)
+    }
+
+    @MainActor func testQRPhotoUsesTheDesignatedAttachmentWithoutSendingItToTheModel() async throws {
+        let photo = Attachment(name: "private.jpg", text: "PRIVATE-OCR", jpeg: Data("QR-PHOTO".utf8))
+        let engine = ToolRecoveryFixture([.call("render_qr", ["kind": "scan"]), .text("Готово.")])
+        let chat = try await submit("Прочитай код", configure: { $0.addQRPhoto(photo) }, engine: engine)
+        var sent = try XCTUnwrap(chat.items.first)
+        XCTAssertEqual(sent.qrAttachment?.id, photo.id)
+        XCTAssertTrue(sent.modelAttachments.isEmpty)
+        XCTAssertEqual(chat.items.last?.artifacts.first?.qr?.kind, .scan)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.first?.tools, ["render_qr"])
+        XCTAssertFalse(requests.flatMap(\.messages).contains { $0.contains("PRIVATE-OCR") })
+        let other = Attachment(name: "normal.jpg", text: "VISIBLE", jpeg: Data([1, 2]))
+        sent.attachments.insert(other, at: 0)
+        XCTAssertEqual(sent.qrAttachment?.id, photo.id)
+        XCTAssertEqual(sent.turn(vision: true).images, [try XCTUnwrap(other.jpeg)])
     }
 
     @MainActor func testReturnQRToDraftKeepsPhotoOutOfBothRemoteAPIs() async throws {
@@ -942,7 +959,7 @@ final class ToolRecoveryTests: XCTestCase {
             XCTAssertTrue(requests[0].messages[0].contains("Рассказывай о себе только по прямому вопросу."))
             XCTAssertFalse(requests[0].messages[0].contains("локально на устройстве"))
             XCTAssertFalse(requests[0].messages[0].contains("Test"))
-            XCTAssertTrue(requests[0].messages[0].contains("Погода"))
+            XCTAssertFalse(requests[0].messages[0].contains("Возможности чата"))
             XCTAssertFalse(requests[0].messages[0].contains("вызови weather"))
             XCTAssertTrue(requests[0].tools.contains("weather"))
             XCTAssertTrue(requests[0].tools.contains("fact_search"))
@@ -1524,7 +1541,7 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertFalse(replay.contains("подключённой папке"))
     }
 
-    @MainActor func testEditedRoleReachesRetryAndContinuationButOnlyIDIsSaved() async throws {
+    @MainActor func testFrozenRoleReachesRetryAndContinuationAndIsSavedOnce() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = ChatStore(directory: folder)
@@ -1567,7 +1584,8 @@ final class ToolRecoveryTests: XCTestCase {
         for file in files where file.pathExtension == "plist" {
             let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil)
             let text = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            XCTAssertFalse(String(decoding: text, as: UTF8.self).contains(marker), file.lastPathComponent)
+            let occurrences = String(decoding: text, as: UTF8.self).components(separatedBy: marker).count - 1
+            XCTAssertEqual(occurrences, file.lastPathComponent.hasPrefix("Index") ? 1 : 0, file.lastPathComponent)
         }
     }
 
@@ -1872,9 +1890,8 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(chat.items[1].artifacts.first?.title, "Погода")
         XCTAssertEqual(chat.items[3].artifacts.first?.title, "График")
         XCTAssertEqual(chat.items[3].sources.first?.url, source)
-        XCTAssertTrue(chat.items[5].artifacts.isEmpty)
+        XCTAssertEqual(chat.items[5].artifacts.first?.title, "График")
         XCTAssertTrue(chat.items[5].activities.first?.result.contains("97.1") == true)
-        XCTAssertTrue(chat.items[5].activities.first?.result.contains("недоступна") == true)
     }
 
     @MainActor func testSkillCombinesPrivateLookupApprovedMCPAndAutomaticCardForOneTurn() async throws {
@@ -1924,6 +1941,10 @@ final class ToolRecoveryTests: XCTestCase {
                 XCTAssertFalse(chat.isSkillAvailable("meeting"))
                 chat.hub.setApproval(true, for: server)
                 XCTAssertTrue(chat.isSkillAvailable("meeting"))
+                chat.skills.setEnabled(false, for: "meeting")
+                XCTAssertFalse(chat.isSkillAvailable("meeting"))
+                XCTAssertTrue(chat.hub.registeredSkillServers.contains(server))
+                chat.skills.setEnabled(true, for: "meeting")
             }, engine: engine)
         let requests = await engine.requests
         XCTAssertEqual(calls, 1)

@@ -109,7 +109,7 @@ xcodebuild test -project Noikos.xcodeproj -scheme Noikos -configuration Debug \
 | Автосжатие истории | LFM3-VL с модулем зрения |
 | Загрузка адаптера Studio | LFM3-VL и адаптер для этих весов в `Library/Caches/StudioCheck.gguf` |
 | Изображение или восстановление после переполнения контекста | Gemma 4 LiteRT |
-| Импорт, поиск и викторина Kiwix | Копия `.build/kiwix-smoke/climate.zim` в `Library/Caches/climate.zim` |
+| Импорт и поиск Kiwix | Копия `.build/kiwix-smoke/climate.zim` в `Library/Caches/climate.zim` |
 
 Для Kiwix подходит и симулятор. Сначала установите приложение обычным прогоном и подготовьте тестовые архивы командой `Scripts/kiwix-smoke.sh`. На запущенном симуляторе скопируйте архив в контейнер тестовой установки. Подставьте её Bundle ID и идентификатор симулятора.
 
@@ -118,7 +118,7 @@ data=$(xcrun simctl get_app_container "$SIMULATOR_ID" "$BUNDLE_ID" data) &&
   cp .build/kiwix-smoke/climate.zim "$data/Library/Caches/climate.zim"
 ```
 
-В команде `xcodebuild` укажите `-destination "platform=iOS Simulator,id=$SIMULATOR_ID"` и `-only-testing:NoikosTests/IntegrationTests/testKiwixImportSearchAndQuiz`.
+В команде `xcodebuild` укажите `-destination "platform=iOS Simulator,id=$SIMULATOR_ID"` и `-only-testing:NoikosTests/IntegrationTests/testKiwixImportAndSearch`.
 
 ### Дополнительные проверки на Mac
 

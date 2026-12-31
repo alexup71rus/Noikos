@@ -1,65 +1,54 @@
+<meta name="noikos-diagram" content="1">
 <style>
 :root {
   color-scheme: light dark;
-  --bg: #edf5f2; --paper: #f9fdfb; --text: #122f29; --muted: #516e65; --line: #c3d8d0;
-  --header: #15483d; --headtext: #f7fff9; --headsub: #a7e5cd;
-  --accent: #136653; --dot: #b9d1c7; --edge: #4a7569; --node: #f8fffb;
-  --root: #d3eee3; --decision: #fff0c8; --decision-line: #9c7435;
+  --bg: #edf4f5; --paper: #f7fbfb; --text: #17383d; --muted: #4b6269; --line: #63878c38;
+  --halo: #d8eeea; --track: #315d6c1a; --action: #1d5e66; --action-ink: #fff;
+  --accent: #28616b; --dot: #b7cfd2; --edge: #527a82; --node: #faffff;
+  --root: #d4efeb; --decision: #faf0cc; --decision-line: #9c7435;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #132521; --paper: #192e28; --text: #e6f7ee; --muted: #b1cec2; --line: #3a5a4f;
-    --header: #153f35; --headtext: #f4fff8; --headsub: #a9dec6;
-    --accent: #98e3c7; --dot: #39574d; --edge: #8dbbaa; --node: #203b33;
-    --root: #275044; --decision: #4b3b22; --decision-line: #d2ae6c;
+    --bg: #1d2b33; --paper: #21323a; --text: #eaf5fa; --muted: #b7cfd6; --line: #c9eff839;
+    --halo: #304c57; --track: #d0f0ff1c; --action: #b0e1e4; --action-ink: #173039;
+    --accent: #a5dbdf; --dot: #45606b; --edge: #9bc0c8; --node: #2a424c;
+    --root: #30565d; --decision: #514531; --decision-line: #e0bd79;
   }
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.35 -apple-system, system-ui, sans-serif; }
-article { height: 100vh; display: flex; flex-direction: column; }
-header { color: var(--headtext); background: linear-gradient(118deg, var(--header) 45%, #246954); padding: 14px; }
-.header-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-header p { color: var(--headsub); font-size: 11px; font-weight: 720; letter-spacing: .07em; text-transform: uppercase; margin: 0 0 4px; }
-header h1 {
-  margin: 0; font-size: 22px; line-height: 1.12; letter-spacing: -.025em; overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
-}
-button, input, select, textarea { font: inherit; }
-button { color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, #viewport:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: -2px;
-}
-.tool {
-  min-height: 44px; min-width: 44px; padding: 7px 10px; white-space: nowrap;
-  font-weight: 720; border: 1px solid var(--line); background: var(--paper); border-radius: 10px;
-}
-header .tool { background: #ffffff19; border-color: #ffffff50; color: var(--headtext); }
-header .tool:focus-visible { outline-color: var(--headsub); }
-#viewport {
-  flex: 1; min-height: 0; position: relative; overflow: hidden; touch-action: none; user-select: none;
-  background: radial-gradient(circle, var(--dot) 0.8px, transparent 1px) 0 0 / 14px 14px;
-}
-#viewport svg { position: absolute; width: 100%; height: 100%; display: block; cursor: grab; }
-#viewport svg:active { cursor: grabbing; }
-aside { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); background: var(--paper); }
-aside .tools { display: flex; gap: 4px; }
-aside .tool { padding-inline: 8px; background: var(--bg); }
-aside .zoom { font-size: 22px; padding-block: 0; }
-#legend { margin: 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-#editor { padding: 9px 13px 15px; flex: 1; overflow: auto; min-height: 0; }
-#editor[hidden], #viewport[hidden], aside[hidden] { display: none; }
-#editor label { display: grid; gap: 3px; font-weight: 700; }
-.editor-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; }
-#editor input, #editor select, #editor textarea {
-  width: 100%; min-width: 0; font-size: 16px; padding: 7px;
-  min-height: 42px; color: var(--text); background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
-}
-#editor textarea { resize: none; height: 154px; font-family: ui-monospace, monospace; line-height: 1.4; white-space: pre; }
-#editor p { margin: 7px 0; color: var(--muted); font-size: 12px; }
-#editor .syntax { overflow-wrap: anywhere; }
-#editor .editor-actions { display: flex; gap: 6px; margin-bottom: 6px; }
-#apply { flex: 1; border-color: var(--accent); color: var(--accent); }
-#editor #error { color: var(--text); font-weight: 750; margin: 0 0 6px; }
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif }
+article { height: 100dvh; display: flex; flex-direction: column; padding: 13px 13px 8px; background: radial-gradient(ellipse at 90% 0, var(--halo), transparent 70%) }
+header { padding: 0 2px 10px }
+.header-row { display: flex; justify-content: space-between; align-items: center; gap: 7px }
+header p { color: var(--muted); font-size: 12px; margin: 3px 0 0 }
+header h1 { margin: 0; font-size: 21px; line-height: 1.13; letter-spacing: -.025em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+button, input, select, textarea { font: inherit }
+button { color: inherit; cursor: pointer; touch-action: manipulation }
+:is(button, input, select, textarea, #viewport):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+.tool { min-width: 44px; min-height: 44px; border: 0; border-radius: 12px; background: var(--track); color: var(--accent); padding: 6px 10px; white-space: nowrap; font-weight: 670 }
+.tool:disabled { opacity: .35; cursor: default }
+#edit { display: grid; place-items: center }
+#edit svg { width: 19px; height: 19px; pointer-events: none }
+#viewport { flex: 1; min-height: 0; position: relative; overflow: hidden; touch-action: pan-y; user-select: none; border-radius: 17px; background: radial-gradient(circle, var(--dot) .8px, transparent 1px) 0 0 / 16px 16px var(--paper) }
+#viewport.can-pan-vertically { touch-action: none }
+#viewport svg { position: absolute; width: 100%; height: 100%; display: block; cursor: grab }
+#viewport svg:active { cursor: grabbing }
+aside { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 4px 0 0 3px }
+aside .tools { display: flex; gap: 3px }
+aside .zoom { font-size: 20px; padding-block: 0; background: transparent }
+#legend { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums }
+#editor { display: flex; flex-direction: column; gap: 8px; flex: 1; overflow: auto; min-height: 0; width: 100%; max-width: 700px; margin: 0 auto; padding: 2px 1px 3px; overscroll-behavior-y: contain }
+#add-title { align-self: end; padding-inline: 0; background: transparent; text-align: left; font-size: 13px }
+#editor label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 660 }
+.editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px }
+#editor input, #editor select, #editor textarea { width: 100%; min-width: 0; font-size: 16px; padding: 7px 8px; min-height: 44px; color: var(--text); background: var(--paper); border: 1px solid var(--line); border-radius: 10px }
+#source-label { min-height: 125px; flex: 1; grid-template-rows: auto minmax(100px, 1fr) }
+#editor textarea { resize: none; height: 100%; font-family: ui-monospace, monospace; line-height: 1.4; white-space: pre }
+#editor p { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere }
+#editor .editor-actions { display: flex; gap: 6px }
+#apply { flex: 1; color: var(--action-ink); background: var(--action) }
+#editor #error { color: var(--text); font-weight: 690 }
 .node rect { fill: var(--node); stroke: var(--edge); stroke-width: 1.3; }
 .node.root rect { fill: var(--root); stroke: var(--accent); stroke-width: 2; }
 .node.decision rect { fill: var(--decision); stroke: var(--decision-line); stroke-width: 2; }
@@ -76,11 +65,13 @@ aside .zoom { font-size: 22px; padding-block: 0; }
 <article>
   <header>
     <div class="header-row">
-      <div><p id="diagram-kind"></p><h1 id="diagram-title"></h1></div>
-      <button type="button" class="tool" id="edit">Править</button>
+      <div><h1 id="diagram-title"></h1><p id="diagram-kind"></p></div>
+      <button type="button" class="tool" id="edit" aria-label="Редактировать диаграмму" title="Редактировать диаграмму">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l5-.8L20 8l-4-4L5 15zM13 7l4 4"/></svg>
+      </button>
     </div>
   </header>
-  <div id="viewport" tabindex="0" role="region" aria-label="Полотно диаграммы. Для перемещения используйте стрелки, для масштаба — плюс и минус.">
+  <div id="viewport" tabindex="0" role="region" aria-label="Полотно диаграммы. Стрелки перемещают схему, плюс и минус меняют масштаб, ноль вписывает схему.">
     <svg id="diagram" role="img"></svg>
     <div id="empty" hidden></div>
   </div>
@@ -99,11 +90,12 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     </div>
     <p id="error" role="alert" hidden></p>
     <div class="editor-fields">
+      <button type="button" class="tool" id="add-title" aria-controls="edit-title">+ Заголовок</button>
       <label>Заголовок<input id="edit-title" maxlength="64"></label>
       <label>Тип<select id="edit-kind"></select></label>
     </div>
-    <p id="syntax" class="syntax">Узел: <code>id: Название</code> · Связь: <code>id → id</code> (введите <code>-&gt;</code>) · Решение: <code>id?: Вопрос</code></p>
-    <label>Узлы и связи<textarea id="edit-source" maxlength="5000" aria-describedby="syntax" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></label>
+    <p id="syntax" class="syntax">Узел <code>id: Название</code> · Стрелка <code>id -&gt; id</code> · Решение <code>id?: Вопрос</code></p>
+    <label id="source-label">Узлы и связи<textarea id="edit-source" maxlength="5000" aria-describedby="syntax" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></label>
   </form>
 </article>
 <script>
@@ -118,8 +110,10 @@ aside .zoom { font-size: 22px; padding-block: 0; }
   let heading = typeof data.title === 'string' ? data.title.trim() : '';
   let kind = Object.hasOwn(kinds, data.kind) ? data.kind : 'flow';
   let source = typeof data.diagram === 'string' ? data.diagram : (data.title || data.kind ? '' : sample);
-  let transform, bounds, box, graphGroup, fitMode = true;
+  let bounds, box, graphGroup, fitMode = true;
   let pan = { x: 0, y: 0, scale: 1 };
+  let priorSize, safariGesture, hoverPoint;
+  const maxScale = 3;
   const points = new Map();
   const canvas = document.createElement('canvas').getContext('2d');
   for (const [value, label] of Object.entries(kinds)) kindField.add(new Option(label, value));
@@ -339,7 +333,10 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     title.textContent = heading || (source === sample ? 'От идеи к запуску' : 'Диаграмма');
     title.title = title.textContent;
     svg.replaceChildren();
+    graphGroup = null;
+    viewport.classList.remove('can-pan-vertically');
     byID('legend').textContent = '';
+    for (const id of ['minus', 'plus', 'fit']) byID(id).disabled = true;
     box = null;
     const description = shape('desc', {}, svg);
     svg.setAttribute('aria-label', title.textContent);
@@ -354,7 +351,7 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     const { nodes, links } = parsed;
     empty.hidden = nodes.length > 0;
     if (!nodes.length) {
-      empty.textContent = 'Нажмите «Править», чтобы добавить узлы и связи.';
+      empty.textContent = 'Откройте редактор, чтобы добавить узлы и связи.';
       return;
     }
     description.textContent = nodes.map(node => node.label).join(', ') + '. ' +
@@ -399,30 +396,81 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     fit();
   }
 
-  function applyPan() {
-    if (!graphGroup || !box) return;
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const size = () => ({ w: viewport.clientWidth, h: viewport.clientHeight });
+  const center = ({ w, h }) => ({ x: w / 2, y: h / 2 });
+  const margin = length => Math.min(12, length / 8);
+  const nativeZoom = () => window.noikosNativeZoom === true;
+
+  function active() {
+    return !!box && !viewport.hidden && viewport.clientWidth > 0 && viewport.clientHeight > 0;
+  }
+
+  function fitScale({ w, h }) {
+    return Math.min(1.25, (w - 2 * margin(w)) / (box.maxX - box.minX),
+      (h - 2 * margin(h)) / (box.maxY - box.minY));
+  }
+
+  const minScale = view => fitScale(view) / 2;
+
+  function constrainAxis(translation, start, end, length) {
+    // When the graph fits, keep it inside the canvas. When it overflows,
+    // let either edge reach the margin without letting the graph drift away.
+    const near = margin(length) - start * pan.scale;
+    const far = length - margin(length) - end * pan.scale;
+    return clamp(translation, Math.min(near, far), Math.max(near, far));
+  }
+
+  function applyPan(view = size()) {
+    pan.x = constrainAxis(pan.x, box.minX, box.maxX, view.w);
+    pan.y = constrainAxis(pan.y, box.minY, box.maxY, view.h);
+    priorSize = view;
+    // WebKit can suspend animation frames in a detached or recycled card.
+    // Commit the transform now, leaving WebKit to coalesce paints.
     graphGroup.setAttribute('transform', 'translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.scale + ')');
     byID('legend').textContent = Math.round(pan.scale * 100) + ' %';
+    byID('minus').disabled = pan.scale <= minScale(priorSize) + 1e-6;
+    byID('plus').disabled = pan.scale >= maxScale - 1e-6;
+    byID('fit').disabled = false;
+    const belowFitHeight = (box.maxY - box.minY) * pan.scale <= priorSize.h - 2 * margin(priorSize.h) + 1e-6;
+    viewport.classList.toggle('can-pan-vertically', !belowFitHeight);
   }
 
   function fit() {
-    if (!box || !viewport.clientWidth || !viewport.clientHeight) return;
-    const { minX, minY, maxX, maxY } = box;
-    const w = viewport.clientWidth, h = viewport.clientHeight;
-    const scale = Math.min(1.15, (w - 24) / (maxX - minX), (h - 24) / (maxY - minY));
-    pan = { x: (w - (maxX + minX) * scale) / 2, y: (h - (maxY + minY) * scale) / 2, scale };
+    if (!active()) return false;
+    const view = size(), scale = fitScale(view);
+    pan = { x: (view.w - (box.maxX + box.minX) * scale) / 2,
+      y: (view.h - (box.maxY + box.minY) * scale) / 2, scale };
     fitMode = true;
-    applyPan();
+    applyPan(view);
+    return true;
   }
 
-  function zoom(multiplier, x = viewport.clientWidth / 2, y = viewport.clientHeight / 2) {
-    if (!box) return;
-    const next = Math.max(.02, Math.min(3, pan.scale * multiplier));
-    const ratio = next / pan.scale;
-    pan = { x: x - (x - pan.x) * ratio, y: y - (y - pan.y) * ratio, scale: next };
-    fitMode = false;
-    applyPan();
+  function move(multiplier, anchor, nextAnchor = anchor) {
+    if (!active() || !Number.isFinite(multiplier) || multiplier <= 0) return false;
+    const view = size();
+    const previous = pan;
+    const scale = clamp(previous.scale * multiplier, minScale(view), maxScale);
+    const ratio = scale / previous.scale;
+    pan = { x: nextAnchor.x - (anchor.x - previous.x) * ratio,
+      y: nextAnchor.y - (anchor.y - previous.y) * ratio, scale };
+    applyPan(view);
+    if (pan.x !== previous.x || pan.y !== previous.y || pan.scale !== previous.scale) fitMode = false;
+    return true;
   }
+
+  function zoom(multiplier) {
+    return move(multiplier, center(size()));
+  }
+
+  window.noikosDiagramZoom = (factor, xFraction, yFraction) => {
+    if (!active()) return false;
+    if (factor === 0) return fit();
+    const rect = viewport.getBoundingClientRect();
+    const x = Number.isFinite(xFraction) ? clamp(xFraction * window.innerWidth - rect.left, 0, rect.width) : rect.width / 2;
+    const y = Number.isFinite(yFraction) ? clamp(yFraction * window.innerHeight - rect.top, 0, rect.height) : rect.height / 2;
+    return move(factor, { x, y });
+  };
 
   function gesture() {
     const [a, b] = Array.from(points.values());
@@ -434,40 +482,84 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
+  function withinCanvas(point) {
+    const view = size();
+    return point.x >= 0 && point.x <= view.w && point.y >= 0 && point.y <= view.h;
+  }
+
   viewport.addEventListener('pointerdown', event => {
-    if (!box || points.size >= 2 || event.button !== 0) return;
+    if (!active() || points.size >= 2 || event.button !== 0) return;
     viewport.setPointerCapture(event.pointerId);
     points.set(event.pointerId, localPoint(event));
-    transform = gesture();
   });
   viewport.addEventListener('pointermove', event => {
+    const point = localPoint(event);
+    if (event.pointerType === 'mouse') hoverPoint = point;
     if (!points.has(event.pointerId)) return;
-    points.set(event.pointerId, localPoint(event));
+    const prior = gesture();
+    points.set(event.pointerId, point);
     const next = gesture();
-    if (transform.distance && next.distance) zoom(next.distance / transform.distance, transform.x, transform.y);
-    pan.x += next.x - transform.x;
-    pan.y += next.y - transform.y;
-    transform = next;
-    fitMode = false;
-    applyPan();
+    if (points.size === 2) {
+      if (!nativeZoom() && prior.distance > 1 && next.distance > 1) move(next.distance / prior.distance, prior, next);
+    } else if (!safariGesture) {
+      move(1, prior, next);
+    }
   });
+  viewport.addEventListener('pointerleave', () => { hoverPoint = null; });
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    viewport.addEventListener(name, event => {
-      points.delete(event.pointerId);
-      transform = gesture();
-    });
+    viewport.addEventListener(name, event => { points.delete(event.pointerId); });
   }
-  viewport.addEventListener('keydown', event => {
-    if (event.key === '+' || event.key === '=') zoom(1.25);
-    else if (event.key === '-') zoom(.8);
-    else if (event.key === '0') fit();
+
+  function safariPoint(event) {
+    const point = localPoint(event);
+    if (withinCanvas(point)) return point;
+    return hoverPoint || center(size());
+  }
+
+  // Safari sends GestureEvents for trackpad pinches. For touchscreens that
+  // produce both event streams, let the two PointerEvents supply the motion.
+  document.addEventListener('gesturestart', event => {
+    if (nativeZoom() || !active() ||
+        !(viewport.contains(event.target) || withinCanvas(localPoint(event)))) return;
+    event.preventDefault();
+    safariGesture = { scale: event.scale || 1, point: safariPoint(event) };
+  }, { passive: false });
+  document.addEventListener('gesturechange', event => {
+    if (nativeZoom() || !safariGesture || !active() || !(event.scale > 0)) return;
+    event.preventDefault();
+    const point = safariPoint(event);
+    if (points.size < 2) move(event.scale / safariGesture.scale, safariGesture.point, point);
+    safariGesture = { scale: event.scale, point };
+  }, { passive: false });
+  document.addEventListener('gestureend', event => {
+    if (safariGesture && !nativeZoom()) event.preventDefault();
+    safariGesture = null;
+  }, { passive: false });
+
+  viewport.addEventListener('wheel', event => {
+    if ((!event.ctrlKey && !event.metaKey) || !event.deltaY || !active()) return;
+    event.preventDefault();
+    if (safariGesture || (!nativeZoom() && points.size === 2)) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
+    const delta = clamp(event.deltaY * unit, -200, 200);
+    move(Math.exp(-delta * .0035), localPoint(event));
+  }, { passive: false });
+
+  document.addEventListener('keydown', event => {
+    const target = event.target instanceof Element ? event.target : document.activeElement;
+    if (!active() || event.defaultPrevented || event.isComposing || event.altKey || target?.isContentEditable ||
+        target?.closest('input, textarea, select')) return;
+    const modified = event.metaKey || event.ctrlKey;
+    if (!modified && !viewport.contains(target)) return;
+    if (event.key === '+' || event.key === '=' || (modified && event.code === 'Equal')) zoom(1.25);
+    else if (event.key === '-' || (modified && event.code === 'Minus')) zoom(.8);
+    else if (event.key === '0' || (modified && event.code === 'Digit0')) fit();
     else {
-      const movement = { ArrowLeft: [28, 0], ArrowRight: [-28, 0], ArrowUp: [0, 28], ArrowDown: [0, -28] }[event.key];
-      if (!movement) return;
-      pan.x += movement[0];
-      pan.y += movement[1];
-      fitMode = false;
-      applyPan();
+      if (modified) return;
+      const step = { ArrowLeft: [28, 0], ArrowRight: [-28, 0], ArrowUp: [0, 28], ArrowDown: [0, -28] }[event.key];
+      if (!step) return;
+      const point = center(size());
+      move(1, point, { x: point.x + step[0], y: point.y + step[1] });
     }
     event.preventDefault();
   });
@@ -481,16 +573,28 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     byID('dock').hidden = open;
     byID('edit').hidden = open;
     if (open) {
+      points.clear();
+      safariGesture = null;
+      hoverPoint = null;
       byID('edit-title').value = heading;
+      showTitleField(!!heading);
       kindField.value = kind;
       sourceField.value = source;
       byID('error').hidden = true;
-      byID('apply').focus();
+      sourceField.focus({preventScroll:true});
     } else {
       byID('edit').focus();
     }
   }
 
+  function showTitleField(visible) {
+    byID('add-title').hidden = visible;
+    byID('edit-title').parentElement.hidden = !visible;
+  }
+  byID('add-title').addEventListener('click', () => {
+    showTitleField(true);
+    byID('edit-title').focus();
+  });
   byID('edit').addEventListener('click', () => edit(true));
   byID('cancel').addEventListener('click', () => edit(false));
   editor.addEventListener('submit', event => {
@@ -509,7 +613,11 @@ aside .zoom { font-size: 22px; padding-block: 0; }
     edit(false);
     draw();
   });
-  new ResizeObserver(() => { if (fitMode) fit(); }).observe(viewport);
+  new ResizeObserver(() => {
+    if (!active()) return;
+    if (fitMode || !priorSize) fit();
+    else move(1, center(priorSize), center(size()));
+  }).observe(viewport);
   draw();
 })();
 </script>

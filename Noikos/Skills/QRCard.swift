@@ -61,6 +61,8 @@ enum QRCodec {
 }
 
 struct QRCard: View {
+    private enum ContactField { case phone, email }
+
     private let photo: Attachment?
     @State private var mode: QRSeed.Kind
     @State private var fields: [QRSeed.Kind: String]
@@ -68,6 +70,9 @@ struct QRCard: View {
     @State private var open = false
     @State private var phone = ""
     @State private var email = ""
+    @State private var showsPhone = false
+    @State private var showsEmail = false
+    @FocusState private var contactFocus: ContactField?
     @State private var image: UIImage?
     @State private var picked: PhotosPickerItem?
     @State private var camera = false
@@ -90,7 +95,9 @@ struct QRCard: View {
         switch mode {
         case .wifi:
             return open || !password.isEmpty ? QRCodec.wifi(name: input, password: password, open: open) : ""
-        case .contact: return QRCodec.contact(name: value, phone: phone, email: email)
+        case .contact:
+            return QRCodec.contact(name: value, phone: phone.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   email: email.trimmingCharacters(in: .whitespacesAndNewlines))
         case .text: return input
         case .url:
             let url = value.contains("://") ? value : "https://" + value
@@ -128,6 +135,10 @@ struct QRCard: View {
                                    startPoint: .topLeading, endPoint: .bottomTrailing))
         .buttonStyle(.borderless)
         .textFieldStyle(.roundedBorder)
+        .onChange(of: mode) { _, _ in
+            showsPhone = false
+            showsEmail = false
+        }
         .task(id: payload) {
             let text = payload
             image = nil
@@ -177,10 +188,7 @@ struct QRCard: View {
                     }
                 case .contact:
                     TextField("Имя", text: field(.contact))
-                    HStack {
-                        TextField("Телефон", text: $phone).keyboardType(.phonePad)
-                        TextField("Почта", text: $email).keyboardType(.emailAddress).textInputAutocapitalization(.never)
-                    }
+                    contactFields
                 case .scan: EmptyView()
                 }
             }
@@ -190,23 +198,75 @@ struct QRCard: View {
             } else if let image {
                 let code = Image(uiImage: image)
                 code.interpolation(.none).resizable().scaledToFit().frame(width: 166, height: 166)
-                    .clipShape(.rect(cornerRadius: 10)).accessibilityLabel("Готовый QR-код")
+                    .padding(5).background(.white, in: .rect(cornerRadius: 16))
+                    .shadow(color: .indigo.opacity(0.12), radius: 8, y: 4)
+                    .accessibilityLabel("Готовый QR-код")
                 ShareLink(item: code, preview: SharePreview("QR-код", image: code)) {
                     Label("Поделиться", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
                 }.buttonStyle(.borderedProminent)
             } else {
-                Image(systemName: "qrcode").font(.system(size: 78)).foregroundStyle(.secondary.opacity(0.45)).padding(.top, 18)
-                Text("Заполните поля, и здесь появится код").font(.subheadline).foregroundStyle(.secondary)
+                symbol("qrcode")
+                if mode == .url, payload.isEmpty, !(fields[.url] ?? "").isEmpty {
+                    Text("Проверьте адрес сайта.").font(.footnote).foregroundStyle(.secondary)
+                }
             }
             Text("Данные из полей остаются на iPhone.").font(.caption).foregroundStyle(.secondary)
         }.padding(.horizontal, 1)
     }
 
+    @ViewBuilder private var contactFields: some View {
+        let phoneVisible = showsPhone || !phone.isEmpty
+        let emailVisible = showsEmail || !email.isEmpty
+        if phoneVisible {
+            TextField("Телефон", text: $phone)
+                .keyboardType(.phonePad).textContentType(.telephoneNumber)
+                .focused($contactFocus, equals: .phone)
+        }
+        if emailVisible {
+            TextField("Почта", text: $email)
+                .keyboardType(.emailAddress).textContentType(.emailAddress).textInputAutocapitalization(.never)
+                .focused($contactFocus, equals: .email)
+        }
+        if !phoneVisible || !emailVisible {
+            HStack(spacing: 14) {
+                if !phoneVisible {
+                    Button {
+                        showsPhone = true
+                        contactFocus = .phone
+                    } label: {
+                        Label("Телефон", systemImage: "plus")
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Добавить телефон")
+                }
+                if !emailVisible {
+                    Button {
+                        showsEmail = true
+                        contactFocus = .email
+                    } label: {
+                        Label("Почта", systemImage: "plus")
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Добавить почту")
+                }
+            }
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 68, weight: .light))
+            .foregroundStyle(LinearGradient(colors: [.indigo, .teal], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .frame(width: 128, height: 128)
+            .background(.background.opacity(0.6), in: .rect(cornerRadius: 24))
+            .padding(.vertical, 12).accessibilityHidden(true)
+    }
+
     private var scanner: some View {
         VStack(spacing: 12) {
             if results.isEmpty {
-                Image(systemName: "qrcode.viewfinder").font(.system(size: 68)).foregroundStyle(.indigo).padding(.top, 20)
-                Text("Выберите снимок с QR-кодом").font(.headline)
+                symbol("qrcode.viewfinder")
             }
             HStack {
                 PhotosPicker(selection: $picked, matching: .images) { Label("Фото", systemImage: "photo") }

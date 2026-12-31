@@ -1,7 +1,7 @@
 import Foundation
 
-struct RemoteProfile: Codable, Equatable {
-    enum Reasoning: String, Codable, CaseIterable {
+struct RemoteProfile: Codable, Equatable, Sendable {
+    enum Reasoning: String, Codable, CaseIterable, Sendable {
         case automatic, none, low, medium, high, xhigh, max
         var title: String {
             switch self {
@@ -150,9 +150,10 @@ enum RemoteEngine {
 
     #if !NOIKOS_STUDIO
     static func generate(profile: RemoteProfile, messages: [Turn], tools: [ToolSpec],
-                         options: LocalOptions = .init(), onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+                         options: LocalOptions = .init(), chatBound: Bool = false, requiresKey: Bool = false,
+                         onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
         try Task.checkCancellation()
-        let key = try SavedProviderState.key(for: profile)
+        let key = try SavedProviderState.key(for: profile, chatBound: chatBound, requiresKey: requiresKey)
         let request = try request(profile: profile, key: key, messages: messages, tools: tools, options: options)
         return try await send(request, configuration: .ephemeral, options: options, onText: onText)
     }

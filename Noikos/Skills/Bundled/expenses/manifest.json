@@ -1,12 +1,12 @@
 {
   "title": "Расходы",
-  "description": "Разделение счёта, совместные покупки, долги и чаевые",
+  "description": "Разделить счёт с учётом чаевых или рассчитать переводы по общим тратам",
   "artifact": {
     "tool": "render_expenses",
-    "description": "Разделение счёта, совместные покупки, долги и чаевые",
+    "description": "Разделить счёт с учётом чаевых или рассчитать переводы по общим тратам",
     "template": "card.html",
     "instant": false,
-    "height": 535,
+    "height": 432,
     "schema": {
       "type": "object",
       "properties": {
@@ -14,15 +14,13 @@
           "type": "string",
           "enum": [
             "split",
-            "shared",
-            "debt",
-            "tip"
+            "shared"
           ],
           "description": "Режим работы карточки"
         },
         "amount": {
           "type": "number",
-          "description": "Сумма счёта или изначальная сумма долга, ₽"
+          "description": "Сумма счёта без чаевых, ₽"
         },
         "people": {
           "type": "integer",
@@ -30,23 +28,11 @@
         },
         "tipPercent": {
           "type": "number",
-          "description": "Чаевые, % от суммы счёта"
-        },
-        "repaid": {
-          "type": "number",
-          "description": "Уже возвращённая часть долга, ₽"
-        },
-        "borrower": {
-          "type": "string",
-          "description": "Кто взял в долг"
-        },
-        "lender": {
-          "type": "string",
-          "description": "Кто дал в долг"
+          "description": "Чаевые, % от счёта, только если указаны"
         },
         "payments": {
           "type": "string",
-          "description": "Для общих покупок: один участник и общая сумма его оплат за строку, например Аня: 1200,50"
+          "description": "Для shared от 2 до 12 человек, по строке на человека в формате Имя: сумма. Если имя неизвестно, укажи только сумму. Для тех, кто не платил, укажи 0."
         }
       },
       "additionalProperties": false

@@ -50,7 +50,7 @@ final class ChatStoreTests: XCTestCase {
         var items: [ChatItem] = []
         for i in 0..<100 {
             let image = Attachment(name: "frame-\(i)", text: "OCR-\(i)", jpeg: data, qrOnly: i == 98 ? true : nil, usedOCR: true)
-            items += [ChatItem(user: true, text: "Страница \(i)", attachments: [image], context: "Вопрос"),
+            items += [ChatItem(user: true, text: "Страница \(i)", attachments: [image], context: "Вопрос", analyzesPhotos: true),
                       ChatItem(user: false, text: "Описание \(i)")]
         }
         let snapshot = ChatSnapshot(items: items, contextStart: 0, currentScope: "local", memory: .init(),
@@ -135,7 +135,7 @@ final class ChatStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let damaged = Attachment(name: "old.jpg", text: "Сумма 340", jpeg: photoData(), usedOCR: true)
         let good = Attachment(name: "ok.jpg", text: "HIDDEN_OCR", jpeg: photoData())
-        let old = [ChatItem(user: true, text: "Чеки", attachments: [damaged, good]),
+        let old = [ChatItem(user: true, text: "Чеки", attachments: [damaged, good], analyzesPhotos: true),
                    ChatItem(user: false, text: "Покупки")]
         try await save(ChatSnapshot(items: old, contextStart: 0, currentScope: "local", memory: .init(),
                                     usage: 0, generating: false), to: ChatStore(directory: directory))
@@ -842,10 +842,52 @@ extension ChatStoreTests {
             let restored = ChatSession(catalog: catalog, skills: skills, hub: hub, defaults: defaults,
                                        store: ChatStore(directory: history))
             XCTAssertEqual(restored.contextUsage?.tokens, scope == active ? 2048 : nil)
+            if scope == active {
+                XCTAssertEqual(restored.configuration?.remote?.base, "")
+                XCTAssertEqual(restored.configuration?.remoteEndpointIdentity, ModelCatalog.endpointIdentity(profile))
+                XCTAssertEqual(restored.selectedRemote?.model, profile.model)
+            }
             XCTAssertEqual(restored.usageIsEstimate, estimate)
             await restored.saveForBackground()
             XCTAssertEqual(try ChatStore(directory: history).load()?.usageIsEstimate, estimate)
         }
+    }
+
+    @MainActor func testBoundCloudProfileUsesItsProviderAndHonorsRemoval() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appending(path: suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        var keys: [String: String] = [:]
+        let credential = ProviderCredential(read: { keys[$0] }, write: { key, account in keys[account] = key })
+        let catalog = ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory, credential: credential)
+        let first = CloudDiscovery.inferred(base: "https://first.example/v1", model: "fixture-a")
+        let firstID = try catalog.saveProvider(first, newKey: "fixture-key-a", name: "First", editing: nil)
+        let issued = catalog.remoteProfile
+        let endpointIdentity = try XCTUnwrap(ModelCatalog.endpointIdentity(issued))
+        var stored = issued
+        stored.base = ""
+        stored.providerSession = nil
+
+        let next = CloudDiscovery.inferred(base: "https://second.example/v1", model: "fixture-b")
+        let nextID = try catalog.saveProvider(next, newKey: "fixture-key-b", name: "Second", editing: nil)
+        try catalog.activateProvider(nextID)
+        try catalog.selectRemote(catalog.remoteProfile)
+        XCTAssertEqual(catalog.activeProviderID, nextID)
+        let resolved = try XCTUnwrap(catalog.chatProfile(stored, endpointIdentity: endpointIdentity))
+        XCTAssertEqual(resolved.base, first.base)
+        XCTAssertEqual(resolved.model, first.model)
+        XCTAssertEqual(try SavedProviderState.key(for: resolved, defaults: defaults, credential: credential, chatBound: true),
+                       "fixture-key-a")
+        XCTAssertThrowsError(try SavedProviderState.key(for: resolved, defaults: defaults, credential: credential))
+
+        keys = keys.filter { $0.value != "fixture-key-a" }
+        XCTAssertFalse(catalog.chatProviderAvailable(resolved, requiresKey: true))
+        XCTAssertThrowsError(try SavedProviderState.key(for: resolved, defaults: defaults, credential: credential,
+                                                        chatBound: true, requiresKey: true))
+        try catalog.removeProvider(firstID)
+        XCTAssertNil(catalog.chatProfile(stored, endpointIdentity: endpointIdentity))
+        XCTAssertThrowsError(try SavedProviderState.key(for: resolved, defaults: defaults, credential: credential, chatBound: true))
     }
 
     @MainActor func testSwitchCloudModelsWithoutReenteringKeyAndRestoreSelection() throws {

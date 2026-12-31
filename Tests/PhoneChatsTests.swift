@@ -578,7 +578,7 @@ final class PhoneChatsTests: XCTestCase {
         try chats.chat.applyRoles(roles)
         chats.chat.draft = "Неотправленная реплика"
         await chats.select(savedID)
-        XCTAssertEqual(chats.chat.roles.selected, .translator)
+        XCTAssertEqual(chats.chat.roles.selected, .assistant)
         await chats.select(draftID)
         XCTAssertEqual(chats.chat.draft, "Неотправленная реплика")
         XCTAssertEqual(chats.chat.roles.selected, .companion)
@@ -586,7 +586,7 @@ final class PhoneChatsTests: XCTestCase {
         await chats.select(savedID)
         let restored = await files.load()
         XCTAssertEqual(restored.activeID, savedID)
-        XCTAssertEqual(restored.chat.roles.selected, .translator)
+        XCTAssertEqual(restored.chat.roles.selected, .assistant)
         XCTAssertEqual(restored.chat.roles.defaultRole, .analyst)
         XCTAssertEqual(restored.chat.roles[.translator], translationPrompt)
 
@@ -645,10 +645,8 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(chats.chat.attachments.map(\.id), [photo.id, note.id])
         XCTAssertEqual(chats.chat.attachments.first?.qrOnly, true)
         XCTAssertNil(chats.chat.attachments.last?.qrOnly)
-        XCTAssertTrue(chats.chat.canResetToolChoice)
         chats.chat.chooseSkill(nil)
         XCTAssertNil(chats.chat.attachments.first?.qrOnly)
-        XCTAssertFalse(chats.chat.canResetToolChoice)
     }
 
     @MainActor func testComposerToolChoiceReplacesSkillAndResetsWhenDisabled() async throws {
@@ -657,14 +655,11 @@ final class PhoneChatsTests: XCTestCase {
         let chats = await files.load()
         let chat = chats.chat
         chat.chooseSkill("qr")
-        XCTAssertTrue(chat.canResetToolChoice)
         chat.chooseSkill(nil, group: .web)
         XCTAssertNil(chat.selectedSkill)
         XCTAssertEqual(chat.selectedGroup, .web)
-        XCTAssertTrue(chat.canResetToolChoice)
         chat.toolsEnabled = false
         XCTAssertNil(chat.selectedGroup)
-        XCTAssertFalse(chat.canResetToolChoice)
     }
 
     @MainActor func testClearAllAlsoClearsDraftsAndNeverReplaysDelayedSave() async throws {

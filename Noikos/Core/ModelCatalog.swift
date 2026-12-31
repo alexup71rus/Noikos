@@ -914,16 +914,18 @@ struct SavedProviderState: Codable {
     }
 
     static func key(for profile: RemoteProfile, defaults: UserDefaults = .standard,
-                    credential: ProviderCredential = .keychain) throws -> String? {
-        guard defaults.string(forKey: "selectedModel") == "external",
-              let data = defaults.data(forKey: storageKey),
+                    credential: ProviderCredential = .keychain, chatBound: Bool = false, requiresKey: Bool = false) throws -> String? {
+        guard let data = defaults.data(forKey: storageKey),
               let store = try? JSONDecoder().decode(Self.self, from: data),
-              let provider = store.active, profile.providerID == provider.id,
-              profile.providerSession == store.session, profile.base == provider.profile.base,
-              profile.endpoint == provider.profile.endpoint, profile.model == provider.profile.model else {
+              let provider = store.providers.first(where: { $0.id == profile.providerID }),
+              profile.base == provider.profile.base, profile.endpoint == provider.profile.endpoint,
+              chatBound || (defaults.string(forKey: "selectedModel") == "external"
+                  && store.activeID == provider.id && profile.providerSession == store.session
+                  && profile.model == provider.profile.model) else {
             throw NoikosError("Сервер изменился. Выберите модель заново.")
         }
         let key = provider.key(using: credential)
+        if requiresKey && key?.isEmpty != false { throw NoikosError("Верните ключ исходного сервера чата.") }
         if CloudDiscovery.isOpenAI(profile.base), key == nil {
             throw NoikosError("Укажите ключ OpenAI в настройках сервера.")
         }
@@ -947,7 +949,8 @@ final class ModelCatalog: ObservableObject {
     @Published private(set) var isPausing = false
     @Published private(set) var capabilities = ModelCapabilities()
     @Published private var inspecting = Set<String>()
-    var checkingModel: Bool { inspecting.contains(selection) }
+    var checkingModel: Bool { isCheckingModel(selection) }
+    func isCheckingModel(_ id: String) -> Bool { inspecting.contains(id) }
     @Published private var profiles: [String: ModelMetadata.Inspection] = [:]
     @Published var error: String?
     @Published private var providerState: SavedProviderState
@@ -981,8 +984,10 @@ final class ModelCatalog: ObservableObject {
     private let staging: ModelDownloadStaging
     private let downloadConfiguration: URLSessionConfiguration
     static let remote = "external"
-    var current: ModelFile? {
-        guard var model = installed.first(where: { $0.id == selection }) else { return nil }
+    var current: ModelFile? { installedModel(selection) }
+
+    func installedModel(_ id: String) -> ModelFile? {
+        guard var model = installed.first(where: { $0.id == id }) else { return nil }
         if let inspection = profiles[model.id] { model.family = inspection.family }
         return model
     }
@@ -1039,6 +1044,36 @@ final class ModelCatalog: ObservableObject {
             if wasRetired { defaults.set(selection, forKey: "selectedModel") }
         }
         refreshCapabilities()
+    }
+
+    static func endpointIdentity(_ profile: RemoteProfile) -> Data? {
+        guard profile.endpoint != nil else { return nil }
+        return Data(SHA256.hash(data: Data(profile.base.utf8)))
+    }
+
+    func chatProfile(_ stored: RemoteProfile, endpointIdentity: Data?) -> RemoteProfile? {
+        guard let provider = providers.first(where: { $0.id == stored.providerID }),
+              let endpointIdentity, Self.endpointIdentity(provider.profile) == endpointIdentity else { return nil }
+        var result = stored
+        result.base = provider.profile.base
+        return result
+    }
+
+    func chatProviderAvailable(_ profile: RemoteProfile, requiresKey: Bool = false) -> Bool {
+        guard let provider = providers.first(where: { $0.id == profile.providerID }),
+              profile.base == provider.profile.base, let endpoint = profile.endpoint, endpoint == provider.profile.endpoint else { return false }
+        return (!requiresKey && !CloudDiscovery.isOpenAI(profile.base)) || provider.key(using: credential)?.isEmpty == false
+    }
+
+    func profile(forChatScope scope: String) -> RemoteProfile? {
+        for provider in providers {
+            for model in [provider.profile] + provider.models {
+                let profile = provider.tag(model)
+                guard !profile.model.isEmpty else { continue }
+                if scope == "remote." + GenerationSettings.key(fileID: "", remote: profile) { return profile }
+            }
+        }
+        return nil
     }
 
     func installedCapabilities(_ model: ModelFile) -> ModelCapabilities? { profiles[model.id]?.capabilities }

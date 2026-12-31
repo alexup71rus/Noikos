@@ -67,7 +67,8 @@ enum ChatGenerationStream {
         do {
             let reply: Reply
             if let profile = request.remote {
-                reply = try await RemoteEngine.generate(profile: profile, messages: messages, tools: tools, options: options, onText: update)
+                reply = try await RemoteEngine.generate(profile: profile, messages: messages, tools: tools, options: options,
+                                                       chatBound: request.chatBoundRemote, requiresKey: request.requiresProviderKey, onText: update)
             } else if let model = request.model, let weight = request.weight {
                 reply = try await engine.generate(file: weight, family: model.family, messages: messages, tools: tools,
                                                   thinking: request.thinking, forceTool: false, options: options, onText: update)

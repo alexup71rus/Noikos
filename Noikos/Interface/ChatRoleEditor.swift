@@ -31,6 +31,7 @@ extension ChatRole {
 
 struct ChatRoleEditor: View {
     let chat: ChatSession
+    private let initialDraft: ChatRoles
     @State private var draft: ChatRoles
     @State private var resetting = false
     @State private var error: String?
@@ -40,7 +41,10 @@ struct ChatRoleEditor: View {
 
     init(chat: ChatSession) {
         self.chat = chat
-        _draft = State(initialValue: chat.roles)
+        var roles = chat.roles
+        if chat.hasStarted { roles.selected = roles.defaultRole }
+        initialDraft = roles
+        _draft = State(initialValue: roles)
     }
 
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
@@ -63,7 +67,7 @@ struct ChatRoleEditor: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Роль в чате")
+        .navigationTitle(chat.hasStarted ? "Роли для новых чатов" : "Роль в чате")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -80,7 +84,7 @@ struct ChatRoleEditor: View {
         .alert("Не удалось сохранить роль", isPresented: .constant(error != nil)) {
             Button("Понятно") { error = nil }
         } message: { Text(error ?? "") }
-        .interactiveDismissDisabled(draft != chat.roles)
+        .interactiveDismissDisabled(draft != initialDraft)
     }
 
     private func presetButton(_ preset: ChatRole) -> some View {
@@ -148,7 +152,8 @@ struct ChatRoleEditor: View {
                 Text("«\(invalid.title)» — введите от 1 до 12 000 знаков.")
                     .font(.footnote).foregroundStyle(.red)
             } else {
-                Text("Роль выбрана для этого чата. Изменения текста действуют во всех чатах с этой ролью.")
+                Text(chat.hasStarted ? "Правки промпта применяются в новых чатах с этой ролью."
+                     : "Выбранная роль и промпт закрепятся при отправке первого сообщения.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -171,7 +176,7 @@ struct ChatRoleEditor: View {
                 Text(ChatGuidance.commonInstructions)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled).padding(.top, 8)
-                Text("Правила для выбранных источников и инструментов добавляются при отправке.")
+                Text("Инструменты нового чата определяются его настройками при первом сообщении.")
                     .foregroundStyle(.secondary).padding(.vertical, 10)
             }
             .font(.subheadline)

@@ -1,75 +1,100 @@
 <style>
-:root{color-scheme:light dark;--paper:#fbf4e8;--panel:#fffaf1;--ink:#271b17;--muted:#735d51;--line:#ead9c5;--accent:#9b402e;--accentText:#fff9f1;--wash:#f6e5d6;--green:#46654b;--greenWash:#e7eddf}
-@media(prefers-color-scheme:dark){:root{--paper:#241b18;--panel:#30231f;--ink:#fff1df;--muted:#dbc1ad;--line:#564035;--accent:#ed9d81;--accentText:#301912;--wash:#482c24;--green:#afcfa8;--greenWash:#2c3b2b}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.42 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
-main{max-width:560px;margin:auto;padding:17px 15px 20px}
-h1,h2,p{margin:0}
-header{margin-bottom:7px}
-.catalog-controls{position:sticky;top:0;z-index:1;background:var(--paper);padding:8px 0 6px}
-html:has(#catalog:not([hidden])){scroll-padding-top:116px}
-h1{font:700 33px/1.09 Georgia,serif;letter-spacing:-.7px}
-h2{font:700 27px/1.13 Georgia,serif;letter-spacing:-.35px}
-.small{color:var(--muted);font-size:14px}
-button,input{font:inherit;color:inherit}
-button{cursor:pointer;touch-action:manipulation}
-button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-.search{display:flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:0 10px 0 12px}
-.search svg{width:18px;height:18px;flex:none;color:var(--accent)}
-.search input{background:none;border:0;min-width:0;width:100%;height:46px;padding:0;outline-offset:-1px}
-.search input::placeholder{color:var(--muted);opacity:1}
-.search input::-webkit-search-cancel-button{-webkit-appearance:none}
-.clear{background:none;border:0;color:var(--accent);font-size:22px;min-width:35px;min-height:44px;padding:0}
-.filters{display:flex;gap:6px;overflow-x:auto;margin:5px -4px 0;padding:4px;scroll-padding-inline:4px}
-.filters button,.back,.variants button{border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:7px 10px;font-size:14px;font-weight:650;min-height:44px}
-.filters button{flex:none}
-@media(max-height:150px){.catalog-controls{position:static}html:has(#catalog:not([hidden])){scroll-padding-top:0}}
-.filters button[aria-pressed=true],.variants button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--accentText)}
-#status{margin:4px 0 8px;min-height:20px}
-.result{display:flex;width:100%;text-align:left;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:14px;margin-bottom:8px;padding:9px}
-.result:active{background:var(--wash)}
-.food{display:grid;place-items:center;flex:none;width:47px;height:47px;border-radius:12px;background:var(--wash);font-size:24px}
-.result .body{flex:1;min-width:0}
-.result strong{font-size:16px;line-height:1.21;display:block;font-weight:730}
-.result .small{margin-top:3px;display:block;font-size:13px}
-.chev{font-size:23px;color:var(--accent);padding:0 3px}
-.back{color:var(--accent);margin-bottom:13px;min-height:44px}
-.hero{background:var(--wash);border-radius:17px;padding:12px;display:flex;gap:10px;align-items:center}
-.hero .food{width:46px;height:46px;background:var(--panel)}
-.hero .small{margin-top:5px}
-.variant-picker{margin-top:13px}
-.variant-picker h3{margin:0 0 6px;font-size:15px}
-.variants{display:flex;flex-wrap:wrap;gap:6px}
-.variants button{padding-inline:8px}
-.serves{display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-weight:650}
-.counter{display:flex;align-items:center;gap:10px}
-.counter button{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:44px;height:44px;color:var(--accent);font-size:23px;line-height:1}
-.counter button:disabled{opacity:.45}
-.counter output{min-width:20px;text-align:center;font-variant-numeric:tabular-nums}
-.nutrients{border-radius:14px;background:var(--greenWash);color:var(--green);padding:10px 9px;margin:12px 0 15px}
-.nutrients strong{display:block;font-size:14px;margin:0 3px 4px}
-.macrogrid{display:grid;grid-template-columns:repeat(4,1fr);text-align:center;gap:4px}
-.macrogrid b{display:block;font-size:19px;color:var(--ink);font-variant-numeric:tabular-nums}
-.macrogrid span{font-size:13px}
-h3{margin:13px 0 5px;font-size:17px}
-ul,ol{margin:0;padding:0}
-ul{list-style:none;padding-bottom:7px}
-ul li{display:flex;align-items:baseline;justify-content:space-between;gap:9px;padding:6px 1px;border-bottom:1px solid var(--line)}
-ul li .availability{display:block;color:var(--accent);font-size:13px;font-weight:600}
-ul li .amount{white-space:nowrap;font-weight:650;font-variant-numeric:tabular-nums}
-ol{counter-reset:step;list-style:none}
-ol li{counter-increment:step;display:grid;grid-template-columns:25px 1fr;gap:8px;margin:8px 0}
-ol li::before{content:counter(step);text-align:center;align-self:start;border-radius:7px;background:var(--wash);color:var(--accent);font-weight:750}
-footer{overflow-wrap:anywhere;margin-top:15px;color:var(--muted);font-size:13px}
-@media(min-width:660px){
-  main:has(#detail:not([hidden])){max-width:820px;padding-inline:22px}
-  .recipe-body{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:24px}
+:root {
+  color-scheme: light dark;
+  --bg: #faf4e9; --top: #f9eee0; --halo: #f6dab9; --paper: #fffaf1d9; --ink: #3b2a25; --muted: #685247;
+  --accent: #874735; --action: #8d4936; --action-ink: #fff8f1; --line: #9c684831; --track: #87473515; --wash: #f4dfcc;
+  --warm: #fff3d4; --green: #355747; --green-wash: #e5eee0;
 }
-[hidden]{display:none!important}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #2a211e; --top: #30231e; --halo: #53362b; --paper: #fce3cc13; --ink: #fff3e5; --muted: #dbc3b1;
+    --accent: #f3b49b; --action: #f0ad93; --action-ink: #3e271d; --line: #f0c3a432; --track: #fcd0b61b; --wash: #473027;
+    --warm: #634433; --green: #c1e0c3; --green-wash: #314437;
+  }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif }
+main { height: 100dvh; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; scroll-padding-top: 114px; background: radial-gradient(ellipse at 92% 0, var(--halo), transparent 58%), linear-gradient(160deg, var(--top), var(--bg) 70%) }
+main:has(#detail:not([hidden])) { scroll-padding-top: 8px }
+#catalog, #detail { max-width: 720px; margin: auto; padding: 14px 14px 18px }
+h1,h2,h3,p { margin: 0 }
+header { min-height: 47px; display: flex; justify-content: space-between; align-items: center; gap: 8px }
+header svg { width: 31px; height: 31px; flex: none; fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round }
+h1, h2 { font-weight: 720; line-height: 1.1; letter-spacing: -.035em }
+h1 { font-size: 25px }
+h2 { font-size: clamp(23px, 7vw, 36px); overflow-wrap: anywhere }
+h3 { font-size: 16px; margin: 0 0 7px; letter-spacing: -.01em }
+.small { color: var(--muted); font-size: 12px }
+button,input { font: inherit; color: inherit }
+button { cursor: pointer; touch-action: manipulation }
+button:focus-visible,input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+.catalog-controls, .detail-top { position: sticky; top: 0; z-index: 1; background: var(--bg) }
+.catalog-controls { padding: 4px 0 2px; border-radius: 12px 12px 0 0 }
+.search { display: flex; align-items: center; gap: 8px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 0 3px 0 11px }
+.search svg { width: 17px; height: 17px; flex: none; color: var(--accent) }
+.search input { background: none; border: 0; min-width: 0; width: 100%; height: 46px; padding: 0 4px; font-size: 16px }
+.search input::placeholder { color: var(--muted); opacity: .84 }
+.search input::-webkit-search-cancel-button { -webkit-appearance: none }
+.clear { background: none; border: 0; color: var(--accent); font-size: 22px; min-width: 44px; min-height: 44px; padding: 0; border-radius: 10px }
+.filters { display: flex; gap: 4px; overflow-x: auto; padding: 4px 0 2px; scroll-padding-inline: 5px; scrollbar-width: none }
+.filters button,.back,.variants button { border: 0; border-radius: 11px; background: var(--track); color: var(--ink); padding: 6px 9px; font-size: 13px; font-weight: 650; min-height: 44px }
+.filters button { flex: none }
+.filters button[aria-pressed=true],.variants button[aria-pressed=true] { background: var(--action); color: var(--action-ink) }
+#status { margin: 5px 1px 9px; min-height: 17px }
+#results { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr)); gap: 6px }
+.result { display: flex; width: 100%; min-width: 0; text-align: left; gap: 10px; align-items: center; background: var(--paper); border: 0; border-radius: 14px; padding: 7px }
+.result:active { background: var(--wash) }
+.food { display: grid; place-items: center; flex: none; width: 45px; height: 45px; border-radius: 12px; background: var(--wash); font-size: 24px }
+.result .body { flex: 1; min-width: 0 }
+.result strong { font-size: 15px; line-height: 1.2; display: block; font-weight: 690; overflow-wrap: anywhere }
+.result .small { margin-top: 3px; display: block }
+.chev { font-size: 22px; color: var(--accent); padding-inline: 3px }
+.detail-top { background: linear-gradient(var(--bg) 83%, transparent); padding-bottom: 4px }
+.back { color: var(--accent); background: transparent; padding-left: 1px; border-radius: 8px }
+.hero { background: radial-gradient(ellipse at 100% 0, var(--warm), transparent 73%), var(--wash); border-radius: 17px; padding: 12px; display: flex; gap: 11px; align-items: center }
+.hero .food { width: clamp(48px, 15vw, 70px); height: clamp(48px, 15vw, 70px); font-size: clamp(28px, 8vw, 43px); background: var(--paper) }
+.hero .small { margin-top: 5px }
+.variant-picker { margin-top: 11px }
+.variant-picker h3 { margin-bottom: 4px; color: var(--muted); font-size: 12px }
+.variants { display: flex; flex-wrap: wrap; gap: 4px }
+.serves { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-weight: 650 }
+.counter { display: flex; align-items: center; gap: 6px }
+.counter button { background: var(--paper); border: 0; border-radius: 10px; width: 44px; height: 44px; color: var(--accent); font-size: 21px; line-height: 1 }
+.counter button:disabled { opacity: .43; cursor: default }
+.counter output { min-width: 20px; text-align: center; font-variant-numeric: tabular-nums }
+.nutrients { border-radius: 15px; background: var(--green-wash); color: var(--green); padding: 9px; margin: 9px 0 13px }
+.nutrients strong { display: block; font-size: 12px; margin: 0 3px 5px }
+.macrogrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); text-align: center; gap: 4px }
+.macrogrid b { display: block; font-size: clamp(17px, 5vw, 23px); color: var(--ink); font-variant-numeric: tabular-nums }
+.macrogrid span { font-size: 11px }
+.recipe-body { display: grid; gap: 13px }
+ul, ol { margin: 0; padding: 0; list-style: none }
+#shopping button, #steps button { width: 100%; min-height: 44px; display: grid; align-items: center; gap: 8px; text-align: left; background: none; border: 0; border-radius: 8px; padding: 6px 1px; color: var(--ink) }
+#shopping li + li, #steps li + li { border-top: 1px solid var(--line) }
+#shopping button { grid-template-columns: minmax(0, 1fr) auto 16px }
+#shopping button::after { content: ''; display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent) }
+#shopping button[aria-pressed=true]::after { content: '✓'; border-color: transparent; background: var(--wash) }
+#shopping .availability { display: block; color: var(--accent); font-size: 11px; font-weight: 630 }
+#shopping .amount { white-space: nowrap; font-weight: 660; font-variant-numeric: tabular-nums }
+#steps { counter-reset: step }
+#steps li { counter-increment: step }
+#steps button { grid-template-columns: 24px minmax(0, 1fr); align-items: start }
+#steps button::before { content: counter(step); min-height: 24px; text-align: center; align-content: center; border-radius: 7px; background: var(--wash); color: var(--accent); font-size: 12px; font-weight: 730 }
+#steps button[aria-pressed=true]::before { content: '✓'; color: var(--green); background: var(--green-wash) }
+#shopping button[aria-pressed=true], #steps button[aria-pressed=true] { color: var(--muted) }
+#shopping button[aria-pressed=true] > span:first-child, #steps button[aria-pressed=true] > span { text-decoration: line-through }
+#shopping button > span, #steps button > span { pointer-events: none }
+footer { overflow-wrap: anywhere; margin-top: 15px; color: var(--muted); font-size: 11px }
+@media (min-width: 570px) { .recipe-body { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 20px } }
+@media (max-height: 220px) { .catalog-controls, .detail-top { position: static } main { scroll-padding-top: 4px } }
 </style>
 <main>
 <section id="catalog" aria-label="Сборник рецептов">
-  <header><h1>Рецепты</h1></header>
+  <header>
+    <h1>Рецепты</h1>
+    <svg viewBox="0 0 34 34" aria-hidden="true"><path d="M5 18h24a12 12 0 0 1-24 0zm5-4v-2m7 2v-3m7 3v-2M11 30h12M7 18c0-6 4.5-10.5 10-10.5S27 12 27 18m-10-11V4"/></svg>
+  </header>
   <div class="catalog-controls">
     <div class="search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
@@ -82,7 +107,7 @@ footer{overflow-wrap:anywhere;margin-top:15px;color:var(--muted);font-size:13px}
   <div id="results"></div>
 </section>
 <section id="detail" aria-label="Рецепт" hidden>
-  <button type="button" class="back" id="back">‹ Все рецепты</button>
+  <div class="detail-top"><button type="button" class="back" id="back">‹ Все рецепты</button></div>
   <div class="hero"><span class="food" id="food" aria-hidden="true"></span><div><h2 id="name"></h2><p id="meta" class="small"></p></div></div>
   <section id="variant-picker" class="variant-picker" aria-labelledby="variant-heading" hidden>
     <h3 id="variant-heading">Варианты</h3>
@@ -767,6 +792,7 @@ const familyNames = {
 };
 const params = window.artifactData || {};
 const $ = id => document.getElementById(id);
+const scrollPane = $('catalog').parentElement;
 const number = new Intl.NumberFormat('ru', { maximumFractionDigits: 1 });
 const plural = new Intl.PluralRules('ru');
 const countLabel = n => n + ' ' + ({one:'рецепт',few:'рецепта',many:'рецептов',other:'рецепта'}[plural.select(n)]);
@@ -801,6 +827,7 @@ let trigger;
 let pantryRoots = [];
 let explicitDish = false;
 let explicitIngredients = false;
+const checked = new Set();
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -904,6 +931,18 @@ function amountLabel(id, grams) {
   return number.format(grams)+' '+(id === 'water' ? 'мл' : 'г');
 }
 
+function checklistButton(key) {
+  const button = node('button');
+  button.type = 'button';
+  button.setAttribute('aria-pressed', String(checked.has(key)));
+  button.addEventListener('click', () => {
+    if (checked.has(key)) checked.delete(key);
+    else checked.add(key);
+    button.setAttribute('aria-pressed', String(checked.has(key)));
+  });
+  return button;
+}
+
 function updatePortions() {
   $('servings').textContent = portions;
   $('minus').disabled = portions === 1;
@@ -913,7 +952,9 @@ function updatePortions() {
     const entry = node('li');
     const label = node('span',products[id][0]);
     if (missing.has(id)) label.append(node('small','Нужно добавить','availability'));
-    entry.append(label,node('span',amountLabel(id, grams * portions / 2),'amount'));
+    const button = checklistButton(selected.id + ':product:' + id);
+    button.append(label,node('span',amountLabel(id, grams * portions / 2),'amount'));
+    entry.append(button);
     return entry;
   }));
 }
@@ -928,12 +969,18 @@ function showRecipe(recipe) {
     cell.append(node('b',number.format(i === 0 ? Math.round(value) : value)),node('span',['ккал','белки, г','жиры, г','угл., г'][i]));
     return cell;
   }));
-  $('steps').replaceChildren(...recipe.steps.map(step => node('li',step)));
+  $('steps').replaceChildren(...recipe.steps.map((step, index) => {
+    const item = node('li');
+    const button = checklistButton(recipe.id + ':step:' + index);
+    button.append(node('span', step));
+    item.append(button);
+    return item;
+  }));
   updatePortions();
 }
 
 function openRecipe(recipe,row,roots) {
-  listOffset = window.scrollY;
+  listOffset = scrollPane.scrollTop;
   trigger = row;
   pantryRoots = roots;
   $('back').textContent = row && (active !== 'Все' || $('ingredients').value.trim()) ? '‹ К результатам' : '‹ Все рецепты';
@@ -955,7 +1002,7 @@ function openRecipe(recipe,row,roots) {
   showRecipe(recipe);
   $('catalog').hidden = true;
   $('detail').hidden = false;
-  window.scrollTo(0,0);
+  scrollPane.scrollTo(0,0);
   $('back').focus({preventScroll:true});
 }
 
@@ -968,7 +1015,7 @@ order.forEach(type => {
 $('back').addEventListener('click', () => {
   $('detail').hidden = true;
   $('catalog').hidden = false;
-  window.scrollTo(0,listOffset);
+  scrollPane.scrollTo(0,listOffset);
   if (trigger) trigger.focus({preventScroll:true});
   else $('filters').querySelector('[aria-pressed=true]').focus({preventScroll:true});
 });

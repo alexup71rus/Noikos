@@ -16,7 +16,7 @@ struct ToolsSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Инструменты MCP", isOn: $hub.mcpEnabled)
+                Toggle("Разрешить MCP", isOn: $hub.mcpEnabled)
                 ForEach(hub.manualServers) { server in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(server.name)

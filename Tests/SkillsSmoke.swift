@@ -18,14 +18,13 @@ struct SkillsSmoke {
         defaults.set(["currency"], forKey: "supergem.skills.disabled")
         let library = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
 
-        precondition(library.skills.map(\.id) == ["astronomy", "beacons", "chart", "converter", "currency", "diagram",
-                                                  "expenses", "game", "loom", "qr", "quiz", "randomizer", "recipes",
-                                                  "reminders", "trip", "weather"], "\(library.errors)")
+        precondition(library.skills.map(\.id) == ["chart", "converter", "currency", "diagram", "expenses", "qr",
+                                                  "randomizer", "recipes", "reminders", "weather"], "\(library.errors)")
         precondition(library.disabledSkillIDs == ["weather", "currency", "reminders"])
         precondition(defaults.stringArray(forKey: "noikos.skills.disabled") == ["currency", "reminders", "weather"])
         for id in ["weather", "currency", "reminders"] { library.setEnabled(true, for: id) }
         precondition(SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults).disabledSkillIDs.isEmpty)
-        precondition(library.skills.filter(\.instant).map(\.id) == ["beacons", "game", "loom"])
+        precondition(library.skills.filter(\.instant).isEmpty)
         precondition(library.errors.isEmpty)
         let specs = library.specs()
         precondition(specs.map(\.name) == ["activate_skill", "list_skills"])
@@ -53,7 +52,7 @@ struct SkillsSmoke {
         let untrustedArtifact = try chart.render(untrustedChart)
         precondition(!untrustedArtifact.html.contains("window.injected"))
         precondition(chartArtifact.html.contains("connect-src 'none'"))
-        precondition(chartArtifact.html.contains("media(prefers-color-scheme:dark)"))
+        precondition(chartArtifact.html.replacingOccurrences(of: " ", with: "").contains("media(prefers-color-scheme:dark)"))
         precondition((try? chart.render(["title": "Числа", "points": []])) == nil)
         precondition((try? chart.render(["title": "Числа", "points": [["label": "Б", "value": true]]])) == nil)
         precondition((try? chart.render(["title": "Числа", "points": [["label": "Б", "value": Double.infinity]]])) == nil)
@@ -91,43 +90,38 @@ struct SkillsSmoke {
         wrongWeather["is_day"] = 1
         precondition((try? weather.render(wrongWeather)) == nil)
 
-        let game = try activate("game")
-        precondition(game.tool?.name == "render_game")
-        let gameArtifact = try game.render([:])
-        precondition((try? game.render(["title": 1])) == nil)
         precondition((try? activate("missing")) == nil)
-        let beacons = try activate("beacons")
-        let loom = try activate("loom")
-        precondition(beacons.instant && loom.instant && game.instant)
+        let converter = try activate("converter")
         precondition(!chart.instant && !weather.instant)
-        let beaconsArtifact = try beacons.render([:])
-        let loomArtifact = try loom.render([:])
-        library.setEnabled(false, for: "beacons")
-        precondition(!library.isEnabled("beacons"))
-        precondition(library.skills.contains(where: { $0.id == "beacons" }))
-        precondition(!library.enabledSkills.contains(where: { $0.id == "beacons" }))
-        precondition(library.specs().first?.summary.contains("Береговые огни") == false)
-        precondition((try? activate("beacons")) == nil)
-        precondition((try? beacons.render([:])) == nil)
+        library.setEnabled(false, for: "converter")
+        precondition(!library.isEnabled("converter"))
+        precondition(library.skills.contains(where: { $0.id == "converter" }))
+        precondition(!library.enabledSkills.contains(where: { $0.id == "converter" }))
+        precondition(library.specs().first?.summary.contains("Конвертер") == false)
+        precondition((try? activate("converter")) == nil)
+        precondition((try? converter.render([:])) == nil)
         library.reload()
-        precondition(!library.isEnabled("beacons"))
+        precondition(!library.isEnabled("converter"))
         precondition(library.revalidate(chart, disabled: library.disabledSkillIDs))
         let reopened = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
-        precondition(!reopened.isEnabled("beacons"))
-        library.setEnabled(true, for: "beacons")
-        precondition(library.isEnabled("beacons"))
-        precondition((try? activate("beacons")) != nil)
-        let gameManifest = root.appending(path: "game/manifest.json")
-        let seededGame = try String(contentsOf: gameManifest, encoding: .utf8)
-        try seededGame.replacingOccurrences(of: "\n    \"instant\": true,", with: "")
-            .write(to: gameManifest, atomically: true, encoding: .utf8)
+        precondition(!reopened.isEnabled("converter"))
+        library.setEnabled(true, for: "converter")
+        precondition(library.isEnabled("converter"))
+        precondition((try? activate("converter")) != nil)
+        let manifest = root.appending(path: "expenses/manifest.json")
+        let expenses = try activate("expenses")
+        let saved = try Data(contentsOf: manifest)
+        var sample = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+        var definition = sample["artifact"] as! [String: Any]
+        definition["instant"] = true
+        sample["artifact"] = definition
+        try JSONSerialization.data(withJSONObject: sample).write(to: manifest, options: .atomic)
         library.reload()
-        precondition(!library.revalidate(game, disabled: library.disabledSkillIDs))
-        precondition(library.enabledSkills.first(where: { $0.id == "game" })?.instant == true)
-        try seededGame.replacingOccurrences(of: "\"instant\": true", with: "\"instant\": false")
-            .write(to: gameManifest, atomically: true, encoding: .utf8)
+        precondition(!library.revalidate(expenses, disabled: library.disabledSkillIDs))
+        precondition(library.enabledSkills.first(where: { $0.id == "expenses" })?.instant == true)
+        try saved.write(to: manifest, options: .atomic)
         library.reload()
-        precondition(library.enabledSkills.first(where: { $0.id == "game" })?.instant == false)
+        precondition(library.enabledSkills.first(where: { $0.id == "expenses" })?.instant == false)
 
         let documentsEdit = root.appending(path: "chart/skill.md")
         try "Обновлённые инструкции".write(to: documentsEdit, atomically: true, encoding: .utf8)
@@ -180,14 +174,10 @@ struct SkillsSmoke {
         try checkWeatherUpgrade(bundles: bundles, defaults: defaults)
         try checkRecipeUpgrade(bundles: bundles, defaults: defaults)
 
-        try files.removeItem(at: root.appending(path: "game"))
-        library.reload()
-        precondition((try? activate("game")) == nil)
-
         if arguments.count > 2 {
             let output = URL(fileURLWithPath: arguments[2], isDirectory: true)
             try files.createDirectory(at: output, withIntermediateDirectories: true)
-            for id in ["astronomy", "converter", "diagram", "expenses", "quiz", "randomizer", "recipes", "trip"] {
+            for id in ["converter", "diagram", "expenses", "randomizer", "recipes"] {
                 let card = try activate(id).render([:])
                 try card.html.write(to: output.appending(path: id + ".html"), atomically: true, encoding: .utf8)
             }
@@ -196,11 +186,13 @@ struct SkillsSmoke {
             daytime["local_time"] = "2026-12-13T12:15"
             let weatherDay = try weather.render(daytime)
             for (name, artifact) in [("chart", chartArtifact), ("weather", weatherArtifact),
-                                     ("weather-day", weatherDay), ("game", gameArtifact),
-                                     ("beacons", beaconsArtifact), ("loom", loomArtifact)] {
+                                     ("weather-day", weatherDay)] {
                 try artifact.html.write(to: output.appending(path: name + ".html"), atomically: true, encoding: .utf8)
             }
         }
+        try files.removeItem(at: root.appending(path: "converter"))
+        library.reload()
+        precondition((try? activate("converter")) == nil)
         print("Skills smoke passed")
     }
 
@@ -265,18 +257,18 @@ struct SkillsSmoke {
         precondition(active.uses == saved.uses && active.source == .kiwix && textOnly.uses.isEmpty)
         precondition(library.skills.first(where: { $0.id == id })?.uses == ["web_search", "kiwix_search"])
         let cards = Set(library.reusableCards.map(\.id))
-        precondition(Set(["card_only", "chart", "recipes", "trip", "expenses", "randomizer", "quiz"]).isSubset(of: cards))
-        precondition(cards.isDisjoint(with: ["qr", "weather", "currency", "reminders", "beacons"]))
+        precondition(Set(["card_only", "chart", "recipes", "expenses", "randomizer"]).isSubset(of: cards))
+        precondition(cards.isDisjoint(with: ["qr", "weather", "currency", "reminders"]))
         precondition(active.renderer?.name == "render_randomizer" && active.instructions.contains("render_randomizer"))
         precondition(active.servers.isEmpty && active.tools.isEmpty && textOnly.renderer == nil)
 
-        let dice: [String: Any] = ["mode": "dice", "count": 2, "sides": 6]
-        let artifact = try active.render(dice)
+        let numbers: [String: Any] = ["mode": "numbers", "count": 2, "max": 6]
+        let artifact = try active.render(numbers)
         precondition(artifact.title == "Рандомайзер" && artifact.initialResult != nil)
         library.setEnabled(false, for: "randomizer")
         let fallback = try activate(id)
         precondition(fallback.renderer == nil && fallback.instructions.contains("недоступна"))
-        precondition((try? active.render(dice)) == nil)
+        precondition((try? active.render(numbers)) == nil)
         precondition(library.reusableCards.contains(where: { $0.id == "randomizer" }))
         library.setEnabled(true, for: "randomizer")
         let reopened = try activate(id)

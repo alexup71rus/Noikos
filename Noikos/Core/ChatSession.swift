@@ -68,7 +68,6 @@ struct ToolActivity: Identifiable, Codable {
         case "mcp_list": "Инструменты MCP"
         case "mcp_call": "Вызов MCP"
         case "render_chart": "График"
-        case "render_game": "Созвездия"
         default: name
         }
     }
@@ -281,36 +280,96 @@ final class ChatSession: ObservableObject {
     @Published var toolsEnabled: Bool {
         didSet {
             defaults.set(toolsEnabled, forKey: "chat.tools")
-            if !toolsEnabled {
+            if !toolsEnabled, configuration == nil {
                 selectedSkill = nil
                 selectedGroup = nil
-                active.removeAll()
-                hub.setSkillServers([])
             }
         }
     }
+    @Published private(set) var configuration: ChatConfiguration?
     private var modelKey = ""
     private var observers = Set<AnyCancellable>()
-    var capabilities: ModelCapabilities {
-        if catalog.isRemote {
-            let profile = catalog.remoteProfile
-            return ModelCapabilities(thinking: profile.thinkingSupport, vision: profile.vision, details: profile.displayName)
+
+    private var defaultRemote: RemoteProfile? { catalog.isRemote ? catalog.remoteProfile : nil }
+    private var legacyModelID: String? {
+        guard configuration == nil, currentScope == "local" else { return nil }
+        return items.suffix(items.count - contextStart).reversed().compactMap(\.modelSHA256).first
+    }
+    private var legacyRemote: RemoteProfile? {
+        guard configuration == nil, currentScope.hasPrefix("remote.") else { return nil }
+        return catalog.profile(forChatScope: currentScope)
+    }
+    var selectedRemote: RemoteProfile? {
+        if let configuration {
+            guard let profile = configuration.remote else { return nil }
+            return catalog.chatProfile(profile, endpointIdentity: configuration.remoteEndpointIdentity)
         }
-        var result = catalog.capabilities
-        if catalog.current?.family == .qwen35, result.thinking == .toggle {
+        if currentScope == "local", !items.isEmpty { return nil }
+        if currentScope.hasPrefix("remote."), !items.isEmpty { return legacyRemote }
+        return defaultRemote
+    }
+    var conversationModel: ModelFile? {
+        if let configuration {
+            guard let id = configuration.localModelID, var model = catalog.installedModel(id) else { return nil }
+            if let family = configuration.localFamily { model.family = family }
+            if let id = configuration.localProjectorID {
+                guard model.projector?.sha256 == id else { return nil }
+                if configuration.capabilities?.vision == true && catalog.installedProjectorURL(model) == nil { return nil }
+            } else if configuration.capabilities != nil {
+                model.projector = nil
+            }
+            return model
+        }
+        if let legacyModelID { return catalog.installedModel(legacyModelID) }
+        return currentScope.hasPrefix("remote.") && !items.isEmpty ? nil : catalog.current
+    }
+    var hasStarted: Bool { configuration != nil || !items.isEmpty }
+    var usesRemote: Bool {
+        configuration.map { $0.remote != nil } ?? (currentScope.hasPrefix("remote.") || selectedRemote != nil)
+    }
+    var modelReady: Bool {
+        if let profile = selectedRemote {
+            return catalog.chatProviderAvailable(profile, requiresKey: configuration?.requiresProviderKey == true)
+        }
+        return conversationModel != nil
+    }
+    var checkingConversationModel: Bool {
+        guard configuration?.capabilities == nil, let model = conversationModel else { return false }
+        return catalog.isCheckingModel(model.id)
+    }
+    var capabilities: ModelCapabilities {
+        if let capabilities = configuration?.capabilities { return capabilities }
+        let profile = selectedRemote
+        let model = conversationModel
+        let options = configuration?.settings ?? draftGenerationSettings(for: model, remote: profile)
+        return modelCapabilities(for: model, remote: profile, settings: options)
+    }
+    var defaultCapabilities: ModelCapabilities {
+        modelCapabilities(for: catalog.current, remote: defaultRemote, settings: settings)
+    }
+
+    private func modelCapabilities(for model: ModelFile?, remote: RemoteProfile?, settings: GenerationSettings) -> ModelCapabilities {
+        if let remote {
+            return ModelCapabilities(thinking: remote.thinkingSupport, vision: remote.vision, details: remote.displayName)
+        }
+        var result = model.flatMap(catalog.installedCapabilities) ?? ModelCapabilities()
+        if model?.family == .qwen35, result.thinking == .toggle {
             result.defaultTemperature = ModelFamily.qwen35Temperature(thinking: settings.thinking)
         }
         return result
     }
-    var contextLimit: Int { settings.effectiveLimit(capabilities) }
+
+    private func draftGenerationSettings(for model: ModelFile?, remote: RemoteProfile?) -> GenerationSettings {
+        let key = GenerationSettings.key(fileID: model?.id ?? legacyModelID ?? "", remote: remote)
+        return key == modelKey ? settings : .load(key, remote: remote, defaults: defaults)
+    }
+
+    var contextLimit: Int {
+        let options = configuration?.settings ?? draftGenerationSettings(for: conversationModel, remote: selectedRemote)
+        return options.effectiveLimit(capabilities)
+    }
     var contextUsage: ContextUsage? {
-        guard usage > 0, !items.isEmpty else { return nil }
-        if catalog.isRemote {
-            guard currentScope == "remote." + modelKey else { return nil }
-        } else {
-            guard let model = catalog.current, currentScope == "local" else { return nil }
-            if let lastModel = items.last?.modelSHA256, lastModel != model.id { return nil }
-        }
+        guard usage > 0, !items.isEmpty, modelReady else { return nil }
         return ContextUsage(tokens: usage, limit: contextLimit)
     }
 
@@ -319,26 +378,54 @@ final class ChatSession: ObservableObject {
         usageIsEstimate = estimated && tokens > 0
         usage = tokens
     }
-    var isCaptioning: Bool { !catalog.isRemote && catalog.current?.family == .joycaption }
+    var isCaptioning: Bool { !usesRemote && conversationModel?.family == .joycaption }
+    private var defaultIsCaptioning: Bool { !catalog.isRemote && catalog.current?.family == .joycaption }
     var supportsTemperature: Bool {
-        guard var profile = selectedRemote else { return true }
+        guard var profile = defaultRemote else { return true }
         profile.reasoning = settings.effort
         return profile.supportsTemperature
     }
-    private var selectedRemote: RemoteProfile? { catalog.isRemote ? catalog.remoteProfile : nil }
+    private var allowsTools: Bool { configuration?.toolsEnabled ?? toolsEnabled }
+    private var allowsMCP: Bool { hub.mcpEnabled && configuration?.mcpEnabled != false }
+    private var permitsKiwix: Bool { configuration?.toolNames.contains("kiwix_search") ?? hub.kiwixEnabled }
+    private var searchSettings: ChatSearchSettings { configuration?.search ?? hub.chatSearchSettings }
+    private var rolePrompt: String { configuration?.rolePrompt ?? roles[roles.selected] }
     var studioAdapters: [ModelStudioAdapter] { studioAdapterLibrary.adapters }
     var selectedStudioAdapter: ModelStudioAdapter? { studioAdapterLibrary.selected }
     var studioAdapterControlsDisabled: Bool { busy || improvingSkill }
-    private var runtime: SkillRuntime { SkillRuntime(hub: hub, library: skills, active: active) }
-    var availableTools: [ToolSpec] { hub.specs() + runtime.bindings.map(\.spec) }
-    var availableSkills: [SkillInfo] { skills.enabledSkills }
+    private var permittedSkills: Set<String>? {
+        configuration.map { _ in Set(availableSkills.map(\.id)) }
+    }
+
+    private var runtime: SkillRuntime {
+        SkillRuntime(hub: hub, library: skills, active: active, permitted: permittedSkills, mcpEnabled: allowsMCP)
+    }
+
+    var availableTools: [ToolSpec] {
+        let core = hub.specs(search: searchSettings, manualServerIDs: configuration?.manualServerIDs,
+                             kiwixArchiveIDs: configuration?.kiwixArchiveIDs, documentScope: configuration?.documentScope,
+                             allowedNames: configuration?.toolNames, mcpEnabled: allowsMCP)
+        return core + runtime.bindings.map(\.spec)
+    }
+
+    var availableSkills: [SkillInfo] {
+        guard let configuration else { return skills.enabledSkills }
+        let revisions = skills.chatRevisions(in: Set(configuration.skillRevisions.keys))
+        return skills.skills.filter {
+            configuration.skillRevisions[$0.id] != nil && configuration.skillRevisions[$0.id] == revisions[$0.id]
+                && skillPermissionAvailable($0)
+        }
+    }
 
     func isSkillAvailable(_ id: String) -> Bool {
-        guard let info = availableSkills.first(where: { $0.id == id }) else { return false }
-        guard info.servers.isEmpty || hub.mcpEnabled && info.servers.allSatisfy(hub.isApproved) else { return false }
+        availableSkills.first(where: { $0.id == id }).map(skillPermissionAvailable) ?? false
+    }
+
+    private func skillPermissionAvailable(_ info: SkillInfo) -> Bool {
+        guard info.servers.isEmpty || allowsMCP && info.servers.allSatisfy(hub.isApproved) else { return false }
         return info.tools.allSatisfy {
-            if $0.native { return NativeSkillTools.definitions[$0.name]?.owner == id }
-            return hub.mcpEnabled && $0.server.map(hub.isApproved) == true
+            if $0.native { return NativeSkillTools.definitions[$0.name]?.owner == info.id }
+            return allowsMCP && $0.server.map(hub.isApproved) == true
         }
     }
 
@@ -380,25 +467,25 @@ final class ChatSession: ObservableObject {
         refreshServers()
         skills.$disabledSkillIDs.dropFirst().sink { [weak self] disabled in
             guard let self else { return }
-            if let selectedSkill, disabled.contains(selectedSkill) { self.selectedSkill = nil }
-            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled) }
+            if configuration == nil, let selectedSkill, disabled.contains(selectedSkill) { self.selectedSkill = nil }
+            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled, permitted: self.permittedSkills) }
             if retained.count != active.count {
                 active = retained
                 updateActiveServers()
             }
-            self.hub.registerSkillServers(self.skills.skills.filter { !disabled.contains($0.id) }.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
         skills.$skills.dropFirst().sink { [weak self] updated in
             guard let self else { return }
             let disabled = self.skills.disabledSkillIDs
-            if let selectedSkill, !self.skills.isEnabled(selectedSkill) { self.selectedSkill = nil }
-            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled) }
+            if let selectedSkill, !updated.contains(where: { $0.id == selectedSkill }) { self.selectedSkill = nil }
+            let permitted = permittedSkills
+            let retained = active.filter { self.skills.revalidate($0.value, disabled: disabled, permitted: permitted) }
             if retained.count != active.count {
                 active = retained
                 updateActiveServers()
             }
-            self.hub.registerSkillServers(updated.filter { !disabled.contains($0.id) }.flatMap(\.servers))
+            self.hub.registerSkillServers(updated.flatMap(\.servers))
             objectWillChange.send()
         }.store(in: &observers)
         studioAdapterLibrary.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -424,16 +511,35 @@ final class ChatSession: ObservableObject {
     }
 
     private func applyHistory(_ result: Result<ChatSnapshot?, Error>) {
-        defer { loadingHistory = false }
+        var migrated = false
+        defer {
+            loadingHistory = false
+            if migrated { saveChat(changedFrom: items.count) }
+        }
         switch result {
         case .success(let restored?):
             items = restored.items
-            roles.selected = restored.roleID.flatMap(ChatRole.init(rawValue:)) ?? .assistant
+            configuration = restored.configuration
+            roles.selected = (configuration?.roleID ?? restored.roleID).flatMap(ChatRole.init(rawValue:)) ?? .assistant
             historyRecoveryNotice = restored.recoveryNotice
             contextStart = restored.contextStart
             currentScope = restored.currentScope
             memory = restored.memory
             recordUsage(restored.usage, estimated: restored.usageIsEstimate ?? currentScope.hasPrefix("remote."))
+            if configuration == nil, currentScope != "" {
+                let profile = legacyRemote
+                let localID = legacyModelID
+                let model = localID.flatMap(catalog.installedModel)
+                if profile != nil || localID != nil {
+                    let settings = legacyGenerationSettings(for: model, remote: profile)
+                    let canResolveModel = profile != nil || (model != nil && !checkingConversationModel)
+                    let capabilities = canResolveModel ? modelCapabilities(for: model, remote: profile, settings: settings) : nil
+                    let adapter = try? activeAdapter(for: model)
+                    configuration = newConfiguration(for: model, remote: profile, settings: settings,
+                                                     capabilities: capabilities, adapter: adapter, missingLocalID: localID)
+                    migrated = true
+                }
+            }
         case .success(nil): items = []
         case .failure:
             items = []
@@ -441,10 +547,43 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    private func legacyGenerationSettings(for model: ModelFile?, remote: RemoteProfile?) -> GenerationSettings {
+        var options = draftGenerationSettings(for: model, remote: remote)
+        if let generation = items.dropFirst(contextStart).reversed().lazy.compactMap({ $0.generationByStep?.last }).first {
+            if let limit = generation.contextLimit, GenerationSettings.windows.contains(limit) { options.contextLimit = limit }
+            if let thinking = generation.thinking { options.thinking = thinking }
+        }
+        return options
+    }
+
+    private func newConfiguration(for model: ModelFile?, remote: RemoteProfile?, settings options: GenerationSettings,
+                                  capabilities features: ModelCapabilities?, adapter: LocalAdapter?,
+                                  missingLocalID: String? = nil) -> ChatConfiguration {
+        var profile = remote
+        profile?.providerSession = nil
+        profile?.base = ""
+        var names = Set(hub.specs().map(\.name))
+        if hub.mcpEnabled && !hub.approvedSkillURLs.isEmpty { names.formUnion(ToolGroup.mcp.toolNames) }
+        let ids = Set(skills.enabledSkills.filter(skillPermissionAvailable).map(\.id))
+        let role = roles.selected
+        return .init(localModelID: model?.id ?? missingLocalID, localFamily: features == nil ? nil : model?.family,
+                     localProjectorID: features?.vision == true ? model?.projector?.sha256 : nil,
+                     requiresProviderKey: profile?.providerID.map { catalog.hasKey(for: $0) }, remote: profile,
+                     remoteEndpointIdentity: remote.flatMap(ModelCatalog.endpointIdentity),
+                     settings: options, capabilities: features, roleID: role.rawValue,
+                     rolePrompt: roles[role], adapter: adapter.map {
+                         .init(id: $0.url.lastPathComponent, strength: $0.scale, checksum: $0.expectedSHA256)
+                     }, toolsEnabled: toolsEnabled, mcpEnabled: hub.mcpEnabled, toolNames: names,
+                     skillRevisions: skills.chatRevisions(in: ids),
+                     search: hub.chatSearchSettings, manualServerIDs: Set(hub.manualServers.map(\.id)),
+                     kiwixArchiveIDs: Set(hub.kiwix.archives.filter(\.enabled).map(\.id)),
+                     documentScope: hub.documents.chatScope)
+    }
+
     func applyRoles(_ updated: ChatRoles) throws {
-        let changed = roles.selected != updated.selected
+        let selected = roles.selected
         roles = try updated.save(to: defaults)
-        if changed { saveChat(changedFrom: items.count) }
+        if hasStarted { roles.selected = selected }
     }
 
     func selectDraftRole(_ role: ChatRole) {
@@ -453,14 +592,14 @@ final class ChatSession: ObservableObject {
     }
 
     func syncModel() {
-        let remote = selectedRemote
+        let remote = defaultRemote
         let key = GenerationSettings.key(fileID: catalog.selection, remote: remote)
         guard key != modelKey else { return }
         // Loading a model must not turn its untouched defaults into a saved override.
         modelKey = ""
         settings = .load(key, remote: remote, defaults: defaults)
         modelKey = key
-        recordUsage(0)
+        if !hasStarted { recordUsage(0) }
     }
 
     func selectStudioAdapter(_ id: String?) { studioAdapterLibrary.select(id) }
@@ -482,7 +621,8 @@ final class ChatSession: ObservableObject {
     func importAdapter(_ urls: [URL]) async throws -> String { try await studioAdapterLibrary.importAdapter(urls) }
 
     func refreshServers() {
-        hub.registerSkillServers(availableSkills.flatMap(\.servers))
+        // A previous chat can still use a disabled skill. Keep its permission revocable.
+        hub.registerSkillServers(skills.skills.flatMap(\.servers))
         if let selectedSkill, !availableSkills.contains(where: { $0.id == selectedSkill }) { self.selectedSkill = nil }
         if let selectedGroup, !availableTools.contains(where: selectedGroup.includes) { self.selectedGroup = nil }
     }
@@ -505,6 +645,7 @@ final class ChatSession: ObservableObject {
 
     private func clearSession() {
         items.removeAll()
+        configuration = nil
         roles.selected = roles.defaultRole
         contextStart = 0
         currentScope = ""
@@ -553,7 +694,7 @@ final class ChatSession: ObservableObject {
     private var historySnapshot: ChatSnapshot {
         ChatSnapshot(items: items, contextStart: contextStart, currentScope: currentScope,
                      memory: memory, usage: usage, generating: busy, usageIsEstimate: usageIsEstimate,
-                     roleID: roles.selected.rawValue)
+                     roleID: roles.selected.rawValue, configuration: configuration)
     }
 
     private func saveChat(changedFrom row: Int, completion: (@Sendable () -> Void)? = nil) {
@@ -609,16 +750,17 @@ final class ChatSession: ObservableObject {
     }
 
     var skillImprover: ((String) async throws -> SkillDraft)? {
-        guard !isCaptioning, !studioAdapterControlsDisabled, !catalog.checkingModel,
+        guard !defaultIsCaptioning, !studioAdapterControlsDisabled, !catalog.checkingModel,
               catalog.isRemote || catalog.current != nil else { return nil }
         return { [weak self] request in
             guard let self, !self.studioAdapterControlsDisabled else { throw NoikosError("Сначала завершите текущий ответ.") }
-            guard !self.isCaptioning else { throw NoikosError("Выберите модель для работы с текстом.") }
+            guard !self.defaultIsCaptioning else { throw NoikosError("Выберите модель для работы с текстом.") }
             self.improvingSkill = true
             defer { self.improvingSkill = false }
             let messages = [Turn(role: "system", text: SkillDraft.generationSystemPrompt),
                             Turn(role: "user", text: SkillDraft.generationPrompt(for: request))]
-            var options = LocalOptions(contextLimit: self.contextLimit, temperature: 0, maxOutputTokens: 1024)
+            let limit = self.settings.effectiveLimit(self.defaultCapabilities)
+            var options = LocalOptions(contextLimit: limit, temperature: 0, maxOutputTokens: 1024)
             let reply: Reply
             if self.catalog.isRemote {
                 var profile = self.catalog.remoteProfile
@@ -628,7 +770,7 @@ final class ChatSession: ObservableObject {
                                                          tools: [], options: options, onText: { _ in })
             } else if let model = self.catalog.current {
                 options.adapter = try self.activeAdapter(for: model)
-                reply = try await self.engine.generate(file: model.localURL, family: model.family, messages: messages,
+                reply = try await self.engine.generate(file: self.catalog.installedWeightURL(model), family: model.family, messages: messages,
                                                        tools: [], thinking: false, forceTool: false, options: options, onText: { _ in })
             } else { throw NoikosError("Сначала выберите модель.") }
             try Task.checkCancellation()
@@ -639,14 +781,11 @@ final class ChatSession: ObservableObject {
     func didCreateSkill(_ id: String) {
         guard let skill = skills.skills.first(where: { $0.id == id }) else { return }
         let title = skill.title
-        let autoSelect = toolsEnabled && skills.isEnabled(id)
-        let note = autoSelect ? "Он выбран для следующего сообщения." : "Его можно выбрать в меню «Навыки»."
+        let note = "Он будет доступен в новых чатах."
         if let row = items.indices.last, items[row].toolTurns.contains(where: { $0.calls.contains { $0.name == "create_skill" } }) {
             items[row].text = "Навык «" + title + "» сохранён. " + note
             saveChat(changedFrom: row)
         }
-        selectedSkill = autoSelect ? id : nil
-        selectedGroup = nil
         refreshServers()
     }
 
@@ -669,14 +808,14 @@ final class ChatSession: ObservableObject {
     }
 
     var canContinueReply: Bool {
-        guard !busy, !catalog.checkingModel, draft.isEmpty, attachments.isEmpty,
+        guard !busy, modelReady, !checkingConversationModel, draft.isEmpty, attachments.isEmpty,
               selectedSkill == nil, selectedGroup == nil, items.count - contextStart >= 2,
               let last = items.last, last.interruption == .outputLimit,
               !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               currentScope == scope(for: selectedRemote),
               let original = originalQuestionIndex(before: items.count - 1),
               !isCaptioning || items[original].attachments.first?.hasPhoto == true else { return false }
-        return catalog.isRemote || (catalog.current != nil && last.modelSHA256 == catalog.current?.sha256)
+        return usesRemote || (conversationModel != nil && last.modelSHA256 == conversationModel?.sha256)
     }
 
     func continueReply() {
@@ -684,7 +823,18 @@ final class ChatSession: ObservableObject {
         send(continuing: true)
     }
 
-    var usesQRScanner: Bool { !isCaptioning && toolsEnabled && selectedSkill == "qr" }
+    var canScanQR: Bool { !isCaptioning && allowsTools && selectedRemote?.tools != false && isSkillAvailable("qr") }
+    var usesQRScanner: Bool { !isCaptioning && allowsTools && selectedSkill == "qr" }
+
+    func addQRPhoto(_ photo: Attachment) {
+        guard canScanQR else {
+            error = "Сканирование QR недоступно для этого чата."
+            return
+        }
+        var scan = photo
+        scan.qrOnly = true
+        attachments.append(scan)
+    }
 
     func addAttachments(_ added: [Attachment]) {
         attachments += added
@@ -702,7 +852,7 @@ final class ChatSession: ObservableObject {
     func restoreDraft(from item: ChatItem) {
         draft = item.text
         attachments = item.attachments
-        if item.localQR == true, toolsEnabled, !isCaptioning, selectedRemote?.tools != false, isSkillAvailable("qr") {
+        if item.localQR == true, canScanQR {
             selectedGroup = nil
             selectedSkill = "qr"
         }
@@ -729,15 +879,27 @@ final class ChatSession: ObservableObject {
         guard !text.isEmpty || !attachments.isEmpty else { return }
         syncModel()
         var profile = selectedRemote
-        let features = capabilities
+        let model = conversationModel
+        guard modelReady else {
+            if let id = configuration?.localModelID, configuration?.localProjectorID != nil,
+               catalog.installedModel(id) != nil {
+                error = "Верните исходный модуль зрения этой модели или начните новый чат."
+            } else if profile != nil && configuration?.requiresProviderKey == true {
+                error = "Верните ключ исходного сервера чата."
+            } else {
+                error = hasStarted ? "Модель этого чата недоступна. Верните её в настройках или начните новый чат."
+                    : "Сначала выберите модель."
+            }
+            return
+        }
+        guard !checkingConversationModel else { error = "Подождите, проверяю возможности модели."; return }
+        let options = configuration?.settings ?? legacyGenerationSettings(for: model, remote: profile)
+        let features = configuration?.capabilities ?? modelCapabilities(for: model, remote: profile, settings: options)
         switch features.thinking {
-        case .effort: profile?.reasoning = settings.effort
-        case .toggle: profile?.reasoning = settings.thinking ? .medium : RemoteProfile.Reasoning.none
+        case .effort: profile?.reasoning = options.effort
+        case .toggle: profile?.reasoning = options.thinking ? .medium : RemoteProfile.Reasoning.none
         default: profile?.reasoning = .automatic
         }
-        let model = catalog.current
-        guard profile != nil || model != nil else { error = "Сначала выберите модель."; return }
-        guard !catalog.checkingModel else { error = "Подождите, проверяю возможности модели."; return }
         let caption = isCaptioning
         let originals = continuing && caption ? items[items.count - 2].attachments : attachments
         if originals.contains(where: { $0.photoUnavailable == true && (caption || $0.recoveredPhotoText == nil) }) {
@@ -749,8 +911,9 @@ final class ChatSession: ObservableObject {
             return
         }
         let localQR = usesQRScanner && originals.contains(where: \.isPhoto)
-        if !localQR && originals.contains(where: { $0.qrOnly == true }) {
-            error = "Для сканирования на iPhone выберите навык QR. Чтобы отправить фото модели, выберите «Автовыбор» или прикрепите его заново."
+        let hasScan = originals.contains { $0.qrOnly == true }
+        if hasScan && !canScanQR {
+            error = "Сканирование QR недоступно для этого чата. Уберите QR-фото или откройте новый чат."
             return
         }
         let projector = profile == nil && (features.vision || caption) ? model.flatMap(catalog.installedProjectorURL) : nil
@@ -760,14 +923,14 @@ final class ChatSession: ObservableObject {
                 : "Этот модуль зрения несовместим с выбранной моделью."
             return
         }
-        if !caption, !localQR, model?.projector != nil, !features.vision, attachments.contains(where: \.hasPhoto) {
+        if !caption, !localQR, model?.projector != nil, !features.vision, attachments.contains(where: { $0.hasPhoto && $0.qrOnly != true }) {
             error = "Для этой модели нужен модуль зрения. Проверьте его в списке моделей."
             return
         }
         var question = text
         if question.isEmpty {
             if caption { question = LocalPrompt.captionRequest }
-            else { question = localQR ? "Распознай QR-код на фото." : "Разбери вложения." }
+            else { question = localQR || hasScan ? "Распознай QR-код на фото." : "Разбери вложения." }
         }
         var item = ChatItem(user: true, text: question, attachments: originals)
         if continuing { item.continuesPrevious = true }
@@ -775,9 +938,9 @@ final class ChatSession: ObservableObject {
         item.analyzesPhotos = features.vision && !localQR
         if localQR { item.localQR = true }
         item.context = question
-        let enabled = !caption && toolsEnabled && (profile?.tools ?? true)
-        let pinnedSkill = !caption && toolsEnabled ? selectedSkill : nil
-        let pinnedGroup = !caption && toolsEnabled ? selectedGroup : nil
+        let enabled = !caption && allowsTools && (profile?.tools ?? true)
+        let pinnedSkill = !caption && allowsTools ? (hasScan ? "qr" : selectedSkill) : nil
+        let pinnedGroup = pinnedSkill == nil && !caption && allowsTools ? selectedGroup : nil
         let textSkill = availableSkills.contains { $0.id == pinnedSkill && $0.isAuthored }
         if !enabled && (pinnedGroup != nil || (pinnedSkill != nil && !textSkill)) {
             error = "Включите поддержку инструментов в настройках сервера."
@@ -785,20 +948,29 @@ final class ChatSession: ObservableObject {
         }
         let adapter: LocalAdapter?
         do {
-            adapter = profile == nil && !caption ? try activeAdapter(for: model) : nil
+            if let configuration {
+                adapter = try configuration.adapter.map(studioAdapterLibrary.resolve)
+            } else {
+                adapter = profile == nil && !caption ? try activeAdapter(for: model) : nil
+            }
         } catch {
             self.error = error.localizedDescription
             return
         }
-        let request = GenerationRequest(model: model, remote: profile, settings: settings, capabilities: features,
+        var requestRoles = roles
+        requestRoles[roles.selected] = rolePrompt
+        let request = GenerationRequest(model: model, remote: profile, settings: options, capabilities: features,
                                         weight: model.map(catalog.installedWeightURL),
-                                        projector: features.vision ? projector : nil, adapter: adapter, roles: roles)
+                                        projector: features.vision ? projector : nil, adapter: adapter, roles: requestRoles,
+                                        chatBoundRemote: profile != nil,
+                                        requiresProviderKey: configuration?.requiresProviderKey ??
+                                            profile?.providerID.map { catalog.hasKey(for: $0) } ?? false)
         let continuation: ContextMemory.Continuation?
         if continuing {
             guard let original = originalQuestionIndex(before: items.count - 1) else { return }
             do {
                 continuation = try .init(items: items, original: original, memory: memory, instruction: text,
-                                         role: roles.selected, rolePrompt: roles[roles.selected],
+                                         role: roles.selected, rolePrompt: rolePrompt,
                                          vision: features.vision, caption: caption, limit: request.limit)
             } catch {
                 self.error = error.localizedDescription
@@ -806,6 +978,13 @@ final class ChatSession: ObservableObject {
             }
         } else {
             continuation = nil
+        }
+        if configuration == nil {
+            configuration = newConfiguration(for: model, remote: profile, settings: options, capabilities: features, adapter: adapter)
+        } else if configuration?.capabilities == nil {
+            configuration?.capabilities = features
+            configuration?.localFamily = model?.family
+            configuration?.localProjectorID = features.vision ? model?.projector?.sha256 : nil
         }
         prepareContext(for: profile)
         var answer = ChatItem(user: false)
@@ -827,16 +1006,16 @@ final class ChatSession: ObservableObject {
                     _ = try await generate(request, messages: [turn], tools: [],
                                            canCompact: false, measurement: &measurement)
                 } catch LocalEngineError.promptTooLong {
-                    throw NoikosError("Запрос не помещается в контекст. Сократите инструкцию или увеличьте окно в параметрах модели.")
+                    throw NoikosError("Запрос не помещается в контекст. Сократите инструкцию.")
                 }
                 return
             }
-            if !localQR && !features.vision && originals.contains(where: \.hasPhoto) {
+            if !localQR && !features.vision && originals.contains(where: { $0.hasPhoto && $0.qrOnly != true }) {
                 items[items.count - 1].status = "Распознаю фото на iPhone…"
                 let recognition = Task.detached(priority: .userInitiated) {
                     try originals.map { file in
                         try Task.checkCancellation()
-                        return try file.recognizingPhoto()
+                        return file.qrOnly == true ? file : try file.recognizingPhoto()
                     }
                 }
                 let results = try await withTaskCancellationHandler(operation: { try await recognition.value },
@@ -844,7 +1023,7 @@ final class ChatSession: ObservableObject {
                 try Task.checkCancellation()
                 items[items.count - 2].attachments = results
                 saveChat(changedFrom: items.count - 2)
-                if results.contains(where: { $0.hasPhoto && $0.recognized.isEmpty }) {
+                if results.contains(where: { $0.hasPhoto && $0.qrOnly != true && $0.recognized.isEmpty }) {
                     throw NoikosError("iPhone не распознал текст или объекты. Выберите модель с поддержкой фото и повторите запрос.")
                 }
             }
@@ -886,11 +1065,11 @@ final class ChatSession: ObservableObject {
                    try await context.makeRoom(limit: measurement?.limit ?? request.limit, autoCompact: request.settings.autoCompact) {
                     continue
                 }
-                // No text was generated. Leave the original button available after a window change.
+                // No text was generated. Preserve the original interrupted answer.
                 items.removeLast(2)
                 let advice = request.settings.autoCompact
-                    ? "Увеличьте окно в параметрах модели или сократите материалы и повторите исходный запрос."
-                    : "Включите автосжатие или увеличьте окно в параметрах модели и нажмите «Продолжить»."
+                    ? "Сократите материалы и повторите исходный запрос в новом чате."
+                    : "Откройте новый чат с автосжатием и повторите исходный запрос."
                 error = "Запрос с исходными материалами не помещается в контекст. " + advice
                 return
             }
@@ -951,26 +1130,19 @@ final class ChatSession: ObservableObject {
     }
 
     private func loadSkill(_ id: String) throws -> ActiveSkill {
-        try skills.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": id]))
+        guard availableSkills.contains(where: { $0.id == id }) else {
+            throw NoikosError("Навык недоступен в этом чате.")
+        }
+        return try skills.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": id]), permitted: permittedSkills)
     }
 
     // Explicit local preview from the picker. It never submits a prompt,
     // changes the selected tool or registers a skill server.
     func openCard(_ id: String) async throws -> Artifact {
         guard skills.canOpenCard(id) else { throw NoikosError("Карточка недоступна без параметров.") }
-        let skill = try loadSkill(id)
-        let deck = try await quizDeck(for: skill, arguments: [:])
+        let skill = try skills.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": id]))
         try Task.checkCancellation()
-        return try skill.render([:], quiz: deck)
-    }
-
-    private func quizDeck(for skill: ActiveSkill, arguments: [String: Any]) async throws -> QuizDeck? {
-        guard (skill.cardSkillID ?? skill.id) == "quiz", skill.tool?.name == "render_quiz" else { return nil }
-        if skill.isAuthored && !skill.requestedTools.contains("kiwix_search") {
-            return QuizDeck(notice: "В навыке не выбран Kiwix.")
-        }
-        guard hub.kiwixEnabled else { return QuizDeck(notice: "Kiwix выключен.") }
-        return try await hub.kiwix.quiz(topic: arguments["topic"] as? String ?? "")
+        return try skill.render([:])
     }
 
     private func updateActiveServers() {
@@ -978,6 +1150,9 @@ final class ChatSession: ObservableObject {
     }
 
     private func activate(_ skill: ActiveSkill, callID: String? = nil, continuing: Bool = false) throws {
+        guard availableSkills.contains(where: { $0.id == skill.id }) else {
+            throw NoikosError("Навык недоступен в этом чате.")
+        }
         try SkillRuntime.check(skill)
         if let tool = skill.renderer, tool.name == ChatToolCatalog.toolName || hub.specs().contains(where: { $0.name == tool.name }) {
             throw NoikosError("Имя инструмента навыка совпадает со встроенным.")
@@ -1002,7 +1177,7 @@ final class ChatSession: ObservableObject {
         if let source = skill.source, !tools.contains(where: source.includes) {
             throw NoikosError("Источник «\(source.rawValue)» недоступен. Проверьте настройки.")
         }
-        guard skill.servers.isEmpty || hub.mcpEnabled && skill.servers.allSatisfy(hub.isApproved) else {
+        guard skill.servers.isEmpty || allowsMCP && skill.servers.allSatisfy(hub.isApproved) else {
             throw NoikosError("Включите MCP и разрешите серверы навыка в настройках «Инструменты и MCP».")
         }
         let names = Set(tools.map(\.name))
@@ -1016,8 +1191,8 @@ final class ChatSession: ObservableObject {
         let index = items.count - 1
         var previousRenderer: String?
         if let pinnedSkill {
-            try activate(allowTools ? loadSkill(pinnedSkill) : skills.activateTextOnly(pinnedSkill))
-        } else if allowTools, toolsEnabled, pinnedGroup == nil, index - 3 >= contextStart,
+            try activate(allowTools ? loadSkill(pinnedSkill) : skills.activateTextOnly(pinnedSkill, permitted: permittedSkills))
+        } else if allowTools, allowsTools, pinnedGroup == nil, index - 3 >= contextStart,
                   items[index - 3].unavailable != true, items[index - 2].unavailable != true,
                   items[index - 2].allowsCardContinuation, let recent = items[index - 2].recentCard,
                   let skill = try? loadSkill(recent.skillID), skill.id == recent.skillID,
@@ -1034,7 +1209,8 @@ final class ChatSession: ObservableObject {
         var loadedCategories: [ChatToolCatalog.Category] = []
         var renderedInstantSkills = Set<String>()
         var webUnavailable = false
-        let searchProvider = hub.webSearchProvider
+        let search = searchSettings
+        let searchProvider = search.provider
         let links = ArticleLinks(items[index - 1].text, offline: searchProvider == .noikos)
         let internetRestricted = links.forbidsInternet
         let blockOnlineWeb = internetRestricted && searchProvider != .noikos
@@ -1058,9 +1234,7 @@ final class ChatSession: ObservableObject {
                                                         webUnavailable: webUnavailable, blockOnlineWeb: blockOnlineWeb,
                                                         loaded: loadedCategories)
             var reader: ChatGuidance.ReaderState? = readingFinished ? .finished : nil
-            if searchProvider != hub.webSearchProvider {
-                tools.removeAll(where: ToolGroup.web.includes)
-            } else if links.forbidsReading || (links.urls.isEmpty && savedReadURLs.isEmpty) {
+            if links.forbidsReading || (links.urls.isEmpty && savedReadURLs.isEmpty) {
                 if !links.forbidsReading, tools.contains(where: { $0.name == "web_read" }) {
                     reader = searchProvider == .noikos ? .needsSavedLink : .needsLink
                 }
@@ -1068,7 +1242,7 @@ final class ChatSession: ObservableObject {
             }
             if pageReads > 0 { tools.removeAll { $0.name != "web_read" } }
             if searchProvider == .noikos, let readerIndex = tools.firstIndex(where: { $0.name == "web_read" }) {
-                let allowFresh = hub.noikosAllowsFreshRead && !internetRestricted
+                let allowFresh = (search.allowsFreshRead && hub.noikosAllowsFreshRead) && !internetRestricted
                 tools[readerIndex] = CoreToolSpecs.savedWebRead(allowFresh: allowFresh)
             }
             // A user-authored skill defines its own output language and format.
@@ -1089,7 +1263,7 @@ final class ChatSession: ObservableObject {
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
                                         automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
-                                        roleID: role.rawValue, reader: reader,
+                                        roleID: role.rawValue, rolePromptVersion: 3, reader: reader,
                                         savedSearchReadAttempted: searchProvider == .noikos && !savedReadURLs.isEmpty ? pageReads > 0 : nil)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
@@ -1114,7 +1288,7 @@ final class ChatSession: ObservableObject {
             if generatedWith == nil { generation = ChatGeneration(.automatic) }
             let names = generatedWith ?? []
             if names.contains(ToolSpec.activationName) {
-                let ids = skills.enabledSkills.map(\.id).filter { !runtime.directIDs.contains($0) }
+                let ids = availableSkills.map(\.id).filter { !runtime.directIDs.contains($0) }
                 generation.indexedSkills = skills.bundledIDs(in: ids)
             }
             toolNamesByStep.append(names)
@@ -1158,9 +1332,6 @@ final class ChatSession: ObservableObject {
                     guard available.contains(where: { $0.name == call.name }) else {
                         throw NoikosError("Инструмент больше недоступен.")
                     }
-                    if ToolGroup.web.toolNames.contains(call.name), searchProvider != hub.webSearchProvider {
-                        throw NoikosError("Поисковая система изменилась. Повторите запрос.")
-                    }
                     if call.name == ChatToolCatalog.toolName {
                         guard let name = call.arguments[ChatToolCatalog.categoryArgument] as? String,
                               let category = ChatToolCatalog.Category(rawValue: name),
@@ -1178,7 +1349,8 @@ final class ChatSession: ObservableObject {
                             pinnedGroup == nil && pinnedSkill == nil && !active.values.contains(where: \.isAuthored) &&
                             available.contains(where: ToolGroup.kiwix.includes)
                         result = try await execute(call, remote: request.remote != nil, limit: request.limit,
-                                                   preceding: messages + toolRound, savedReadURLs: savedReadURLs, includeKiwix: includeKiwix)
+                                                   preceding: messages + toolRound, savedReadURLs: savedReadURLs, includeKiwix: includeKiwix,
+                                                   search: search)
                         if searchProvider == .noikos, call.name == "web_search",
                            let pages = items[index].activities.last?.search?.pages {
                             savedReadURLs.formUnion(pages.map(\.url))
@@ -1227,7 +1399,7 @@ final class ChatSession: ObservableObject {
                         failure["tool"] = call.name
                         if call.arguments["fresh"] as? Bool == true {
                             failure["next_step"] = "Ответь по уже полученным сохранённым источникам, если их достаточно. Укажи, что подтвердить не удалось."
-                        } else if searchProvider == .noikos && hub.noikosAllowsFreshRead && !internetRestricted {
+                        } else if searchProvider == .noikos && (search.allowsFreshRead && hub.noikosAllowsFreshRead) && !internetRestricted {
                             failure["next_step"] = "Если нужна именно эта страница, можно запросить её оригинал с fresh=true."
                         } else {
                             failure["next_step"] = "Сообщи причину сбоя. Если нужен текст страницы, предложи прислать его или приложить файл."
@@ -1265,7 +1437,7 @@ final class ChatSession: ObservableObject {
                              renderedInstantSkills: Set<String>, webUnavailable: Bool,
                              blockOnlineWeb: Bool, loaded: [ChatToolCatalog.Category]) throws -> [ToolSpec] {
         let authored = active.values.first(where: \.isAuthored)
-        guard allowTools && toolsEnabled else {
+        guard allowTools && allowsTools else {
             if let authored, !authored.requestedTools.isEmpty {
                 throw NoikosError("Для выбранных источников навыка нужно включить инструменты.")
             }
@@ -1286,7 +1458,7 @@ final class ChatSession: ObservableObject {
         } else if pinnedSkill != nil {
             throw NoikosError("Выбранный навык больше недоступен.")
         } else {
-            tools += skills.specs(excluding: runtime.directIDs)
+            tools += skills.specs(excluding: runtime.directIDs, permitted: permittedSkills)
             tools.append(SkillDraft.creationTool)
             let required = Set(active.values.flatMap(\.requestedTools))
             let grouped = ChatToolCatalog(specs: tools, loaded: loaded).specs
@@ -1445,7 +1617,7 @@ final class ChatSession: ObservableObject {
             try Task.checkCancellation()
             let previous = context.history(items, for: candidate)
             let exchanges = previous.count(where: { $0.1.role == "user" })
-            let prompt = candidate.prompt(system: system, history: previous, current: current, includeRecap: context.includeRecap)
+            let prompt = context.prompt(system: system, history: previous, current: current, tools: tools, memory: candidate)
             let earlyLimit = autoCompact && context.allowSoftLimit &&
                 (exchanges > 1 || !ContextMemory.searchCallIDs(current).isEmpty)
             var measurement: ContextUsage?
@@ -1515,7 +1687,8 @@ final class ChatSession: ObservableObject {
                 remote.reasoning = remote.briefReasoning
                 options.temperature = nil
                 return try await RemoteEngine.generate(profile: remote, messages: messages, tools: [],
-                                                       options: options, onText: { _ in }).text
+                                                       options: options, chatBound: request.chatBoundRemote,
+                                                       requiresKey: request.requiresProviderKey, onText: { _ in }).text
             }
             guard let model = request.model, let weight = request.weight else { throw NoikosError("Выберите модель.") }
             options.adapter = request.adapter
@@ -1557,12 +1730,12 @@ final class ChatSession: ObservableObject {
     }
 
     private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn],
-                         savedReadURLs: Set<URL>, includeKiwix: Bool) async throws -> String {
+                         savedReadURLs: Set<URL>, includeKiwix: Bool, search: ChatSearchSettings) async throws -> String {
         let row = items.count - 1
         let idx = items[row].activities.count
         let detail = Self.json(call.arguments)
         let binding = runtime.binding(call.name)
-        let localSearch = hub.webSearchProvider == .noikos && ToolGroup.web.toolNames.contains(call.name)
+        let localSearch = search.provider == .noikos && ToolGroup.web.toolNames.contains(call.name)
         let searchTitle = includeKiwix ? "Noikos Search + Kiwix" : "Noikos Search"
         let title = localSearch ? searchTitle : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
@@ -1571,13 +1744,14 @@ final class ChatSession: ObservableObject {
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
                                            writeState: mutates ? .awaitingApproval : nil, callID: call.id))
         do {
-            let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs)
+            let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs, search: search,
+                                                   webAllowed: configuration?.toolNames.contains("web_read"))
             let privateRead = remote && readsPersonalData
             let outbound = freshURL != nil || !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
                 !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
             }
             if mutates || privateRead || outbound {
-                let searchProvider = hub.webSearchProvider
+                let searchProvider = search.provider
                 var explanation = privateRead ? "Результат получит внешний сервер модели.\n\n" : ""
                 if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
                 if call.name == "web_search", !localSearch {
@@ -1605,9 +1779,6 @@ final class ChatSession: ObservableObject {
                     if freshURL != nil { throw NoikosError("Загрузка оригинала отменена.") }
                     throw ToolApprovalDenied()
                 }
-                if ToolGroup.web.toolNames.contains(call.name), searchProvider != hub.webSearchProvider {
-                    throw NoikosError("Поисковая система изменилась. Подтвердите новый запрос.")
-                }
             }
             if mutates {
                 items[row].activities[idx].writeState = .executing
@@ -1615,13 +1786,13 @@ final class ChatSession: ObservableObject {
             }
             try Task.checkCancellation()
             let result: String
-            guard toolsEnabled else { throw NoikosError("Инструменты выключены.") }
+            guard allowsTools else { throw NoikosError("Инструменты выключены.") }
             if let binding {
                 guard runtime.isCurrent(binding) else { throw NoikosError("Инструмент навыка отключён.") }
-                let output = try await binding.invoke(call, hub: hub)
+                let output = try await binding.invoke(call, hub: hub, mcpEnabled: allowsMCP)
                 // A cancellation after a successful write must not erase the receipt.
                 if !mutates { try Task.checkCancellation() }
-                if toolsEnabled, runtime.isCurrent(binding) {
+                if allowsTools, runtime.isCurrent(binding) {
                     let response = runtime.present(output, via: binding)
                     if let card = response.card {
                         items[row].artifacts.append(card)
@@ -1640,9 +1811,9 @@ final class ChatSession: ObservableObject {
                 pendingSkillDraft = try SkillDraft.proposal(call)
                 result = "Черновик готов. Только пользователь может сохранить его в редакторе."
             } else if call.name == SkillLibrary.listingName {
-                result = skills.catalog(call.arguments, excluding: Set(active.keys).union(runtime.directIDs))
+                result = skills.catalog(call.arguments, excluding: Set(active.keys).union(runtime.directIDs), permitted: permittedSkills)
             } else if call.name == SkillLibrary.activationName {
-                let skill = try skills.activate(call)
+                let skill = try skills.activate(call, permitted: permittedSkills)
                 try activate(skill, callID: call.id)
                 if skill.instant {
                     result = "Открыта карточка «" + (call.arguments["name"] as? String ?? skill.id) + "»."
@@ -1657,9 +1828,8 @@ final class ChatSession: ObservableObject {
                     items[row].recordCard("Открыта карточка «" + artifact.title + "».")
                 }
             } else if let skill = active.values.first(where: { $0.renderer?.name == call.name }) {
-                let deck = try await quizDeck(for: skill, arguments: call.arguments)
                 try Task.checkCancellation()
-                let artifact = try skill.render(call.arguments, quiz: deck)
+                let artifact = try skill.render(call.arguments)
                 if skill.standaloneCard {
                     let previous = items[row].recentCard
                     items[row].recentCard = .init(skillID: skill.id,
@@ -1667,15 +1837,8 @@ final class ChatSession: ObservableObject {
                                                   rendered: true)
                 }
                 items[row].artifacts.append(artifact)
-                if let deck {
-                    let source = deck.questions.isEmpty ? "Встроенные вопросы. " + (deck.notice ?? "") :
-                        "Вопросов из Kiwix — \(deck.questions.count)."
-                    result = "Викторина открыта. " + source +
-                        " Вопросы и ответы доступны только игрокам внутри карточки. Предложи нажать «Начать игру»."
-                } else {
-                    let shown = "Карточка «" + artifact.title + "» показана в чате."
-                    result = shown + " " + (artifact.initialResult ?? "Дальнейшие действия в ней видит только пользователь.")
-                }
+                let shown = "Карточка «" + artifact.title + "» показана в чате."
+                result = shown + " " + (artifact.initialResult ?? "Дальнейшие действия в ней видит только пользователь.")
                 items[row].recordCard(skill.instant ? "Открыта карточка «" + title + "»." : detail)
             } else {
                 guard availableTools.contains(where: { $0.name == call.name }) else {
@@ -1687,7 +1850,10 @@ final class ChatSession: ObservableObject {
                 let free = ContextUsage(tokens: occupied, limit: limit).hardInputLimit - occupied
                 let documentBudget = min(limit, max(225, free - 128)) * 2
                 let response = try await hub.execute(call, question: items[row - 1].text, savedReadURLs: savedReadURLs,
-                                                     contextLimit: limit, toolResultBytes: documentBudget, freshReadApproved: freshURL != nil)
+                                                     contextLimit: limit, toolResultBytes: documentBudget, freshReadApproved: freshURL != nil,
+                                                     search: search, manualServerIDs: configuration?.manualServerIDs,
+                                                     kiwixArchiveIDs: configuration?.kiwixArchiveIDs, documentScope: configuration?.documentScope,
+                                                     allowedNames: configuration?.toolNames, mcpEnabled: allowsMCP)
                 if !mutates { try Task.checkCancellation() }
                 if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))
@@ -1701,15 +1867,15 @@ final class ChatSession: ObservableObject {
                     if call.name == "web_read", call.arguments["offset"] != nil {
                         try evidence.pages.first?.checkContinuation(after: items[row].activities)
                     }
-                    if includeKiwix, toolsEnabled, hub.kiwixEnabled, hub.kiwix.enabledCount > 0,
+                    if includeKiwix, allowsTools, permitsKiwix, hub.kiwix.hasEnabledArchives(in: configuration?.kiwixArchiveIDs),
                        let query = call.arguments["query"] as? String {
                         let match = try? await hub.kiwix.search(query.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                                question: items[row - 1].text)
+                                                                question: items[row - 1].text, scope: configuration?.kiwixArchiveIDs)
                         try Task.checkCancellation()
-                        guard toolsEnabled, hub.webEnabled, hub.webSearchProvider == .noikos else {
+                        guard allowsTools, configuration?.toolNames.contains("web_search") ?? hub.webEnabled else {
                             throw NoikosError("Настройки поиска изменились.")
                         }
-                        if hub.kiwixEnabled, hub.kiwix.enabledCount > 0 {
+                        if permitsKiwix, hub.kiwix.hasEnabledArchives(in: configuration?.kiwixArchiveIDs) {
                             evidence = SearchEvidence(provider: evidence.provider + " + Kiwix", pages: evidence.pages,
                                                       articles: match?.results ?? [], unavailable: match?.unavailable ?? ["Kiwix"])
                             let seen = Set(items[row].references.map(\.id))

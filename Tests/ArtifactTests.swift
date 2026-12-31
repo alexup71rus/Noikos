@@ -36,6 +36,27 @@ final class ArtifactTests: XCTestCase {
         XCTAssertEqual(independent, ["start", ""])
     }
 
+    @MainActor func testLongCardInputSurvivesPageEviction() async throws {
+        let store = ArtifactPageStore(limit: 1)
+        let card = Self.interactiveCard()
+        let initial = store.page(for: card)
+        try await waitForCard(initial)
+        let text = String(repeating: "данные: ", count: 2_000)
+        _ = try await initial.callAsyncJavaScript("""
+            const entry = document.getElementById('entry');
+            entry.value = text;
+            const actions = window.webkit.messageHandlers.actions;
+            actions.postMessage({type:'input', path:[0], value:entry.value, key:''});
+            actions.postMessage({type:'click', path:[1], value:'', key:''});
+            """, arguments: ["text": text], in: nil, contentWorld: .world(name: "NoikosArtifactState"))
+        _ = store.page(for: Self.interactiveCard())
+        let restored = store.page(for: card)
+        try await waitForCard(restored)
+        let state = try await cardState(restored)
+        XCTAssertEqual(state.first, text)
+        XCTAssertFalse(state.last?.isEmpty ?? true)
+    }
+
     @MainActor func testArtifactPageStateStaysInItsChat() async throws {
         let card = Self.interactiveCard()
         let first = ArtifactPageStore(limit: 1)
@@ -113,8 +134,10 @@ final class ArtifactTests: XCTestCase {
         let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: library, hub: hub, defaults: store)
         chat.toolsEnabled = false
         chat.draft = "Сохранить черновик"
-        let local = ["astronomy", "beacons", "chart", "converter", "diagram", "expenses", "game",
-                     "loom", "qr", "quiz", "randomizer", "recipes", "trip"]
+        let local = ["chart", "converter", "diagram", "expenses", "qr", "randomizer", "recipes"]
+        for id in ["astronomy", "game", "beacons", "loom", "quiz", "trip"] {
+            XCTAssertFalse(library.skills.contains { $0.id == id })
+        }
         for id in local {
             XCTAssertTrue(library.canOpenCard(id), id)
             let card = try await chat.openCard(id)
@@ -147,11 +170,11 @@ final class ArtifactTests: XCTestCase {
         for info in library.enabledSkills {
             XCTAssertTrue(first.contains(info.title), info.title)
         }
-        let query = ["query": "кубики"]
+        let query = ["query": "командам"]
         let result = library.catalog(query)
         XCTAssertTrue(result.contains("Рандомайзер"))
         XCTAssertFalse(result.contains("Астрономия"))
-        for id in ["astronomy", "converter", "diagram", "expenses", "qr", "quiz", "randomizer", "recipes", "trip"] {
+        for id in ["converter", "diagram", "expenses", "qr", "randomizer", "recipes"] {
             let skill = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": id]))
             XCTAssertFalse(skill.instant)
             XCTAssertEqual(skill.tool?.name, "render_" + id)
@@ -167,22 +190,23 @@ final class ArtifactTests: XCTestCase {
             }
             if id == "randomizer" {
                 XCTAssertNil(try skill.render(["count": 3]).initialResult)
-                XCTAssertNil(try skill.render(["mode": "teams", "count": 3, "sides": 8]).initialResult)
-                let dice = try skill.render(["count": 3, "sides": 8])
-                let html = dice.html.components(separatedBy: "application/octet-stream\">")
+                XCTAssertNil(try skill.render(["mode": "teams", "count": 3]).initialResult)
+                let numbers = try skill.render(["mode": "numbers", "count": 3, "min": -1, "max": 1, "unique": true])
+                let html = numbers.html.components(separatedBy: "application/octet-stream\">")
                 let base64 = try XCTUnwrap(html.last?.components(separatedBy: "</script>").first)
                 let bytes = try XCTUnwrap(Data(base64Encoded: base64))
                 let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
                 let roll = try XCTUnwrap(payload["initialRoll"] as? [Int])
-                XCTAssertEqual(payload["mode"] as? String, "dice")
-                XCTAssertEqual(roll.count, 3)
-                XCTAssertTrue(roll.allSatisfy { (1...8).contains($0) })
-                XCTAssertTrue(dice.initialResult?.contains("Сумма: " + String(roll.reduce(0, +))) == true)
-                XCTAssertThrowsError(try skill.render(["mode": "dice", "count": 13]))
-                XCTAssertThrowsError(try skill.render(["mode": "dice", "initialRoll": [6]]))
-            }
-            if id == "quiz" {
-                XCTAssertThrowsError(try skill.render(["kiwixQuestions": []]))
+                XCTAssertEqual(payload["mode"] as? String, "numbers")
+                XCTAssertEqual(roll.sorted(), [-1, 0, 1])
+                XCTAssertTrue(numbers.initialResult?.contains(roll.map(String.init).joined(separator: ", ")) == true)
+                XCTAssertThrowsError(try skill.render(["mode": "numbers", "count": 21]))
+                XCTAssertThrowsError(try skill.render(["mode": "numbers", "initialRoll": [6]]))
+                XCTAssertThrowsError(try skill.render(["mode": "numbers", "unique": true, "min": 0, "max": 0, "count": 2]))
+                XCTAssertThrowsError(try skill.render(["mode": "teams", "items": "А\nА", "count": 2]))
+                for mode in ["wheel", "dice", "bottle"] {
+                    XCTAssertThrowsError(try skill.render(["mode": mode]))
+                }
             }
         }
         library.setEnabled(false, for: "randomizer")
@@ -219,24 +243,190 @@ final class ArtifactTests: XCTestCase {
         XCTAssertFalse(library.catalog(["query": match.summary]).contains(match.summary))
     }
 
-    @MainActor func testDiceFacesAndTotalUseOriginalRollAcrossResizing() async throws {
+    @MainActor func testOptionalCardFieldsAndExpenseTransfers() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let library = SkillLibrary(directory: directory, defaults: store)
+        @MainActor func load(_ id: String, data: [String: Any], ready: String) async throws -> WKWebView {
+            let skill = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": id]))
+            let card = try skill.render(data)
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: card.height))
+            web.loadHTMLString(card.html, baseURL: nil)
+            try await waitForCard(web, ready: ready)
+            return web
+        }
+
+        let bill = try await load("expenses", data: ["amount": 100, "people": 3], ready: """
+            document.querySelector('#detail li')?.textContent.includes('33,34') &&
+            document.getElementById('tip-row').hidden && document.querySelectorAll('[data-mode]').length === 2
+            """)
+        let withTips = try await bill.evaluateJavaScript("""
+            (() => {
+                const el = id => document.getElementById(id);
+                el('add-tip').click();
+                el('tipPercent').value = '20';
+                el('tipPercent').dispatchEvent(new Event('input', {bubbles:true}));
+                const result = el('result').textContent.includes('40,00') && !el('tip-row').hidden;
+                el('remove-tip').click();
+                return result && el('tip-row').hidden && el('detail').textContent.includes('33,34');
+            })()
+            """) as? Bool
+        XCTAssertEqual(withTips, true)
+        let shared = try await load("expenses", data: ["payments": "1000\n0", "tipPercent": 10], ready: """
+            document.querySelector('#detail li')?.textContent.includes('Участник 2 → Участник 1') &&
+            document.querySelector('#detail li').textContent.includes('500,00') &&
+            document.querySelector('.payment .name').hidden
+            """)
+        let switchModes = try await shared.evaluateJavaScript("""
+            (() => {
+                document.querySelector('#add-names').click();
+                const visible = !document.querySelector('.payment .name').hidden;
+                document.querySelector('[data-mode=split]').click();
+                return visible && !document.getElementById('tip-row').hidden && !document.getElementById('amount').value;
+            })()
+            """) as? Bool
+        XCTAssertEqual(switchModes, true)
+        _ = try await load("expenses", data: ["payments": "Аня: 10,01\nИгорь: 0"], ready: """
+            document.querySelector('#detail li')?.textContent.includes('Игорь → Аня') &&
+            !document.querySelector('.payment .name').hidden
+            """)
+        _ = try await load("chart", data: ["unit": "км"], ready: """
+            document.querySelector('#name')?.parentElement.hidden && !document.querySelector('#unit').parentElement.hidden
+            """)
+        _ = try await load("randomizer", data: ["mode": "numbers", "count": 1], ready: """
+            document.querySelector('#unique')?.hidden && !document.querySelector('#max-label').hidden
+            """)
+    }
+
+    @MainActor func testConverterUsesRussianSizesAndKeepsMeasurements() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let library = SkillLibrary(directory: directory, defaults: store)
+        let converter = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": "converter"]))
+        @MainActor func open(_ input: [String: Any]) async throws -> WKWebView {
+            let card = try converter.render(input)
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: card.height))
+            web.loadHTMLString(card.html, baseURL: nil)
+            try await waitForCard(web, ready: "document.querySelector('#category')?.value !== '' && !!document.querySelector('#category')")
+            return web
+        }
+        let shoe = try await open(["category": "shoes", "size": "42"])
+        let values = try await shoe.evaluateJavaScript("""
+        (() => {
+          const el = key => document.getElementById(key);
+          const change = (key, value, name = 'change') => {
+            el(key).value = value;
+            el(key).dispatchEvent(new Event(name, {bubbles:true}));
+          };
+          const result = () => el('result').textContent;
+          const values = [el('system').value, result(), el('equivalents').querySelector('strong').textContent];
+          change('system','EU');
+          values.push(el('size').value);
+          change('system','cm');
+          values.push(el('measure').value);
+          change('measure','27','input');
+          values.push(el('caption').textContent, el('equivalents').children.length.toString());
+          change('category','women');
+          change('system','cm');
+          change('measure','84','input');
+          values.push(result());
+          change('category','height');
+          change('feet','5','input');
+          change('inches','11','input');
+          values.push(el('cm').value);
+          change('category','shoes');
+          values.push(el('measure').value);
+          return values;
+        })()
+        """) as? [String]
+        XCTAssertEqual(values, ["RU", "26,7 см", "43⅓", "43 1/3", "26,7", "Между размерами", "2", "RU 42", "180,34", "27"])
+
+        let missing = try await open(["mode":"sizes", "category":"men", "size":"96", "from":"RU"])
+        let message = try await missing.evaluateJavaScript("document.getElementById('caption').textContent")
+        XCTAssertEqual(message as? String, "Вне сетки")
+        let tall = try await open(["category":"height", "size":"5′11″"])
+        let cm = try await tall.evaluateJavaScript("document.getElementById('cm').value")
+        XCTAssertEqual(cm as? String, "180,34")
+    }
+
+    @MainActor func testDiagramZoomFitsAndDoesNotInterceptEditorOrNormalWheel() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let library = SkillLibrary(directory: directory, defaults: defaults)
+        let skill = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": "diagram"]))
+        let card = try skill.render(["kind": "decision", "diagram":"a?: Вопрос\nb: Готово\na -> b: Да"])
+        let store = ArtifactPageStore()
+        defer { store.reset() }
+        let web = store.page(for: card)
+        web.frame = CGRect(x: 0, y: 0, width: 320, height: 492)
+        try await waitForCard(web, ready: """
+        window.noikosNativeZoom === true && !!window.noikosDiagramZoom &&
+        !!parseInt(document.querySelector('#legend').textContent)
+        """)
+        let state = try await web.callAsyncJavaScript("""
+        const el = key => document.getElementById(key);
+        const scale = () => parseInt(el('legend').textContent);
+        const initial = scale();
+        const reduced = window.noikosDiagramZoom(.75, .2, .5);
+        const smaller = scale() < initial;
+        const up = window.noikosDiagramZoom(2, .5, .5);
+        const bigger = scale() > initial;
+        document.dispatchEvent(new KeyboardEvent('keydown', {key:'0',metaKey:true,cancelable:true}));
+        const fit = scale() === initial;
+        const wheel = ctrlKey => el('viewport').dispatchEvent(new WheelEvent('wheel', {deltaY:-40,ctrlKey,cancelable:true}));
+        const untouched = wheel(false);
+        const zoomWheel = !wheel(true);
+        const enlarged = scale() > initial;
+        el('edit').click();
+        return [reduced, smaller, up, bigger, fit, untouched, zoomWheel, enlarged, !window.noikosDiagramZoom(1.25, null, null)];
+        """, arguments: [:], in: nil, contentWorld: .page) as? [Bool]
+        XCTAssertEqual(state, Array(repeating: true, count: 9))
+    }
+
+    @MainActor func testChartControlsStayInViewWhenTheCardWidens() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let library = SkillLibrary(directory: directory, defaults: store)
+        let chart = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": "chart"]))
+        let card = try chart.render(["title": "Неделя", "points": [["label": "Пн", "value": 20], ["label": "Вт", "value": 18]]])
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 304))
+        web.loadHTMLString(card.html, baseURL: nil)
+        for width in [300, 520, 360] {
+            web.frame.size.width = CGFloat(width)
+            try await waitForCard(web, ready: """
+                innerWidth === \(width) && !!document.querySelector('.controls') &&
+                document.querySelector('canvas').getBoundingClientRect().height > 80 &&
+                document.querySelector('.controls').getBoundingClientRect().bottom <= innerHeight
+                """)
+        }
+    }
+
+    @MainActor func testRandomNumbersAndTotalSurviveResizeAndReplay() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
         let library = SkillLibrary(directory: directory, defaults: store)
         let skill = try library.activate(ToolCall(name: "activate_skill", arguments: ["name": "randomizer"]))
-        for sides in [6, 8, 20, 1000] {
-            let card = try skill.render(["mode": "dice", "count": 12, "sides": sides])
+        for bound in [6, 8, 20, 1000] {
+            let card = try skill.render(["mode": "numbers", "count": 12, "min": -bound, "max": bound, "unique": true])
             let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
             web.loadHTMLString(card.html, baseURL: nil)
-            try await waitForCard(web, ready: "document.querySelectorAll('.die').length === 12")
-            let query = sides == 6 ? "[...document.querySelectorAll('.pips')].map(e => e.childElementCount)"
-                                   : "[...document.querySelectorAll('.die-number')].map(e => Number(e.textContent))"
+            try await waitForCard(web, ready: "document.querySelectorAll('#lines li').length === 12")
+            let query = "[...document.querySelectorAll('#lines li')].map(e => Number(e.textContent))"
             let faces = try await web.evaluateJavaScript(query) as? [Int]
             let values = try XCTUnwrap(faces)
             XCTAssertEqual(values.count, 12)
-            XCTAssertTrue(values.allSatisfy { (1...sides).contains($0) })
+            XCTAssertEqual(Set(values).count, 12)
+            XCTAssertTrue(values.allSatisfy { (-bound...bound).contains($0) })
             XCTAssertTrue(card.initialResult?.contains(values.map(String.init).joined(separator: ", ")) == true)
             let total = try await web.evaluateJavaScript("Number(document.querySelector('#result').textContent)") as? Int
             XCTAssertEqual(total, values.reduce(0, +))
@@ -369,17 +559,55 @@ final class ArtifactTests: XCTestCase {
         }
     }
 
-    func testQuizQuotesAndProvenance() throws {
-        let article = QuizDeck.Article(title: "Дельфин", text: "Дельфи́н — морское млекопитающее. Описание впервые напечатано в 1927 году.", archive: "Пример")
-        let deck = QuizDeck.make(articles: [article, article], alternatives: ["Слон", "Олень", "Олень", "Тигр"])
-        XCTAssertEqual(deck.questions.count, 2)
-        for question in deck.questions {
-            XCTAssertEqual(question.source, "Дельфин · Пример")
-            XCTAssertEqual(Set(question.options).count, 4)
-            let answer = question.options[question.correctIndex]
-            XCTAssertTrue(question.explanation.localizedStandardContains(answer))
-            XCTAssertFalse(question.question.localizedStandardContains(answer))
+    func testRandomizerResultsAreValidAndMatchCard() throws {
+        for _ in 0..<20 {
+            var args: [String: Any] = ["mode": "teams", "items": " А \nБ\nВ\nГ\nД\nД", "count": 2]
+            let result = try XCTUnwrap(RandomSelection.prepare(&args))
+            let teams = try XCTUnwrap(args["initialGroups"] as? [[String]])
+            XCTAssertEqual(teams.map(\.count), [3, 2])
+            XCTAssertEqual(teams.flatMap { $0 }.sorted(), ["А","Б","В","Г","Д"])
+            for team in teams { XCTAssertTrue(result.contains(team.joined(separator: ", "))) }
+            var draw: [String: Any] = ["items": "A\nB\nB\nC", "count": 2]
+            let text = try XCTUnwrap(RandomSelection.prepare(&draw))
+            let choices = try XCTUnwrap(draw["initialDraw"] as? [String])
+            XCTAssertEqual(Set(choices).count, 2)
+            XCTAssertTrue(text.contains(choices.joined(separator: ", ")))
         }
-        XCTAssertNotNil(QuizDeck.make(articles: []).notice)
+    }
+
+    @MainActor func testNativePinchIsInstalledOnlyForDiagramPages() async throws {
+        func card(with marker: String) -> Artifact {
+            Artifact(title: "Test", height: 300, html: """
+            <!doctype html><html><head>\(marker)
+            <script>window.nativePinchAtLoad = window.noikosNativeZoom === true;</script>
+            </head><body><input id="entry"></body></html>
+            """)
+        }
+        let store = ArtifactPageStore()
+        defer { store.reset() }
+        let diagram = card(with: #"<meta name="noikos-diagram" content="1">"#)
+        let web = store.page(for: diagram)
+        let other = store.page(for: card(with: ""))
+        try await waitForCard(web)
+        try await waitForCard(other)
+
+        let diagramFlag = try await web.evaluateJavaScript("window.nativePinchAtLoad")
+        let otherFlag = try await other.evaluateJavaScript("window.nativePinchAtLoad")
+        XCTAssertEqual(diagramFlag as? Bool, true)
+        XCTAssertEqual(otherFlag as? Bool, false)
+        XCTAssertFalse(other.gestureRecognizers?.contains { $0.name == "NoikosDiagramPinch" } == true)
+
+        let pinch = try XCTUnwrap(web.gestureRecognizers?.first { $0.name == "NoikosDiagramPinch" } as? UIPinchGestureRecognizer)
+        let pagePinch = try XCTUnwrap(web.scrollView.pinchGestureRecognizer)
+        XCTAssertFalse(pinch.canBePrevented(by: pagePinch))
+        XCTAssertEqual(pinch.delegate?.gestureRecognizer?(pinch, shouldRecognizeSimultaneouslyWith: pagePinch), false)
+        XCTAssertFalse(pinch.cancelsTouchesInView)
+        XCTAssertFalse(pinch.delaysTouchesBegan)
+        XCTAssertFalse(pinch.delaysTouchesEnded)
+        web.scrollView.isScrollEnabled = false
+        XCTAssertTrue(pinch.isEnabled)
+        web.scrollView.isScrollEnabled = true
+        XCTAssertTrue(store.page(for: diagram) === web)
+        XCTAssertEqual(web.gestureRecognizers?.filter { $0.name == "NoikosDiagramPinch" }.count, 1)
     }
 }

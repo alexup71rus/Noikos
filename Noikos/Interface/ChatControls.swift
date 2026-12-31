@@ -41,16 +41,18 @@ struct ModelTuning: View {
     @Environment(\.dismiss) private var dismiss
     @State private var removingAdapter: ModelStudioAdapter?
 
+    private var defaultIsCaptioning: Bool { catalog.current?.family == .joycaption }
+
     private var imageSupport: String {
         if catalog.checkingModel { return "Проверяю…" }
-        if chat.isCaptioning { return chat.capabilities.vision ? "Описание одного изображения" : "Нужен совместимый модуль зрения" }
-        if chat.capabilities.vision { return "Анализ моделью" }
+        if defaultIsCaptioning { return chat.defaultCapabilities.vision ? "Описание одного изображения" : "Нужен совместимый модуль зрения" }
+        if chat.defaultCapabilities.vision { return "Анализ моделью" }
         if catalog.current?.projector != nil { return "Нужен модуль зрения" }
         return "OCR на iPhone"
     }
 
     private var temperature: Binding<Float> {
-        Binding(get: { chat.settings.temperature ?? chat.capabilities.defaultTemperature ?? 0.7 },
+        Binding(get: { chat.settings.temperature ?? chat.defaultCapabilities.defaultTemperature ?? 0.7 },
                 set: { chat.settings.temperature = ($0 * 20).rounded() / 20 })
     }
 
@@ -60,18 +62,18 @@ struct ModelTuning: View {
                 Section {
                     Label(catalog.current?.displayName ?? catalog.remoteProfile.displayName, systemImage: catalog.isRemote ? "cloud" : "iphone")
                         .font(.headline)
-                    if chat.capabilities.thinking == .toggle {
+                    if chat.defaultCapabilities.thinking == .toggle {
                         Toggle(isOn: $chat.settings.thinking) { Label("Рассуждения", systemImage: "brain.head.profile") }
-                    } else if chat.capabilities.thinking == .effort {
+                    } else if chat.defaultCapabilities.thinking == .effort {
                         Picker("Усилие", selection: $chat.settings.effort) {
                             ForEach(catalog.remoteProfile.reasoningLevels, id: \.self) { Text($0.title).tag($0) }
                         }
-                    } else if chat.capabilities.thinking == .always {
+                    } else if chat.defaultCapabilities.thinking == .always {
                         LabeledContent("Рассуждения", value: "Всегда")
                     }
                     LabeledContent("Изображения", value: imageSupport)
                 } footer: {
-                    Text("Параметры сохраняются для этой модели и применяются со следующего запроса.")
+                    Text("Параметры сохраняются для этой модели и применяются в новых чатах.")
                 }
                 if !chat.studioAdapters.isEmpty {
                     adapterSection
@@ -80,48 +82,52 @@ struct ModelTuning: View {
                     Picker("Окно контекста", selection: $chat.settings.contextLimit) {
                         ForEach(GenerationSettings.windows, id: \.self) { amount in
                             Text("\(amount / 1024)K").tag(amount)
-                                .disabled(amount > (chat.capabilities.maxContext ?? 16384))
+                                .disabled(amount > (chat.defaultCapabilities.maxContext ?? 16384))
                         }
                     }
                     if !catalog.isRemote {
-                        LabeledContent("В памяти после ответа", value: "до \(LocalOptions.idleMinutes(for: chat.contextLimit)) мин")
+                        LabeledContent("В памяти после ответа", value: "до \(LocalOptions.idleMinutes(for: chat.settings.effectiveLimit(chat.defaultCapabilities))) мин")
                     }
-                    if !chat.isCaptioning { Toggle("Автосжатие", isOn: $chat.settings.autoCompact) }
-                    if let usage = chat.contextUsage {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
-                                Spacer()
-                                Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
-                                    .monospacedDigit()
-                            }.font(.footnote).foregroundStyle(.secondary)
-                            ProgressView(value: usage.fraction)
-                        }.padding(.vertical, 4)
-                    }
-                    if !chat.isCaptioning && !chat.memory.summary.isEmpty {
-                        DisclosureGroup("Резюме диалога") {
-                            Text(chat.memory.summary).font(.subheadline).textSelection(.enabled)
-                            if !chat.memory.earlierRequests.isEmpty {
-                                Text("Из прежних сообщений").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                                ForEach(chat.memory.earlierRequests.indices, id: \.self) { i in
-                                    Text(chat.memory.earlierRequests[i]).font(.footnote).textSelection(.enabled)
-                                }
-                            }
-                        }
-                    }
+                    if !defaultIsCaptioning { Toggle("Автосжатие", isOn: $chat.settings.autoCompact) }
                 } header: { Text("Контекст") }
                 footer: {
-                    if chat.isCaptioning {
+                    if defaultIsCaptioning {
                         Text("В окно входят текущее изображение, инструкция и описание.")
                     } else {
                         Text(chat.settings.autoCompact
                              ? "При заполнении окна на 80% сначала сокращаются результаты поиска и других инструментов. Если места всё ещё мало, модель сожмёт старые реплики. Чат и источники останутся на экране."
-                             : "Когда окно заполнится, приложение предложит увеличить его или включить сжатие.")
+                             : "При заполнении окна можно продолжить работу в новом чате.")
                     }
                     if catalog.isRemote {
                         Text("Для внешнего сервера объём запроса оценивается приблизительно.")
                     } else {
                         Text("При смене модели или нехватке памяти загрузка может потребоваться раньше.")
+                    }
+                }
+                if chat.hasStarted && (chat.contextUsage != nil || !chat.memory.summary.isEmpty) {
+                    Section("Контекст текущего чата") {
+                        if let usage = chat.contextUsage {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
+                                    Spacer()
+                                    Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
+                                        .monospacedDigit()
+                                }.font(.footnote).foregroundStyle(.secondary)
+                                ProgressView(value: usage.fraction)
+                            }.padding(.vertical, 4)
+                        }
+                        if !chat.memory.summary.isEmpty {
+                            DisclosureGroup("Резюме диалога") {
+                                Text(chat.memory.summary).font(.subheadline).textSelection(.enabled)
+                                if !chat.memory.earlierRequests.isEmpty {
+                                    Text("Из прежних сообщений").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    ForEach(chat.memory.earlierRequests.indices, id: \.self) { i in
+                                        Text(chat.memory.earlierRequests[i]).font(.footnote).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if chat.supportsTemperature {
@@ -136,7 +142,7 @@ struct ModelTuning: View {
                                     Text(temperature.wrappedValue.formatted(.number.precision(.fractionLength(2))))
                                         .foregroundStyle(.indigo).monospacedDigit()
                                 } else {
-                                    Text(chat.capabilities.defaultTemperature.map { "Авто · " + $0.formatted() } ?? "Авто")
+                                    Text(chat.defaultCapabilities.defaultTemperature.map { "Авто · " + $0.formatted() } ?? "Авто")
                                         .foregroundStyle(.secondary).font(.subheadline)
                                 }
                             }
@@ -147,7 +153,7 @@ struct ModelTuning: View {
                             } minimumValueLabel: { Text("0") } maximumValueLabel: { Text("2") }
                         }
                     } footer: {
-                        if let suggested = chat.capabilities.defaultTemperature, !catalog.isRemote {
+                        if let suggested = chat.defaultCapabilities.defaultTemperature, !catalog.isRemote {
                             Text("По умолчанию для этой модели используется температура \(suggested.formatted()). Включите ручную настройку, чтобы изменить её.")
                         } else {
                             Text("Низкая температура делает ответы предсказуемее, высокая даёт больше разнообразия.")
@@ -208,106 +214,19 @@ private struct AdapterRemoval: ViewModifier {
     }
 }
 
-extension ChatSession {
-    var canResetToolChoice: Bool {
-        selectedSkill != nil || selectedGroup != nil || attachments.contains { $0.qrOnly == true }
-    }
-}
-
-struct SkillPicker: View {
+struct LocalCardsView: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var library: SkillLibrary
-    @State private var creating = false
-    @State private var openCardID: String?
-    @State private var query = ""
-
-    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var results: [SkillInfo] {
-        library.skills.filter {
-            term.isEmpty || ($0.title + " " + $0.summary + " " + $0.id).localizedStandardContains(term)
-        }
-    }
-
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            List {
-                if !chat.toolsEnabled {
-                    Toggle("Включить инструменты", isOn: $chat.toolsEnabled)
-                } else if chat.canResetToolChoice {
-                    Button("Автовыбор", systemImage: "wand.and.stars") {
-                        chat.chooseSkill(nil)
-                        dismiss()
-                    }
-                }
-                Section("Доступные навыки") {
-                    if term.isEmpty {
-                        Button("Создать навык", systemImage: "plus.circle") { creating = true }
-                            .disabled(chat.busy)
-                    } else if results.isEmpty {
-                        Text("Навык не найден").foregroundStyle(.secondary)
-                    }
-                    ForEach(results) { skill in
-                        let enabled = library.isEnabled(skill.id)
-                        HStack(spacing: 10) {
-                            Button { library.setEnabled(!enabled, for: skill.id) } label: {
-                                Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
-                                    .font(.title2).foregroundStyle(enabled ? Color.indigo : .secondary)
-                                    .frame(width: 38, height: 44).contentShape(Rectangle())
-                            }.accessibilityLabel(skill.title).accessibilityValue(enabled ? "Включено" : "Выключено")
-                            Button {
-                                chat.chooseSkill(skill.id)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(skill.title).foregroundStyle(.primary)
-                                        if enabled && !chat.isSkillAvailable(skill.id) {
-                                            Text(skill.servers.isEmpty ? "Проверьте инструменты навыка" : "Разрешите сервер в настройках MCP")
-                                                .font(.caption).foregroundStyle(.orange)
-                                        } else {
-                                            Text(skill.summary)
-                                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                        }
-                                    }
-                                    Spacer(minLength: 4)
-                                    if chat.selectedSkill == skill.id {
-                                        Image(systemName: "pin.fill").font(.subheadline).foregroundStyle(.tint)
-                                    }
-                                }.contentShape(Rectangle())
-                            }.disabled(!chat.isSkillAvailable(skill.id) || !chat.toolsEnabled)
-                            if library.canOpenCard(skill.id) {
-                                Button {
-                                    openCardID = skill.id
-                                } label: {
-                                    Text("Открыть").font(.subheadline.weight(.medium)).foregroundStyle(.tint)
-                                        .frame(minHeight: 44).contentShape(Rectangle())
-                                }
-                                .accessibilityLabel("Открыть «" + skill.title + "» без модели")
-                            }
-                        }.buttonStyle(.plain)
-                    }
-                    if term.isEmpty {
-                        NavigationLink {
-                            SkillsSettingsView(library: library, improve: chat.skillImprover, remote: chat.catalog.isRemote)
-                        } label: {
-                            Label("Управление навыками", systemImage: "folder")
-                        }
-                    }
-                }
+        List(library.enabledSkills.filter { library.canOpenCard($0.id) }) { skill in
+            NavigationLink {
+                StandaloneCard(chat: chat, skillID: skill.id)
+            } label: {
+                Label(skill.title, systemImage: "rectangle.on.rectangle")
             }
-            .searchable(text: $query, prompt: "Название или возможность")
-            .navigationTitle("Навыки").navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(item: $openCardID) { id in
-                StandaloneCard(chat: chat, skillID: id)
-            }
-            .sheet(isPresented: $creating) {
-                SkillEditorView(library: library, draft: SkillDraft(), improve: chat.skillImprover, remote: chat.catalog.isRemote)
-            }
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }
+        .navigationTitle("Локальные карточки")
     }
 }
 

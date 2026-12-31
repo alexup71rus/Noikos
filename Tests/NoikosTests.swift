@@ -7,6 +7,42 @@ import llama
 @testable import Noikos
 
 extension NoikosTests {
+    func testNativeToolSchemaOccursOnceRegardlessOfHistoryAndCompaction() throws {
+        let marker = "schema_marker_351"
+        let tool = ToolSpec(name: "check_fixture", summary: marker, schema: ["type": "object", "properties": [:]])
+        let prompt = LocalPrompt(family: .qwen35, thinking: false, lfmThinking: false)
+        for pairs in [1, 20, 60] {
+            var history: [(Int, Turn)] = []
+            for index in 0..<pairs {
+                history.append((2 * index, Turn(role: "user", text: "Question \(index)")))
+                history.append((2 * index + 1, Turn(role: "assistant", text: "Answer \(index)")))
+            }
+            for compacted in [false, true] {
+                var memory = ContextMemory()
+                if compacted {
+                    memory.summary = "Previous conversation"
+                    memory.compressions = 3
+                }
+                let current = [Turn(role: "user", text: "Continue")]
+                let turns = memory.prompt(system: "Instructions", history: history, current: current, remindTools: true)
+                XCTAssertEqual(turns.count, 2 * pairs + 2)
+                XCTAssertEqual(turns.first?.text.components(separatedBy: "После сжатия истории").count, compacted ? 2 : 1)
+                XCTAssertFalse(memory.prompt(system: "Instructions", history: [], current: current, remindTools: false)
+                    .contains { $0.text.contains("После сжатия истории") })
+                let local = try prompt.render(system: [turns[0]], conversation: Array(turns.dropFirst()), tools: [tool])
+                XCTAssertEqual(local.components(separatedBy: marker).count, 2)
+                for responses in [false, true] {
+                    var profile = RemoteProfile()
+                    profile.model = responses ? "gpt-6-luna" : "fixture"
+                    profile.responsesAPI = responses
+                    let request = try RemoteEngine.request(profile: profile, key: nil, messages: turns, tools: [tool])
+                    let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+                    XCTAssertEqual(body.components(separatedBy: marker).count, 2)
+                }
+            }
+        }
+    }
+
     func testLunaResponsesReasoningAndToolsRequest() throws {
         var profile = RemoteProfile()
         profile.model = "gpt-6-luna"
@@ -723,6 +759,10 @@ final class NoikosTests: XCTestCase {
         chat.send()
         XCTAssertTrue(chat.error?.contains("модуль зрения") == true)
         XCTAssertEqual(chat.items.count, 4)
+        XCTAssertEqual(chat.configuration?.localProjectorID, module.sha256)
+        XCTAssertEqual(chat.attachments.first?.jpeg, image.jpeg)
+        try projector.write(to: projectorURL)
+        XCTAssertTrue(chat.modelReady)
     }
 
     func testQwen35MoEGGUFKeepsQwen35Capabilities() throws {

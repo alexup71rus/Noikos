@@ -22,6 +22,12 @@ struct ChatPromptContext {
         }
     }
 
+    func prompt(system: String, history: [(Int, Turn)], current: [Turn], tools: [ToolSpec],
+                memory: ContextMemory) -> [Turn] {
+        memory.prompt(system: system, history: history, current: current, includeRecap: includeRecap,
+                      remindTools: !tools.isEmpty)
+    }
+
     // An empty result means the next attempt can use the reduced prompt directly.
     // Otherwise the session must summarize these complete exchanges before retrying.
     mutating func makeRoom(items: [ChatItem], system: String, previous: [(Int, Turn)], prompt: [Turn],
@@ -29,10 +35,10 @@ struct ChatPromptContext {
                            measurement: ContextUsage?, earlyLimit: Bool) throws -> [(Int, Turn)] {
         let currentRow = items.count - 2
         let exchanges = previous.count(where: { $0.1.role == "user" })
-        let tooLong = NoikosError("Запрос не помещается в контекст. Сократите вложение, отключите лишние навыки или увеличьте окно в параметрах модели.")
+        let tooLong = NoikosError("Запрос не помещается в контекст. Сократите вложение или повторите запрос в новом чате с большим окном.")
         guard autoCompact else {
             if previous.isEmpty && candidate.summary.isEmpty { throw tooLong }
-            throw NoikosError("Контекст заполнен. Включите автосжатие или увеличьте окно в параметрах модели.")
+            throw NoikosError("Контекст заполнен. Повторите запрос в новом чате с автосжатием или большим окном.")
         }
 
         let estimated = ContextMemory.estimatedTokens(prompt, tools: tools)
@@ -54,8 +60,7 @@ struct ChatPromptContext {
         }
         ContextMemory.compactActiveToolResults(&current, limit: window, includingLatest: false)
         let shorter = history(items, for: candidate)
-        let compactPrompt = candidate.prompt(system: system, history: shorter, current: current,
-                                             includeRecap: includeRecap)
+        let compactPrompt = self.prompt(system: system, history: shorter, current: current, tools: tools, memory: candidate)
         let saved = estimated - ContextMemory.estimatedTokens(compactPrompt, tools: tools)
         if saved >= saving || (saved > 0 && measurement == nil) { return [] }
 

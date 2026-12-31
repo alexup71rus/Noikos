@@ -1,37 +1,50 @@
 {
   "title": "Рандомайзер",
-  "description": "Бутылочка, жеребьёвка, колесо фортуны, команды и кубики",
+  "description": "Случайный выбор, распределение по командам и генерация целых чисел",
   "artifact": {
     "tool": "render_randomizer",
-    "description": "Бутылочка, жеребьёвка, колесо фортуны, команды и кубики",
+    "description": "Случайный выбор, распределение по командам и генерация целых чисел",
     "template": "card.html",
     "instant": false,
-    "height": 572,
+    "height": 416,
     "schema": {
       "type": "object",
       "properties": {
         "mode": {
           "type": "string",
           "enum": [
-            "bottle",
             "draw",
-            "wheel",
             "teams",
-            "dice"
+            "numbers"
           ],
-          "description": "Режим работы карточки"
+          "description": "draw — случайный выбор из списка, teams — распределение по командам, numbers — целые числа"
         },
         "items": {
           "type": "string",
-          "description": "До 20 имён, названий или вариантов, по одному на строку"
+          "description": "До 20 имён, названий или вариантов, по одному на строку",
+          "maxLength": 1600
         },
         "count": {
           "type": "integer",
-          "description": "Сколько вариантов выбрать, команд создать или кубиков бросить"
+          "description": "Сколько вариантов выбрать, сколько команд или чисел получить",
+          "minimum": 1,
+          "maximum": 20
         },
-        "sides": {
+        "min": {
           "type": "integer",
-          "description": "Количество граней одного кубика"
+          "minimum": -1000000,
+          "maximum": 1000000,
+          "description": "Нижняя граница в режиме numbers, включительно"
+        },
+        "max": {
+          "type": "integer",
+          "minimum": -1000000,
+          "maximum": 1000000,
+          "description": "Верхняя граница в режиме numbers, включительно"
+        },
+        "unique": {
+          "type": "boolean",
+          "description": "В режиме numbers вернуть числа без повторов"
         }
       },
       "additionalProperties": false

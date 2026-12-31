@@ -1,9 +1,9 @@
 {
   "title": "Конвертер",
-  "description": "Физические величины, размеры одежды и обуви, кулинарные меры",
+  "description": "Величины, обувь, одежда, рост и кулинарные меры",
   "artifact": {
     "tool": "render_converter",
-    "description": "Физические величины, размеры одежды и обуви, кулинарные меры",
+    "description": "Величины, обувь, одежда, рост и кулинарные меры",
     "template": "card.html",
     "instant": false,
     "height": 516,
@@ -21,15 +21,15 @@
         },
         "category": {
           "type": "string",
-          "description": "Категория: length, mass, temperature, volume, area, speed, time, pressure, energy, data; women, men, shoes; cookingVolume или ingredients"
+          "description": "length, mass, temperature, volume, area, speed, time, pressure, energy, data; shoes, women, men, height; cookingVolume или ingredients"
         },
         "value": {
           "type": "number",
-          "description": "Число для пересчёта физических и кулинарных мер"
+          "description": "Число для пересчёта, размер или мерка. Для роста по умолчанию см."
         },
         "from": {
           "type": "string",
-          "description": "Исходная единица, код латиницей: km, mi, cm, inch, kg, lb, C, F, ml, l, cup, tbsp, tsp, g или oz и т. п."
+          "description": "Исходная единица (km, mi, kg, lb, C, F и т. п.). Для размеров RU, EU, UK, US, US_M или US_W для обуви, cm для стопы, обхвата груди или роста."
         },
         "to": {
           "type": "string",
@@ -37,7 +37,7 @@
         },
         "size": {
           "type": "string",
-          "description": "Размер в европейской сетке, например 38 или 42 2/3"
+          "description": "Маркировка размера, например 42 или 42 2/3. По умолчанию RU. Для роста можно записать футы и дюймы как 5′11″."
         }
       },
       "additionalProperties": false

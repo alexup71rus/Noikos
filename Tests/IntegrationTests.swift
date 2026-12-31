@@ -176,7 +176,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertLessThanOrEqual(chat.usage, 4096)
     }
 
-    @MainActor func testKiwixImportSearchAndQuiz() async throws {
+    @MainActor func testKiwixImportAndSearch() async throws {
         let source = URL.cachesDirectory.appending(path: "climate.zim")
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -190,9 +190,6 @@ final class IntegrationTests: XCTestCase {
         let query = "carbon dioxide emissions"
         let results = try await store.search(query)
         XCTAssertTrue(results.results.first?.text.contains("EDGAR database") == true)
-        let deck = try await store.quiz(topic: query)
-        XCTAssertFalse(deck.questions.isEmpty, deck.notice ?? "")
-        XCTAssertTrue(deck.questions.allSatisfy { $0.options.indices.contains($0.correctIndex) && $0.source.contains(copy.title) })
         store.remove(copy)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }

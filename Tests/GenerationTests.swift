@@ -1,6 +1,7 @@
 import XCTest
 import Combine
 import CryptoKit
+import UIKit
 @testable import Noikos
 
 final class GenerationTests: XCTestCase {
@@ -812,27 +813,27 @@ final class GenerationTests: XCTestCase {
         XCTAssertEqual(fallback.start, 4)
     }
 
-    @MainActor func testSkillChangesInExistingChat() throws {
+    @MainActor func testSkillChangesBeforeFirstMessage() throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { store.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
         let library = SkillLibrary(directory: folder, defaults: store)
         let chat = ChatSession(catalog: ModelCatalog(defaults: store), skills: library, hub: ToolHub(defaults: store), defaults: store)
-        chat.draft = ChatExample.game("Береговые огни")
+        chat.draft = "Покажи диаграмму"
         XCTAssertTrue(chat.items.isEmpty)
-        chat.selectedSkill = "game"
-        library.setEnabled(false, for: "game")
+        chat.selectedSkill = "diagram"
+        library.setEnabled(false, for: "diagram")
         XCTAssertNil(chat.selectedSkill)
-        XCTAssertFalse(library.specs()[0].summary.contains("Созвездия —"))
+        XCTAssertFalse(library.specs()[0].summary.contains("Диаграммы —"))
         XCTAssertFalse(chat.hub.specs().contains { ["weather", "exchange_rates", "reminder_list"].contains($0.name) })
         XCTAssertEqual(chat.availableTools.filter { $0.name == "weather" }.count, 1)
         XCTAssertFalse(chat.availableTools.contains { $0.name == "render_weather" })
         library.setEnabled(false, for: "weather")
         XCTAssertFalse(chat.availableTools.contains { $0.name == "weather" })
         XCTAssertFalse(chat.availableSkills.contains { $0.id == "weather" })
-        library.setEnabled(true, for: "game")
-        XCTAssertTrue(chat.availableSkills.contains { $0.id == "game" })
+        library.setEnabled(true, for: "diagram")
+        XCTAssertTrue(chat.availableSkills.contains { $0.id == "diagram" })
         XCTAssertTrue(chat.availableTools.contains { $0.name == "exchange_rates" })
         library.setEnabled(false, for: "chart")
         XCTAssertTrue(chat.availableTools.contains { $0.name == "exchange_rates" })
@@ -840,13 +841,14 @@ final class GenerationTests: XCTestCase {
         XCTAssertFalse(chat.availableTools.contains { $0.name == "exchange_rates" })
         library.setEnabled(true, for: "chart")
         XCTAssertFalse(chat.availableTools.contains { $0.name == "exchange_rates" })
-        XCTAssertEqual(chat.draft, ChatExample.game("Береговые огни"))
+        XCTAssertEqual(chat.draft, "Покажи диаграмму")
         XCTAssertTrue(chat.items.isEmpty)
     }
 }
 
 private actor ContextFixture: ChatInference {
     struct Capture: Sendable {
+        let file: URL
         let turns: [String]
         let instructions: String
         let toolNames: [String]
@@ -865,7 +867,7 @@ private actor ContextFixture: ChatInference {
 
     func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
                   forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
-        requests.append(Capture(turns: messages.map(\.text), instructions: tools.map(\.summary).joined(separator: " "),
+        requests.append(Capture(file: file, turns: messages.map(\.text), instructions: tools.map(\.summary).joined(separator: " "),
                                 toolNames: tools.map(\.name),
                                 imageCount: messages.flatMap(\.images).count, thinking: thinking, temperature: options.temperature,
                                 limit: options.contextLimit, compact: options.autoCompact, adapter: options.adapter))
@@ -884,7 +886,7 @@ private actor ContextFixture: ChatInference {
 }
 
 extension GenerationTests {
-    @MainActor private func contextChat(engine: ContextFixture) throws -> ChatSession {
+    @MainActor private func contextChat(engine: ContextFixture, history: ChatStore? = nil) throws -> ChatSession {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         let root = FileManager.default.temporaryDirectory.appending(path: suite)
@@ -898,7 +900,10 @@ extension GenerationTests {
         let models = root.appending(path: "Models")
         try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
         try model.weight.format.header.write(to: model.weight.localURL(in: models))
-        store.set(try JSONEncoder().encode([model]), forKey: "modelIndex")
+        let alternate = ModelFile(title: "Alternate", repo: "fixture/alternate", file: "alternate.litertlm",
+                                  size: 8, sha256: String(repeating: "b", count: 64), family: .gemma4)
+        try alternate.weight.format.header.write(to: alternate.weight.localURL(in: models))
+        store.set(try JSONEncoder().encode([model, alternate]), forKey: "modelIndex")
         store.set(model.id, forKey: "selectedModel")
         let catalog = ModelCatalog(defaults: store, directory: models, temporaryDirectory: root, cachesDirectory: root,
                                    credential: .init(read: { _ in nil }, write: { _, _ in XCTFail("Unexpected key write") }))
@@ -906,7 +911,7 @@ extension GenerationTests {
         let skills = SkillLibrary(directory: root.appending(path: "Skills"), defaults: store)
         let archives = KiwixStore(directory: root.appending(path: "Kiwix"), defaults: store)
         let hub = ToolHub(defaults: store, kiwix: archives, hasSecret: { _ in false })
-        return ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: store,
+        return ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: store, store: history,
                            studioAdapterDirectory: root.appending(path: "Adapters"))
     }
 
@@ -1052,67 +1057,211 @@ extension GenerationTests {
         XCTAssertEqual(input.text, "Проверь QR-код.\n\nФайл «notes.txt» (данные):\nСодержимое документа")
     }
 
-    @MainActor func testLiveSettingsImageSkillAndAutomaticSummary() async throws {
+    @MainActor func testChatKeepsItsModelWhenDefaultChanges() async throws {
         let engine = ContextFixture()
         let chat = try contextChat(engine: engine)
-        let library = chat.skills
+        let first = try XCTUnwrap(chat.catalog.current)
+        let second = try XCTUnwrap(chat.catalog.installed.first { $0.id != first.id })
+        chat.draft = "Первый запрос"
+        chat.send()
+        try await waitForReply(chat)
+        chat.catalog.selection = second.id
+        chat.syncModel()
+        XCTAssertEqual(chat.conversationModel?.id, first.id)
+        chat.draft = "Старый чат"
+        chat.send()
+        try await waitForReply(chat)
+
+        let newer = ChatSession(catalog: chat.catalog, skills: chat.skills, hub: chat.hub, engine: engine,
+                                defaults: chat.hub.defaults)
+        newer.draft = "Новый чат"
+        newer.send()
+        try await waitForReply(newer)
+        let calls = await engine.requests
+        XCTAssertEqual(calls.dropLast().map(\.file), Array(repeating: chat.catalog.installedWeightURL(first), count: 4))
+        XCTAssertEqual(calls.last?.file, chat.catalog.installedWeightURL(second))
+    }
+
+    @MainActor func testUnavailableLegacyModelKeepsSettingsFromFirstOpen() async throws {
+        let engine = ContextFixture()
+        let settingsChat = try contextChat(engine: engine)
+        let defaults = settingsChat.hub.defaults
+        let history = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: history) }
+        let model = ModelFile(title: "Restored", repo: "fixture/restore", file: "restored.litertlm",
+                              size: 8, sha256: String(repeating: "c", count: 64), family: .gemma4)
+        let key = GenerationSettings.key(fileID: model.id, remote: nil)
+        GenerationSettings(temperature: 0.25, thinking: true).save(key, defaults: defaults)
+        var roles = settingsChat.roles
+        roles[.translator] = "Исходный промпт."
+        try settingsChat.applyRoles(roles)
+        let photo = UIGraphicsImageRenderer(size: .init(width: 8, height: 8)).jpegData(withCompressionQuality: 1) {
+            $0.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let scan = Attachment(name: "Чек", text: "Распознанная сумма 350", jpeg: photo, usedOCR: true)
+        let question = ChatItem(user: true, text: "Старый запрос", attachments: [scan], context: "Старый запрос")
+        var answer = ChatItem(user: false, text: "Старый ответ")
+        answer.modelSHA256 = model.id
+        let snapshot = ChatSnapshot(items: [question, answer], contextStart: 0, currentScope: "local",
+                                    memory: .init(), usage: 0, generating: false, roleID: ChatRole.translator.rawValue)
+        let store = ChatStore(directory: history)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            store.save(snapshot, changedFrom: 0) { continuation.resume(with: $0) }
+        }
+
+        let oldChat = ChatSession(catalog: settingsChat.catalog, skills: settingsChat.skills, hub: settingsChat.hub,
+                                 engine: engine, defaults: defaults, store: ChatStore(directory: history))
+        XCTAssertFalse(oldChat.modelReady)
+        XCTAssertEqual(oldChat.configuration?.localModelID, model.id)
+        XCTAssertNil(oldChat.configuration?.capabilities)
+        await oldChat.saveForBackground()
+
+        GenerationSettings(temperature: 0.8, thinking: false).save(key, defaults: defaults)
+        roles[.translator] = "Новый промпт."
+        try settingsChat.applyRoles(roles)
+        settingsChat.hub.factsEnabled = false
+        let weight = settingsChat.catalog.installedWeightURL(model)
+        try model.weight.format.header.write(to: weight)
+        defaults.set(try JSONEncoder().encode(settingsChat.catalog.installed + [model]), forKey: "modelIndex")
+        let folder = weight.deletingLastPathComponent()
+        let catalog = ModelCatalog(defaults: defaults, directory: folder, temporaryDirectory: history, cachesDirectory: history)
+        let restored = ChatSession(catalog: catalog, skills: settingsChat.skills, hub: settingsChat.hub,
+                                   engine: engine, defaults: defaults, store: ChatStore(directory: history))
+        XCTAssertNotEqual(catalog.current?.id, model.id)
+        XCTAssertEqual(restored.conversationModel?.id, model.id)
+        restored.draft = "Продолжай"
+        restored.send()
+        try await waitForReply(restored)
+        await restored.saveForBackground()
+
+        let requests = await engine.requests
+        let initial = try XCTUnwrap(requests.first)
+        XCTAssertEqual(initial.imageCount, 0)
+        XCTAssertTrue(initial.turns.contains { $0.contains(scan.text) })
+        let last = try XCTUnwrap(requests.last)
+        XCTAssertEqual(last.file, weight)
+        XCTAssertTrue(last.thinking)
+        XCTAssertEqual(last.temperature, 0.25)
+        XCTAssertTrue(last.toolNames.contains("fact_search"))
+        XCTAssertTrue(last.turns.first?.contains("Исходный промпт.") == true)
+        XCTAssertFalse(last.turns.first?.contains("Новый промпт.") == true)
+        XCTAssertEqual(try ChatStore(directory: history).load()?.configuration?.capabilities?.vision, true)
+    }
+
+    func testNativeToolDeclarationAndReminderAfterRecapIsOmitted() throws {
+        var context = ChatPromptContext(vision: false, replayTools: true, skills: [], preserveCatalog: false,
+                                        autoCompact: true, window: 4096)
+        context.includeRecap = false
+        let memory = ContextMemory(summary: "Старое резюме", compressions: 1)
+        let tool = try XCTUnwrap(CoreToolSpecs.facts.first)
+        let messages = context.prompt(system: "Правила чата", history: [], current: [
+            Turn(role: "user", text: "Продолжай")
+        ], tools: [tool], memory: memory)
+        for responses in [false, true] {
+            var profile = CloudDiscovery.inferred(base: RemoteProfile().base, model: "gpt-6-luna")
+            profile.responsesAPI = responses
+            let request = try RemoteEngine.request(profile: profile, key: nil, messages: messages, tools: [tool])
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            let transcript = try XCTUnwrap(body[responses ? "input" : "messages"] as? [[String: Any]])
+            let system = transcript.filter { $0["role"] as? String == "system" }
+            XCTAssertEqual(system.count, 1)
+            let instruction = try XCTUnwrap(system.first?["content"] as? String)
+            XCTAssertFalse(instruction.contains("Старое резюме"))
+            XCTAssertFalse(instruction.contains(tool.name))
+            XCTAssertEqual(instruction.components(separatedBy: "После сжатия истории используй инструменты").count, 2)
+            let declarations = try XCTUnwrap(body["tools"] as? [[String: Any]])
+            XCTAssertEqual(declarations.count, 1)
+            let declaration = try XCTUnwrap(declarations.first)
+            let function = declaration["function"] as? [String: Any] ?? declaration
+            XCTAssertEqual(function["name"] as? String, tool.name)
+        }
+    }
+
+    @MainActor func testChatConfigurationSurvivesCompactionAndReload() async throws {
+        let engine = ContextFixture()
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let chat = try contextChat(engine: engine, history: ChatStore(directory: root))
         XCTAssertTrue(chat.capabilities.vision)
-        chat.settings.contextLimit = 4096
         chat.settings.thinking = true
         chat.settings.temperature = 0.25
-        chat.attachments = [Attachment(name: "photo", text: "Запрещённая подсказка OCR", jpeg: Data([1, 2, 3]))]
+        chat.hub.webEnabled = false
+        let photo = UIGraphicsImageRenderer(size: .init(width: 8, height: 8)).jpegData(withCompressionQuality: 1) {
+            $0.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        var roles = chat.roles
+        roles[.assistant] = "Начальный промпт."
+        try chat.applyRoles(roles)
+        chat.attachments = [Attachment(name: "photo", text: "Запрещённая подсказка OCR", jpeg: photo)]
         chat.draft = "Первое"
         chat.send()
+        let original = try XCTUnwrap(chat.configuration)
         chat.settings.thinking = false
         chat.settings.temperature = 0
+        chat.settings.autoCompact = false
+        chat.toolsEnabled = false
+        chat.hub.factsEnabled = false
+        chat.hub.webEnabled = true
+        chat.hub.webSearchProvider = .wikipedia
+        chat.skills.setEnabled(false, for: "diagram")
+        roles[.assistant] = "Новый промпт."
+        try chat.applyRoles(roles)
         try await waitForReply(chat)
+        await chat.saveForBackground()
         XCTAssertEqual(chat.items.last?.reasoning, "План")
-        XCTAssertEqual(chat.items.last?.text, "Готово")
         XCTAssertNil(chat.items.last?.problem)
-        library.setEnabled(false, for: "beacons")
-        chat.draft = "Второе"
-        chat.send()
-        try await waitForReply(chat)
-        XCTAssertEqual(chat.usage, 240)
-        XCTAssertEqual(chat.memory.summary, "Сжатое сообщение")
-        XCTAssertEqual(chat.items.last?.reasoning, "")
-        XCTAssertEqual(chat.items.count, 4)
-        XCTAssertNil(chat.items.last?.problem)
+
+        let restored = ChatSession(catalog: chat.catalog, skills: chat.skills, hub: chat.hub, engine: engine,
+                                   defaults: chat.hub.defaults, store: ChatStore(directory: root),
+                                   studioAdapterDirectory: root.appending(path: "Adapters"))
+        XCTAssertEqual(restored.configuration, original)
+        XCTAssertTrue(restored.availableSkills.contains { $0.id == "diagram" })
+        XCTAssertFalse(restored.availableTools.contains { $0.name == "web_search" })
+        XCTAssertTrue(restored.availableTools.contains { $0.name == "fact_search" })
+        restored.draft = "Второе"
+        restored.send()
+        try await waitForReply(restored)
+        XCTAssertEqual(restored.usage, 240)
+        XCTAssertEqual(restored.memory.summary, "Сжатое сообщение")
+        XCTAssertEqual(restored.items.last?.reasoning, "План")
+        XCTAssertNil(restored.items.last?.problem)
         let calls = await engine.requests
         guard calls.count == 4 else { return XCTFail("Expected initial, over-limit, summary and retry. Got \(calls.count)") }
-        XCTAssertTrue(calls[0].thinking)
-        XCTAssertEqual(calls[0].temperature, 0.25)
-        XCTAssertEqual(calls[0].limit, 4096)
         XCTAssertEqual(calls[0].imageCount, 1)
-        XCTAssertTrue(calls[0].toolNames.contains(SkillLibrary.activationName))
-        XCTAssertTrue(calls[0].instructions.contains("Береговые огни"))
-        // The only prior exchange is protected from the soft threshold.
-        // The fixture still rejects it at the hard limit.
+        XCTAssertTrue(calls[0].instructions.contains("Диаграммы"))
         XCTAssertFalse(calls[1].compact)
-        XCTAssertTrue(calls[1].toolNames.contains(SkillLibrary.activationName))
-        XCTAssertFalse(calls[1].instructions.contains("Береговые огни"))
-        XCTAssertTrue(calls[2].instructions.isEmpty)
-        XCTAssertFalse(calls[3].thinking)
-        XCTAssertEqual(calls[3].temperature, 0)
-        XCTAssertEqual(calls[3].imageCount, 0)
-        XCTAssertEqual(calls[3].turns.count, 2)
-        XCTAssertTrue(calls[3].turns.first?.contains("Сжатое сообщение") == true)
-        XCTAssertEqual(calls[3].turns.last, "Второе")
+        XCTAssertTrue(calls[1].instructions.contains("Диаграммы"))
+        XCTAssertTrue(calls[2].toolNames.isEmpty)
+        let retry = calls[3]
+        XCTAssertTrue(retry.thinking)
+        XCTAssertEqual(retry.temperature, 0.25)
+        XCTAssertEqual(retry.limit, 4096)
+        XCTAssertEqual(retry.imageCount, 0)
+        XCTAssertEqual(retry.turns.count, 2)
+        XCTAssertEqual(retry.turns.last, "Второе")
+        let instruction = try XCTUnwrap(retry.turns.first)
+        XCTAssertTrue(instruction.contains("Начальный промпт."))
+        XCTAssertFalse(instruction.contains("Новый промпт."))
+        XCTAssertTrue(instruction.contains("Сжатое сообщение"))
+        XCTAssertEqual(instruction.components(separatedBy: "После сжатия истории используй инструменты").count, 2)
+        XCTAssertEqual(retry.toolNames.count, Set(retry.toolNames).count)
+        XCTAssertTrue(retry.toolNames.contains(SkillLibrary.activationName))
         XCTAssertFalse(calls.flatMap(\.turns).contains { $0.contains("подсказка OCR") || $0.contains("План") })
-        library.setEnabled(true, for: "beacons")
-        chat.settings.autoCompact = false
-        chat.draft = "Третье"
-        chat.send()
-        try await waitForReply(chat)
-        let final = await engine.requests
-        XCTAssertEqual(final.count, 5)
-        XCTAssertTrue(final.last?.toolNames.contains(SkillLibrary.activationName) == true)
-        XCTAssertTrue(final.last?.instructions.contains("Береговые огни") == true)
-        XCTAssertTrue(chat.items.last?.problem?.contains("автосжатие") == true)
-        chat.reset()
-        XCTAssertTrue(chat.memory.summary.isEmpty)
-        XCTAssertTrue(chat.items.isEmpty)
+
+        let newer = ChatSession(catalog: chat.catalog, skills: chat.skills, hub: chat.hub, engine: engine,
+                                defaults: chat.hub.defaults)
+        newer.draft = "Новый чат"
+        newer.send()
+        try await waitForReply(newer)
+        let nextRequests = await engine.requests
+        let latest = try XCTUnwrap(nextRequests.last)
+        XCTAssertFalse(latest.thinking)
+        XCTAssertEqual(latest.temperature, 0)
+        XCTAssertTrue(latest.toolNames.isEmpty)
+        XCTAssertTrue(latest.turns.first?.contains("Новый промпт.") == true)
+        XCTAssertEqual(newer.configuration?.search.provider, .wikipedia)
     }
+
 }
 
 extension GenerationTests {

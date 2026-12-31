@@ -81,6 +81,42 @@ struct ChatRoles: Equatable, Sendable {
     }
 }
 
+// Only identifiers, inference settings and the selected role prompt belong in
+// history. Credentials and tool permissions are resolved at each use.
+struct ChatConfiguration: Codable, Equatable, Sendable {
+    var localModelID: String?
+    var localFamily: ModelFamily?
+    var localProjectorID: String?
+    var requiresProviderKey: Bool?
+    var remote: RemoteProfile?
+    var remoteEndpointIdentity: Data?
+    var settings: GenerationSettings
+    var capabilities: ModelCapabilities?
+    var roleID: String
+    var rolePrompt: String
+    var adapter: Adapter?
+    var toolsEnabled: Bool
+    var mcpEnabled: Bool
+    var toolNames: Set<String>
+    var skillRevisions: [String: String]
+    var search: ChatSearchSettings
+    var manualServerIDs: Set<UUID>
+    var kiwixArchiveIDs: Set<UUID>
+    var documentScope: [String: Data]
+
+    struct Adapter: Codable, Equatable, Sendable {
+        let id: String
+        let strength: Float
+        let checksum: String?
+    }
+}
+
+struct ChatSearchSettings: Codable, Equatable, Sendable {
+    var provider: SearchProvider
+    var preferRussianDomains: Bool
+    var allowsFreshRead: Bool
+}
+
 // A per-request snapshot. Settings may be edited while generation is running.
 struct GenerationRequest {
     let model: ModelFile?
@@ -91,6 +127,8 @@ struct GenerationRequest {
     let projector: URL?
     var adapter: LocalAdapter? = nil
     let roles: ChatRoles
+    var chatBoundRemote = false
+    var requiresProviderKey = false
 
     var limit: Int { settings.effectiveLimit(capabilities) }
     var thinking: Bool {
@@ -429,6 +467,10 @@ private extension ContextMemory.SearchExcerpt {
 }
 
 extension ChatItem {
+    var qrAttachment: Attachment? {
+        attachments.first { $0.qrOnly == true && $0.hasPhoto } ?? attachments.first(where: \.hasPhoto)
+    }
+
     var modelAttachments: [Attachment] {
         attachments.filter { !$0.isPhoto || (localQR != true && $0.qrOnly != true) }
     }
@@ -439,11 +481,16 @@ extension ChatItem {
         // A photo pinned to the QR scanner stays out of inference, including
         // historical replay after switching to a remote or vision model.
         let files = modelAttachments
-        let data = files.compactMap { $0.inferenceText(vision: vision) }.joined()
+        func usesVision(for file: Attachment) -> Bool {
+            vision && (loading != .history || analyzesPhotos || !file.usedOCR)
+        }
+        let data = files.compactMap { $0.inferenceText(vision: usesVision(for: $0)) }.joined()
         var turn = Turn(role: user ? "user" : "assistant", text: text + data,
                         sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
         if vision {
-            let photos = files.filter(\.hasPhoto)
+            // A legacy chat can recover a model with vision today after
+            // submitting only OCR text for an earlier message.
+            let photos = files.filter { $0.hasPhoto && usesVision(for: $0) }
             if loading != .immediate && photos.contains(where: { $0.photos != nil }) {
                 for photo in photos {
                     turn.pendingImages.append {

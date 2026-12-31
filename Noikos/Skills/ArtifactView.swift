@@ -77,13 +77,20 @@ extension EnvironmentValues {
 
 @MainActor
 final class ArtifactPageStore {
+    fileprivate nonisolated static let inputLimit = 16_000
+
     private struct SavedActions {
         var actions: [[String: Any]] = []
         var bytes = 0
 
         mutating func record(_ action: [String: Any]) {
-            guard let data = try? JSONSerialization.data(withJSONObject: action), data.count <= 8_192 else { return }
-            if action["type"] as? String == "input", let previous = actions.last,
+            let input = action["type"] as? String == "input"
+            let limit = input ? ArtifactPageStore.inputLimit : 2_048
+            // Allow serialized chart and diagram input up to the field limit, including JSON escaping.
+            guard let value = action["value"] as? String, value.utf16.count <= limit,
+                  let data = try? JSONSerialization.data(withJSONObject: action),
+                  data.count <= (input ? 98_304 : 8_192) else { return }
+            if input, let previous = actions.last,
                previous["type"] as? String == "input", previous["path"] as? [Int] == action["path"] as? [Int],
                let old = try? JSONSerialization.data(withJSONObject: previous) {
                 guard bytes - old.count + data.count <= 131_072 else { return }
@@ -263,7 +270,24 @@ private final class ArtifactActionReceiver: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
-private final class ArtifactPage: NSObject, WKNavigationDelegate {
+private final class ArtifactDiagramPinch: UIPinchGestureRecognizer {
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // The enclosing chat can scroll normally with one finger. Once both
+        // touches are on the card, its pan cannot preempt the diagram pinch.
+        if let page = view as? WKWebView, preventingGestureRecognizer === page.scrollView.pinchGestureRecognizer {
+            return false
+        }
+        if numberOfTouches > 1, let view,
+           let scroll = preventingGestureRecognizer.view as? UIScrollView,
+           scroll.panGestureRecognizer === preventingGestureRecognizer, view.isDescendant(of: scroll) {
+            return false
+        }
+        return super.canBePrevented(by: preventingGestureRecognizer)
+    }
+}
+
+@MainActor
+private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecognizerDelegate {
     let view: WKWebView
     let token: UUID
     var onError: () -> Void
@@ -271,6 +295,10 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate {
     private var expectsDocument = false
     private var loading: Task<Void, Never>?
     private var actions: [[String: Any]]
+    private var diagramPinch: UIPinchGestureRecognizer?
+    private var pendingZoom: (factor: CGFloat, anchor: CGPoint)?
+    private var zoomTask: Task<Void, Never>?
+    private static let diagramMarker = #"<meta name="noikos-diagram" content="1">"#
     private static let stateWorld = WKContentWorld.world(name: "NoikosArtifactState")
 
     private static let resourceRule = """
@@ -292,10 +320,18 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate {
         self.token = token
         self.onError = onError
         self.actions = actions
+        let html = artifact.presentationHTML
+        let isDiagram = html.contains(Self.diagramMarker)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.dataDetectorTypes = []
+        if isDiagram {
+            config.userContentController.addUserScript(WKUserScript(
+                source: "window.noikosNativeZoom = true;", injectionTime: .atDocumentStart,
+                forMainFrameOnly: true, in: .page
+            ))
+        }
         // Peer connections can bypass the page's subresource loader.
         let disablePeerConnections = """
         for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
@@ -335,21 +371,79 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate {
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.allowsLinkPreview = false
         view.isUserInteractionEnabled = actions.isEmpty
+        if isDiagram {
+            let pinch = ArtifactDiagramPinch(target: self, action: #selector(diagramPinched(_:)))
+            pinch.name = "NoikosDiagramPinch"
+            pinch.delegate = self
+            pinch.cancelsTouchesInView = false
+            pinch.delaysTouchesBegan = false
+            pinch.delaysTouchesEnded = false
+            view.addGestureRecognizer(pinch)
+            diagramPinch = pinch
+            // WebKit can re-enable its page pinch after navigation or a
+            // scroll-mode change. Give the diagram first claim on the gesture.
+            view.scrollView.pinchGestureRecognizer?.require(toFail: pinch)
+        }
         loading = Task { [weak self] in
             do {
                 let rules = try await Self.ruleList.value
                 guard !Task.isCancelled, let self else { return }
                 view.configuration.userContentController.add(rules)
                 expectsDocument = true
-                authorizedLoad = view.loadHTMLString(artifact.html, baseURL: nil)
+                authorizedLoad = view.loadHTMLString(html, baseURL: nil)
             } catch {
                 if !Task.isCancelled { self?.onError() }
             }
         }
     }
 
+    @objc private func diagramPinched(_ gesture: UIPinchGestureRecognizer) {
+        guard gesture.state == .began || gesture.state == .changed else { return }
+        let factor = gesture.scale
+        gesture.scale = 1
+        let bounds = view.bounds
+        guard factor.isFinite, factor > 0, factor != 1, bounds.width > 0, bounds.height > 0 else { return }
+        let location = gesture.location(in: view)
+        let anchor = CGPoint(x: min(1, max(0, (location.x - bounds.minX) / bounds.width)),
+                             y: min(1, max(0, (location.y - bounds.minY) / bounds.height)))
+        pendingZoom = ((pendingZoom?.factor ?? 1) * factor, anchor)
+        sendPendingZoom()
+    }
+
+    private func sendPendingZoom() {
+        guard zoomTask == nil, let update = pendingZoom else { return }
+        pendingZoom = nil
+        // A gesture can deliver updates faster than WebKit can execute them.
+        // Combine relative scales while a single invocation is in flight.
+        zoomTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let applied = try? await view.callAsyncJavaScript(
+                "return window.noikosDiagramZoom?.(factor, x, y) === true;",
+                arguments: ["factor": Double(update.factor), "x": Double(update.anchor.x), "y": Double(update.anchor.y)],
+                in: nil, contentWorld: .page
+            )
+            zoomTask = nil
+            guard !Task.isCancelled else { return }
+            if applied as? Bool == true {
+                sendPendingZoom()
+            } else {
+                pendingZoom = nil
+            }
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === diagramPinch, otherGestureRecognizer !== view.scrollView.pinchGestureRecognizer,
+              let otherView = otherGestureRecognizer.view else { return false }
+        return otherView === view || otherView.isDescendant(of: view)
+    }
+
     func close() {
         loading?.cancel()
+        zoomTask?.cancel()
+        pendingZoom = nil
+        if let diagramPinch { view.removeGestureRecognizer(diagramPinch) }
         view.stopLoading()
         view.navigationDelegate = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "actions", contentWorld: Self.stateWorld)
@@ -364,7 +458,8 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard navigation === authorizedLoad, !actions.isEmpty else { return }
+        guard navigation === authorizedLoad else { return }
+        guard !actions.isEmpty else { return }
         let saved = actions
         actions.removeAll()
         loading = Task { [weak self] in
@@ -412,7 +507,7 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate {
                 const route = path(target);
                 if (!route) return;
                 const record = value => {
-                    if (value.length > 2048) return;
+                    if (value.length > (type === 'input' ? \(ArtifactPageStore.inputLimit) : 2048)) return;
                     window.webkit.messageHandlers.actions.postMessage({type, path: route, value, key: event.key || ''});
                 };
                 // Capture paths before a click can replace the DOM. A draw button

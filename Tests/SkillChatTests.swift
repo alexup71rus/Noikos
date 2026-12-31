@@ -52,7 +52,7 @@ final class SkillChatTests: XCTestCase {
         XCTAssertEqual(ChatToolCatalog(specs: specs).specs.map(\.name), names)
     }
 
-    @MainActor func testChatPreviewsLocallyAndActivatesOnlySavedDraft() async throws {
+    @MainActor func testSavedDraftIsAvailableInNewChat() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
@@ -78,7 +78,10 @@ final class SkillChatTests: XCTestCase {
         XCTAssertFalse(skills.skills.contains(where: \.isAuthored))
         let id = try skills.save(XCTUnwrap(chat.skillDraft))
         chat.didCreateSkill(id)
-        XCTAssertEqual(chat.selectedSkill, id)
+        XCTAssertNil(chat.selectedSkill)
+        XCTAssertFalse(chat.availableSkills.contains { $0.id == id })
+        let newer = ChatSession(catalog: catalog, skills: skills, hub: chat.hub, defaults: store)
+        XCTAssertTrue(newer.availableSkills.contains { $0.id == id })
         XCTAssertTrue(chat.draft.isEmpty)
         XCTAssertEqual(chat.items.count, 2)
         XCTAssertEqual(try skills.activateTextOnly(id).instructions, draft.instructions)
@@ -91,9 +94,87 @@ final class SkillChatTests: XCTestCase {
         XCTAssertFalse(skills.specs().contains { $0.summary.contains("Рецензент") })
     }
 
+    @MainActor func testChatScopedActivationRejectsExternalEditsBeforeReload() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let cardID = "fixture_card"
+        let card = folder.appending(path: cardID)
+        let manifest = card.appending(path: "manifest.json")
+        let instructions = card.appending(path: "skill.md")
+        let template = card.appending(path: "card.html")
+        let metadata = """
+        {"title":"Fixture card","description":"Test card","artifact":{
+            "tool":"render_fixture","template":"card.html","schema":{"type":"object","properties":{}}
+        }}
+        """
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        try Data(metadata.utf8).write(to: manifest)
+        try Data("Show the fixture card.".utf8).write(to: instructions)
+        try Data("<p>Original card</p>".utf8).write(to: template)
+        let skills = SkillLibrary(directory: folder, bundledDirectory: nil, defaults: defaults)
+        let workflowID = try skills.save(SkillDraft(title: "Fixture workflow", summary: "Test", instructions: "Show the card.",
+                                                   cardSkillID: cardID))
+        let permitted: Set<String> = [cardID, workflowID]
+        let cardCall = ToolCall(name: SkillLibrary.activationName, arguments: ["name": cardID])
+        let workflowCall = ToolCall(name: SkillLibrary.activationName, arguments: ["name": workflowID])
+        XCTAssertEqual(try skills.activate(cardCall, permitted: permitted).instructions, "Show the fixture card.")
+        XCTAssertTrue(try skills.activate(workflowCall, permitted: permitted).render([:]).html.contains("Original card"))
+
+        try Data(metadata.replacingOccurrences(of: "Fixture card", with: "Replacement card").utf8).write(to: manifest, options: .atomic)
+        XCTAssertThrowsError(try skills.activate(cardCall, permitted: permitted))
+        XCTAssertThrowsError(try skills.activate(workflowCall, permitted: permitted))
+        try Data(metadata.utf8).write(to: manifest, options: .atomic)
+
+        let record = folder.appending(path: ".authored/" + workflowID + ".json")
+        let original = try Data(contentsOf: record)
+        var edited = try XCTUnwrap(try JSONSerialization.jsonObject(with: original) as? [String: Any])
+        edited["source"] = ToolGroup.facts.rawValue
+        try JSONSerialization.data(withJSONObject: edited).write(to: record, options: .atomic)
+        XCTAssertThrowsError(try skills.activate(workflowCall, permitted: permitted))
+        XCTAssertThrowsError(try skills.activateTextOnly(workflowID, permitted: permitted))
+        XCTAssertEqual(try skills.activate(workflowCall).source, .facts)
+        try original.write(to: record, options: .atomic)
+
+        try Data("Changed instructions.".utf8).write(to: instructions, options: .atomic)
+        XCTAssertThrowsError(try skills.activate(cardCall, permitted: permitted))
+        XCTAssertEqual(try skills.activate(cardCall).instructions, "Changed instructions.")
+        try Data("Show the fixture card.".utf8).write(to: instructions, options: .atomic)
+
+        try Data("<p>Changed card</p>".utf8).write(to: template, options: .atomic)
+        XCTAssertThrowsError(try skills.activate(cardCall, permitted: permitted))
+        XCTAssertThrowsError(try skills.activate(workflowCall, permitted: permitted))
+        XCTAssertNoThrow(try skills.activateTextOnly(workflowID, permitted: permitted))
+        skills.reload()
+        XCTAssertTrue(try skills.activate(workflowCall, permitted: permitted).render([:]).html.contains("Changed card"))
+    }
+
+    @MainActor func testChatScopedMCPManifestMustStillExistAtActivation() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let skill = folder.appending(path: "mcp_fixture")
+        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+        let manifest = skill.appending(path: "manifest.json")
+        let metadata = #"{"title":"Fixture MCP","description":"MCP settings","servers":[{"name":"fixture","url":"https://first.example/mcp"}]}"#
+        try Data(metadata.utf8).write(to: manifest)
+        let library = SkillLibrary(directory: folder, bundledDirectory: nil, defaults: defaults)
+        let call = ToolCall(name: SkillLibrary.activationName, arguments: ["name": "mcp_fixture"])
+        let permitted: Set<String> = ["mcp_fixture"]
+        XCTAssertEqual(try library.activate(call, permitted: permitted).servers.first?.url.host, "first.example")
+
+        try FileManager.default.removeItem(at: manifest)
+        XCTAssertThrowsError(try library.activate(call, permitted: permitted))
+        try Data(metadata.replacingOccurrences(of: "first.example", with: "different.example").utf8).write(to: manifest)
+        XCTAssertThrowsError(try library.activate(call, permitted: permitted))
+    }
+
     @MainActor func testReloadKeepsUnchangedActiveSkillsDuringGeneration() async throws {
         try await checkReloadDuringGeneration(.reload, authored: false, renders: true)
         try await checkReloadDuringGeneration(.removeUnrelated, authored: true, renders: true)
+        try await checkReloadDuringGeneration(.disableCard, authored: true, renders: true)
     }
 
     @MainActor func testReloadRevokesChangedRemovedAndDisabledSkillsDuringGeneration() async throws {
@@ -101,7 +182,6 @@ final class SkillChatTests: XCTestCase {
         try await checkReloadDuringGeneration(.editManifest, authored: false, renders: false)
         try await checkReloadDuringGeneration(.removeCard, authored: false, renders: false)
         try await checkReloadDuringGeneration(.editTemplate, authored: true, renders: false)
-        try await checkReloadDuringGeneration(.disableCard, authored: true, renders: false)
         try await checkReloadDuringGeneration(.editAuthored, authored: true, renders: false)
     }
 

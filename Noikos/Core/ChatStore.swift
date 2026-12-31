@@ -9,6 +9,7 @@ struct ChatSnapshot {
     var generating: Bool
     var usageIsEstimate: Bool?
     var roleID: String?
+    var configuration: ChatConfiguration?
     var recoveryNotice: String?
 
     mutating func markInterrupted() {
@@ -51,6 +52,7 @@ final class ChatStore: @unchecked Sendable {
         var generating: Bool
         var usageIsEstimate: Bool?
         var roleID: String?
+        var configuration: ChatConfiguration?
 
         var valid: Bool {
             !rows.isEmpty && rows.count.isMultiple(of: 2) && Set(rows).count == rows.count &&
@@ -170,7 +172,7 @@ final class ChatStore: @unchecked Sendable {
             guard let latest, latest.generating, position == latest.rows.count - 1,
                   let expected, let prior = try? decodeIndex(backup), prior.generating,
                   prior.messageIDs == latest.messageIDs, prior.currentScope == latest.currentScope,
-                  prior.contextStart == latest.contextStart, prior.roleID == latest.roleID,
+                  prior.contextStart == latest.contextStart, prior.roleID == latest.roleID, prior.configuration == latest.configuration,
                   prior.rows.dropLast() == latest.rows.dropLast(), prior.rows[position] != latest.rows[position],
                   let data = try? read(rowURL(prior.rows[position])),
                   let row = try? decoder.decode(Row.self, from: data),
@@ -225,7 +227,7 @@ final class ChatStore: @unchecked Sendable {
         }
         var result = ChatSnapshot(items: items, contextStart: index.contextStart, currentScope: index.currentScope,
                                   memory: index.memory, usage: index.usage, generating: index.generating,
-                                  usageIsEstimate: index.usageIsEstimate, roleID: index.roleID)
+                                  usageIsEstimate: index.usageIsEstimate, roleID: index.roleID, configuration: index.configuration)
         var notices: [String] = []
         let recoveredAnswer = items.contains { !$0.user && $0.unavailable == true && !$0.text.isEmpty }
         if recoveredAnswer {
@@ -393,7 +395,7 @@ final class ChatStore: @unchecked Sendable {
             let index = Manifest(rows: rows, messageIDs: snapshot.items.map(\.id),
                                  contextStart: snapshot.contextStart, currentScope: snapshot.currentScope,
                                  memory: snapshot.memory, usage: snapshot.usage, generating: snapshot.generating,
-                                 usageIsEstimate: snapshot.usageIsEstimate, roleID: snapshot.roleID)
+                                 usageIsEstimate: snapshot.usageIsEstimate, roleID: snapshot.roleID, configuration: snapshot.configuration)
             guard index.valid else { throw NoikosError("Нарушена структура истории чата.") }
             data = try encoder.encode(index)
             try data.write(to: indexURL, options: Self.protection)

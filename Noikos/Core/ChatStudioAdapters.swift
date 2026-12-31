@@ -279,6 +279,14 @@ final class ChatStudioAdapters: ObservableObject {
         return LocalAdapter(url: adapter.url, scale: strength(adapter.id), expectedSHA256: adapter.checksum)
     }
 
+    func resolve(_ adapter: ChatConfiguration.Adapter) throws -> LocalAdapter {
+        let url = directory.appendingPathComponent(adapter.id)
+        guard url.lastPathComponent == adapter.id, StudioAdapterFileStamp(url) != nil else {
+            throw NoikosError("LoRA этого чата недоступна. Верните её на iPhone или начните новый чат.")
+        }
+        return LocalAdapter(url: url, scale: adapter.strength, expectedSHA256: adapter.checksum)
+    }
+
     private func monitorDirectory() {
         guard directoryMonitor == nil else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

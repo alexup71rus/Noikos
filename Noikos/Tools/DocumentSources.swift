@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import CryptoKit
 
 struct DocumentSource: Identifiable, Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
@@ -18,6 +19,8 @@ struct DocumentSource: Identifiable, Codable, Equatable, Sendable {
 
     var isLocal: Bool { id == Self.localID }
 
+    var chatRevision: Data { Data(SHA256.hash(data: bookmark ?? Data())) }
+
     func replacingAccess(with source: Self) -> Self {
         Self(id: id, name: source.name, kind: source.kind, enabled: enabled, bookmark: source.bookmark)
     }
@@ -34,6 +37,19 @@ final class DocumentSources: ObservableObject {
 
     var enabledCount: Int { sources.filter(\.enabled).count }
     var totalCount: Int { sources.count }
+    var chatScope: [String: Data] {
+        Dictionary(sources.filter(\.enabled).map { ($0.id, $0.chatRevision) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func enabledSources(in scope: [String: Data]?) -> [DocumentSource] {
+        sources.filter { source in
+            source.enabled && (scope.map { $0[source.id] == source.chatRevision } ?? true)
+        }
+    }
+
+    func hasEnabledSources(in scope: [String: Data]?) -> Bool {
+        !enabledSources(in: scope).isEmpty
+    }
 
     private let defaults: UserDefaults
     private let localURL: URL
@@ -168,8 +184,8 @@ final class DocumentSources: ObservableObject {
     }
 
     func execute(name: String, path: String, query: String, offset: Int, cursor: String = "",
-                 resultBytes: Int = 16_384) async throws -> String {
-        let enabled = sources.filter(\.enabled)
+                 resultBytes: Int = 16_384, scope: [String: Data]? = nil) async throws -> String {
+        let enabled = enabledSources(in: scope)
         let localURL = localURL
         let pdfCache = pdfCache
         let id = UUID()
