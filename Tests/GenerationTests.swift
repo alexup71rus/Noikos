@@ -910,6 +910,28 @@ extension GenerationTests {
                            studioAdapterDirectory: root.appending(path: "Adapters"))
     }
 
+    @MainActor func testVoiceUsesTheSelectedChatAndNeverReplacesADraft() async throws {
+        let engine = ContextFixture()
+        let chat = try contextChat(engine: engine)
+        chat.draft = "Не отправлять"
+        XCTAssertNil(chat.submitVoice("Проверка", preview: { _ in }))
+        XCTAssertEqual(chat.draft, "Не отправлять")
+        XCTAssertTrue(chat.items.isEmpty)
+        chat.draft = ""
+        chat.toolsEnabled = false
+        let id = try XCTUnwrap(chat.submitVoice("Голосовой вопрос", preview: { _ in }))
+        XCTAssertNil(chat.submitVoice("Второй вопрос", preview: { _ in }))
+        chat.interruptVoice(UUID())
+        let result = await chat.waitForReply(id)
+        XCTAssertEqual(result?.text, "Готово")
+        XCTAssertNil(result?.problem)
+        XCTAssertEqual(chat.items.map(\.text), ["Голосовой вопрос", "Готово"])
+        XCTAssertTrue(chat.draft.isEmpty)
+        let requests = await engine.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.first?.turns.contains("Голосовой вопрос") == true)
+    }
+
     @MainActor private func waitForReply(_ chat: ChatSession) async throws {
         for _ in 0..<500 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
         guard !chat.busy else { throw NoikosError("Чат не завершил ответ за 5 секунд.") }

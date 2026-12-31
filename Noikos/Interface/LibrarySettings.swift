@@ -58,6 +58,10 @@ struct LibrarySettings: View {
                     }
                     .accessibilityIdentifier("chatRole")
                     .disabled(chat.loadingHistory || chat.hasUnavailableHistory)
+                    NavigationLink { VoiceSettings() } label: {
+                        Label("Голос", systemImage: "waveform")
+                    }
+                    .accessibilityIdentifier("voiceSettings")
                 }
                 Section { DesktopDownloadLink() }
                 Section("Знания") {

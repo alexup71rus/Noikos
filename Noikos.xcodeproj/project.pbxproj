@@ -99,6 +99,30 @@
 		DF10F0AB1CC31E26D87134C0 /* LiteRTEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C1 /* LiteRTEngine.swift */; };
 		DF10F0AB1CC31E26D87134C2 /* CLiteRTLM.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C3 /* CLiteRTLM.xcframework */; };
 		DF10F0AB1CC31E26D87134C4 /* CLiteRTLM.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C3 /* CLiteRTLM.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		0E40E68B2E174A20B1DF28B1 /* PhoneVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FCF83441E474D079DE04313 /* PhoneVoice.swift */; };
+		D1F50261017B43DCA1A504AD /* VoiceOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB27E4EF812148739573EF9B /* VoiceOutput.swift */; };
+		E5399338FC3D406CA74C3D8A /* VoiceCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1C1B18D8187403DA1A76063 /* VoiceCapture.swift */; };
+		8AAA9E9ACC91401DA892D5A1 /* VoiceArchive.c in Sources */ = {isa = PBXBuildFile; fileRef = 8F16EAA36B074AAA80F5CA0D /* VoiceArchive.c */; };
+		3B3849F6A08A49E1B639EF22 /* VoiceInference.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3387FC7156C4FA48F35CFFF /* VoiceInference.swift */; };
+		6167F8A261F04F5C88CCD6C6 /* VoiceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57FC10DD63E849C69A001251 /* VoiceModels.swift */; };
+		0E6D35F7D34C471D96E54863 /* VoiceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = C97638DE6A18477FA395B2C5 /* VoiceSettings.swift */; };
+		5EC67275872843D988CB620E /* VoiceBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F519ACF837E4862BE34D12B /* VoiceBar.swift */; };
+		414C95A2D739484788CE616F /* VoiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F5812003416488E88D3D816 /* VoiceTests.swift */; };
+		9170DC2FBDF34DFD97FA4C3A /* VoiceCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13C465AEFC424FE2ACCA25E8 /* VoiceCaptureTests.swift */; };
+		1CA05E374BC24348979628DC /* VoiceModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B33231578AFB495F87B4AB85 /* VoiceModelTests.swift */; };
+		86DA2620E5CD48F09E5AEC1B /* TinyASR in Resources */ = {isa = PBXBuildFile; fileRef = 5EBC506156864D07BF9EC28A /* TinyASR */; };
+		A25BB2CED8F34D499F6B9DAF /* TinySpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67193F4052B848BBBA1D07C6 /* TinySpeech.swift */; };
+		93C076B86D3248EEB9A84558 /* SileroEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C67BD3D7989442F086AA9D19 /* SileroEngine.swift */; };
+		C6FF331623CB41C283D3685D /* SileroRuntime.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7C92767ABB3148908B3E2CE0 /* SileroRuntime.cpp */; };
+		0D7E76F4F69D4176B320C7B1 /* SileroText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B47BD7CD0DB45898D9D3DE6 /* SileroText.swift */; };
+		287F14D7925443318C630DE3 /* SileroTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E47044E3638843E190553908 /* SileroTextTests.swift */; };
+		606FC161DF614EFD98C2AD55 /* SileroTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FB04A383D0640A78F2BEBC6 /* SileroTests.swift */; };
+		45923572F3084930B850DBE4 /* PiperCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ACA687606EA4D57B55ABC67 /* PiperCatalog.swift */; };
+		8A4E22A5FDD246C8BB142812 /* PiperCatalog.json in Resources */ = {isa = PBXBuildFile; fileRef = FACF96ED11C5489C98C3C840 /* PiperCatalog.json */; };
+		C9DCB0CFACBE4EAE895E03A0 /* SystemVoiceList.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4AFA0BCB176455CB577CA3A /* SystemVoiceList.swift */; };
+		BFF885E917674CAD91A8736E /* VoicePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B371B0BEAEBF4BA8A1E02E70 /* VoicePicker.swift */; };
+		EB2EFCD5AC76412B8E40DDC8 /* SystemVoiceListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88AE566562B2474FB8AB38FD /* SystemVoiceListTests.swift */; };
+		A8360BD183B74515A8216A09 /* PiperCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 275E51EF6F824E57A7D2C82D /* PiperCatalogTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -222,6 +246,33 @@
 		FBBB8C667EB189765693DE36 /* ModelCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ModelCatalog.swift; sourceTree = "<group>"; };
 		DF10F0AB1CC31E26D87134C1 /* LiteRTEngine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LiteRTEngine.swift; sourceTree = "<group>"; };
 		DF10F0AB1CC31E26D87134C3 /* CLiteRTLM.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = wrapper.xcframework; name = CLiteRTLM.xcframework; path = Vendor/CLiteRTLM.xcframework; sourceTree = SOURCE_ROOT; };
+		7FCF83441E474D079DE04313 /* PhoneVoice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "PhoneVoice.swift"; sourceTree = "<group>"; };
+		FB27E4EF812148739573EF9B /* VoiceOutput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceOutput.swift"; sourceTree = "<group>"; };
+		D1C1B18D8187403DA1A76063 /* VoiceCapture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceCapture.swift"; sourceTree = "<group>"; };
+		8F16EAA36B074AAA80F5CA0D /* VoiceArchive.c */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.c; path = "VoiceArchive.c"; sourceTree = "<group>"; };
+		D9C50C8BFA7E4B719A877C42 /* VoiceArchive.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = "VoiceArchive.h"; sourceTree = "<group>"; };
+		E11E901CCB14462CA3391C5A /* Voice-Bridging-Header.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = "Voice-Bridging-Header.h"; sourceTree = "<group>"; };
+		E3387FC7156C4FA48F35CFFF /* VoiceInference.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceInference.swift"; sourceTree = "<group>"; };
+		57FC10DD63E849C69A001251 /* VoiceModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceModels.swift"; sourceTree = "<group>"; };
+		C97638DE6A18477FA395B2C5 /* VoiceSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceSettings.swift"; sourceTree = "<group>"; };
+		0F519ACF837E4862BE34D12B /* VoiceBar.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceBar.swift"; sourceTree = "<group>"; };
+		2F5812003416488E88D3D816 /* VoiceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceTests.swift"; sourceTree = "<group>"; };
+		13C465AEFC424FE2ACCA25E8 /* VoiceCaptureTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceCaptureTests.swift"; sourceTree = "<group>"; };
+		B33231578AFB495F87B4AB85 /* VoiceModelTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoiceModelTests.swift"; sourceTree = "<group>"; };
+		5EBC506156864D07BF9EC28A /* TinyASR */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder; path = "Vendor/TinyASR/Resources/TinyASR"; sourceTree = SOURCE_ROOT; };
+		67193F4052B848BBBA1D07C6 /* TinySpeech.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "TinySpeech.swift"; sourceTree = "<group>"; };
+		C67BD3D7989442F086AA9D19 /* SileroEngine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SileroEngine.swift"; sourceTree = "<group>"; };
+		7C92767ABB3148908B3E2CE0 /* SileroRuntime.cpp */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.cpp; path = "SileroRuntime.cpp"; sourceTree = "<group>"; };
+		B275AEE550A8474E8BB8D7E3 /* SileroRuntime.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = "SileroRuntime.h"; sourceTree = "<group>"; };
+		8B47BD7CD0DB45898D9D3DE6 /* SileroText.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SileroText.swift"; sourceTree = "<group>"; };
+		E47044E3638843E190553908 /* SileroTextTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SileroTextTests.swift"; sourceTree = "<group>"; };
+		0FB04A383D0640A78F2BEBC6 /* SileroTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SileroTests.swift"; sourceTree = "<group>"; };
+		6ACA687606EA4D57B55ABC67 /* PiperCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "PiperCatalog.swift"; sourceTree = "<group>"; };
+		FACF96ED11C5489C98C3C840 /* PiperCatalog.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; path = "PiperCatalog.json"; sourceTree = "<group>"; };
+		B4AFA0BCB176455CB577CA3A /* SystemVoiceList.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SystemVoiceList.swift"; sourceTree = "<group>"; };
+		B371B0BEAEBF4BA8A1E02E70 /* VoicePicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "VoicePicker.swift"; sourceTree = "<group>"; };
+		88AE566562B2474FB8AB38FD /* SystemVoiceListTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "SystemVoiceListTests.swift"; sourceTree = "<group>"; };
+		275E51EF6F824E57A7D2C82D /* PiperCatalogTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "PiperCatalogTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -271,10 +322,12 @@
 				971653782ECA89EF10FD1105 /* Skills */,
 				A60C6BD999BB86270284DEBE /* NoikosApp.swift */,
 				C5403FF5B8ABF5DB646446ED /* Info.plist */,
+				5EBC506156864D07BF9EC28A /* TinyASR */,
 				94EF0F0A8A6F863732FD274C /* Licenses */,
 				67555F51A89D0B8A4415B4F4 /* Assets.xcassets */,
 				C2CEBF3F2A623A1E6919F9B2 /* PrivacyInfo.xcprivacy */,
 				43BD384C475A3EE7A8530FC8 /* Noikos.entitlements */,
+				1DFA7E160A2C40CEAA20C1E3 /* Voice */,
 				B3B859FAC0DD8E9323BE3196 /* Kiwix */,
 			);
 			name = Noikos;
@@ -302,6 +355,13 @@
 				148007E1C27B4364D5EF58C6 /* ArtifactTests.swift */,
 				02EDF902EF20B84461379C2D /* DocumentLibraryTests.swift */,
 				C6511E81144284173C3D2D74 /* SkillAuthorTests.swift */,
+				2F5812003416488E88D3D816 /* VoiceTests.swift */,
+				275E51EF6F824E57A7D2C82D /* PiperCatalogTests.swift */,
+				88AE566562B2474FB8AB38FD /* SystemVoiceListTests.swift */,
+				0FB04A383D0640A78F2BEBC6 /* SileroTests.swift */,
+				E47044E3638843E190553908 /* SileroTextTests.swift */,
+				13C465AEFC424FE2ACCA25E8 /* VoiceCaptureTests.swift */,
+				B33231578AFB495F87B4AB85 /* VoiceModelTests.swift */,
 				42075F7ECB99037EA1CBF9B3 /* KiwixTests.swift */,
 				6669D01A2B4042707848D055 /* SkillChatTests.swift */,
 				7CBA00462385ACF968148B84 /* ToolRecoveryTests.swift */,
@@ -447,6 +507,32 @@
 			path = Engines;
 			sourceTree = "<group>";
 		};
+		1DFA7E160A2C40CEAA20C1E3 /* Voice */ = {
+			isa = PBXGroup;
+			children = (
+				7FCF83441E474D079DE04313 /* PhoneVoice.swift */,
+				FB27E4EF812148739573EF9B /* VoiceOutput.swift */,
+				D1C1B18D8187403DA1A76063 /* VoiceCapture.swift */,
+				8F16EAA36B074AAA80F5CA0D /* VoiceArchive.c */,
+				D9C50C8BFA7E4B719A877C42 /* VoiceArchive.h */,
+				67193F4052B848BBBA1D07C6 /* TinySpeech.swift */,
+				E11E901CCB14462CA3391C5A /* Voice-Bridging-Header.h */,
+				E3387FC7156C4FA48F35CFFF /* VoiceInference.swift */,
+				8B47BD7CD0DB45898D9D3DE6 /* SileroText.swift */,
+				B275AEE550A8474E8BB8D7E3 /* SileroRuntime.h */,
+				7C92767ABB3148908B3E2CE0 /* SileroRuntime.cpp */,
+				C67BD3D7989442F086AA9D19 /* SileroEngine.swift */,
+				57FC10DD63E849C69A001251 /* VoiceModels.swift */,
+				C97638DE6A18477FA395B2C5 /* VoiceSettings.swift */,
+				B371B0BEAEBF4BA8A1E02E70 /* VoicePicker.swift */,
+				B4AFA0BCB176455CB577CA3A /* SystemVoiceList.swift */,
+				FACF96ED11C5489C98C3C840 /* PiperCatalog.json */,
+				6ACA687606EA4D57B55ABC67 /* PiperCatalog.swift */,
+				0F519ACF837E4862BE34D12B /* VoiceBar.swift */,
+			);
+			path = Voice;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -538,8 +624,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				AD13B90D3227B61E261D8CF2 /* ChatDefaults.json in Resources */,
+				8A4E22A5FDD246C8BB142812 /* PiperCatalog.json in Resources */,
 				4F8A1A598108D86AAED5D97C /* Bundled in Resources */,
 				BAAC08115DECCABB70130001 /* Gemma4Template in Resources */,
+				86DA2620E5CD48F09E5AEC1B /* TinyASR in Resources */,
 				6DE40BA101F29189A4357AAA /* Licenses in Resources */,
 				82FC4E1EB0642B22563D68A4 /* LICENSE in Resources */,
 				5944D1BE3B9C1D66F8EBAF93 /* Assets.xcassets in Resources */,
@@ -600,6 +688,21 @@
 				FCD1BCAFF700F71A9827AE1A /* ChatView.swift in Sources */,
 				F03855E032A610E5CB998B38 /* ChatRoleEditor.swift in Sources */,
 				2A710799622FABDCDBBED4BA /* ConversationsView.swift in Sources */,
+				0E40E68B2E174A20B1DF28B1 /* PhoneVoice.swift in Sources */,
+				D1F50261017B43DCA1A504AD /* VoiceOutput.swift in Sources */,
+				E5399338FC3D406CA74C3D8A /* VoiceCapture.swift in Sources */,
+				8AAA9E9ACC91401DA892D5A1 /* VoiceArchive.c in Sources */,
+				3B3849F6A08A49E1B639EF22 /* VoiceInference.swift in Sources */,
+				0D7E76F4F69D4176B320C7B1 /* SileroText.swift in Sources */,
+				C6FF331623CB41C283D3685D /* SileroRuntime.cpp in Sources */,
+				93C076B86D3248EEB9A84558 /* SileroEngine.swift in Sources */,
+				6167F8A261F04F5C88CCD6C6 /* VoiceModels.swift in Sources */,
+				0E6D35F7D34C471D96E54863 /* VoiceSettings.swift in Sources */,
+				BFF885E917674CAD91A8736E /* VoicePicker.swift in Sources */,
+				C9DCB0CFACBE4EAE895E03A0 /* SystemVoiceList.swift in Sources */,
+				45923572F3084930B850DBE4 /* PiperCatalog.swift in Sources */,
+				5EC67275872843D988CB620E /* VoiceBar.swift in Sources */,
+				A25BB2CED8F34D499F6B9DAF /* TinySpeech.swift in Sources */,
 				C23FDF50D99E178284DA0564 /* MessageView.swift in Sources */,
 				50DBB76729FE86AA3075CE51 /* ModelsView.swift in Sources */,
 				377CDA1CEEAB1AE9D62CA739 /* MCPHTTP.swift in Sources */,
@@ -656,6 +759,13 @@
 				08CD5754B13BFE44B0FE73C8 /* ArtifactTests.swift in Sources */,
 				2A5A379A802C26B1ACFB7AC9 /* DocumentLibraryTests.swift in Sources */,
 				ACA1E0B86286815443428B74 /* SkillAuthorTests.swift in Sources */,
+				414C95A2D739484788CE616F /* VoiceTests.swift in Sources */,
+				A8360BD183B74515A8216A09 /* PiperCatalogTests.swift in Sources */,
+				EB2EFCD5AC76412B8E40DDC8 /* SystemVoiceListTests.swift in Sources */,
+				606FC161DF614EFD98C2AD55 /* SileroTests.swift in Sources */,
+				287F14D7925443318C630DE3 /* SileroTextTests.swift in Sources */,
+				9170DC2FBDF34DFD97FA4C3A /* VoiceCaptureTests.swift in Sources */,
+				1CA05E374BC24348979628DC /* VoiceModelTests.swift in Sources */,
 				8E83FD90732604D3ADDE4E1F /* KiwixTests.swift in Sources */,
 				FC4F748F6F86DC8C38325848 /* SkillChatTests.swift in Sources */,
 				E974C6BACDB8A9D85BF0E093 /* ToolRecoveryTests.swift in Sources */,
@@ -686,7 +796,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = Noikos/Noikos.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 64;
+				CURRENT_PROJECT_VERSION = 67;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -708,7 +818,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(NOIKOS_BUNDLE_ID)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Noikos/Kiwix/ZIMBridge.h";
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Noikos/Voice/Voice-Bridging-Header.h";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -723,7 +833,7 @@
 				SWIFT_INCLUDE_PATHS = "$(inherited) $(SRCROOT)/Vendor/NoikosSearch/$(PLATFORM_NAME)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 64;
+				CURRENT_PROJECT_VERSION = 67;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",
@@ -755,7 +865,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = Noikos/Noikos.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 64;
+				CURRENT_PROJECT_VERSION = 67;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -777,8 +887,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(NOIKOS_BUNDLE_ID)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
-				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Noikos/Kiwix/ZIMBridge.h";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Noikos/Voice/Voice-Bridging-Header.h";
 				SWIFT_STRICT_CONCURRENCY = minimal;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -792,7 +902,7 @@
 				SWIFT_INCLUDE_PATHS = "$(inherited) $(SRCROOT)/Vendor/NoikosSearch/$(PLATFORM_NAME)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 64;
+				CURRENT_PROJECT_VERSION = 67;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",

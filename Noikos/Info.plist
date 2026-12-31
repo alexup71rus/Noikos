@@ -31,6 +31,8 @@
     </dict>
   </array>
   <key>LSRequiresIPhoneOS</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Микрофон нужен для голосового разговора в чате.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>iPhone преобразует речь в текст, чтобы отправить сообщение в чат.</string>
   <key>NSCameraUsageDescription</key><string>Noikos считывает QR-коды с камеры по вашей просьбе.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>Noikos добавляет напоминания по вашей просьбе и работает со своими записями в «Напоминаниях».</string>
   <key>NSBonjourServices</key><array><string>_noikos-search._tcp</string></array>

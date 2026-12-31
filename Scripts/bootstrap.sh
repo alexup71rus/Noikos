@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p Vendor .build
 ./Scripts/bootstrap-kiwix.sh
+./Scripts/bootstrap-voice.sh
 litert_version=v0.20.1
 litert_digest=f7f688d9e76d3648a947f1fa750b4435798fedb6aa15d02df617ead4ef5c9d28
 if [[ ! -f "Vendor/CLiteRTLM.xcframework/.$litert_digest" ]]; then
@@ -28,7 +29,7 @@ if [[ "${1:-}" == "--simulator" && ! -d Vendor/Simulator/llama.framework ]]; the
     cp -R .build/llama-source/build-apple/llama.xcframework/ios-*-simulator/llama.framework Vendor/Simulator/
 fi
 if [[ -d Vendor/Simulator/llama.framework ]]; then
-    echo 'OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK)' > Vendor/Simulator/Link.xcconfig
+    echo 'OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK) $(NOIKOS_VOICE_LINK)' > Vendor/Simulator/Link.xcconfig
 fi
 
 # Noikos Search is a sibling checkout during development. Existing standalone
@@ -40,3 +41,7 @@ elif [[ -n ${NOIKOS_SEARCH_ROOT:-} ]]; then
     echo "Missing Noikos Search project at $search_root" >&2
     exit 1
 fi
+
+# Search also prepares the Rust targets needed by TinyASR.
+./Scripts/bootstrap-tinyasr.sh
+./Scripts/bootstrap-speech-model.sh

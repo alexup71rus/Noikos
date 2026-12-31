@@ -1,3 +1,8 @@
 #include? "Vendor/NoikosSearch/Link.xcconfig"
-OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK)
+#include "Vendor/Voice/Link.xcconfig"
+#include "Vendor/TinyASR/Link.xcconfig"
+NOIKOS_VOICE_LINK = $(inherited) $(NOIKOS_TINYASR_LINK)
+OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK) $(NOIKOS_VOICE_LINK)
+OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) $(NOIKOS_SEARCH_LINK) $(NOIKOS_VOICE_LINK)
 #include? "Vendor/Simulator/Link.xcconfig"
+SYSTEM_HEADER_SEARCH_PATHS = $(inherited) "$(NOIKOS_ONNX_FRAMEWORK)/Headers"

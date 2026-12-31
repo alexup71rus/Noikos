@@ -8,6 +8,7 @@ struct ChatView: View {
     @ObservedObject var catalog: ModelCatalog
     @Binding var showingChats: Bool
     @Binding var reading: Bool
+    @StateObject private var voice = PhoneVoice()
     @State private var models = false
     @State private var tuning = false
     @State private var approval: ToolApproval?
@@ -45,7 +46,7 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            header.disabled(voice.live)
             if chat.hasUnavailableHistory {
                 ContentUnavailableView {
                     Label("Не удалось открыть чат", systemImage: "exclamationmark.bubble")
@@ -73,12 +74,22 @@ struct ChatView: View {
                 }
                 if !chat.items.isEmpty { conversation }
                 else if chat.loadingHistory { Spacer() }
-                else { welcome }
-                if expandedArtifact == nil && !chat.loadingHistory { composer }
+                else { welcome.disabled(voice.live) }
+                if expandedArtifact == nil && !chat.loadingHistory {
+                    if voice.live { VoiceBar(voice: voice) }
+                    else { composer }
+                }
             }
         }
         .onChange(of: showingChats) { _, open in
-            if open { focused = false }
+            if open { focused = false; voice.stop() }
+        }
+        .onDisappear { voice.stop() }
+        .onChange(of: expandedArtifact) { _, value in if value != nil { voice.stop() } }
+        .onChange(of: settings) { _, visible in if visible { voice.stop() } }
+        .onChange(of: models) { _, visible in if visible { voice.stop() } }
+        .onChange(of: voice.error) { _, error in
+            if !settings, let error { chat.error = error; voice.error = nil }
         }
         .environment(\.artifactPageStore, artifactPages)
         .onChange(of: chat.items.isEmpty) { _, empty in
@@ -169,6 +180,7 @@ struct ChatView: View {
             if !models, let problem { chat.error = problem; catalog.error = nil }
         }
         .onChange(of: catalog.selectionID) { _, _ in
+            voice.stop()
             chat.syncModel()
             Task { await chat.engine.unload() }
         }
@@ -202,6 +214,9 @@ struct ChatView: View {
                 chat.hub.kiwix.refreshArchives()
                 chat.refreshServers()
                 chat.refreshStudioAdapters()
+            }
+            if value == .background || (value == .inactive && voice.phase != .connecting) {
+                voice.stop()
             }
             if value == .background {
                 let task = UIApplication.shared.beginBackgroundTask(withName: "Сохранение чата")
@@ -423,6 +438,7 @@ struct ChatView: View {
     private func send(_ action: () -> Void) {
         let count = chat.items.count
         action()
+        if chat.items.count > count, let reply = chat.items.last { voice.sent(reply.id, in: chat) }
         // Only a successful send adds rows. History loads and streamed text bypass this path.
         if !reduceMotion, chat.items.count > count {
             arriving = Set(chat.items.dropFirst(count).map(\.id))
@@ -483,10 +499,11 @@ struct ChatView: View {
                         .simultaneousGesture(dismissKeyboardTap)
                         .contextMenu {
                             Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
+                            speechAction(item)
                             Button("В черновик", systemImage: "pencil") {
                                 chat.restoreDraft(from: item)
                                 focused = true
-                            }.disabled(!chat.draft.isEmpty || !chat.attachments.isEmpty || reading)
+                            }.disabled(voice.live || !chat.draft.isEmpty || !chat.attachments.isEmpty || reading)
                         }
                 } else {
                     VStack(alignment: .leading, spacing: 22) {
@@ -494,12 +511,18 @@ struct ChatView: View {
                                     preview: openAttachment, qrPhoto: qrPhoto(for: item),
                                     artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
                                     toggleArtifact: toggleArtifact)
+                            .contextMenu {
+                                if !item.text.isEmpty {
+                                    Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
+                                    if !chat.busy || item.id != chat.items.last?.id { speechAction(item) }
+                                }
+                            }
                             .simultaneousGesture(dismissKeyboardTap)
-                        if item.unavailable != true, item.id == chat.items.last?.id, chat.canContinueReply {
+                        if item.unavailable != true, item.id == chat.items.last?.id, chat.canContinueReply, !voice.live {
                             Button("Продолжить", systemImage: "play.fill") {
                                 send(chat.continueReply)
                             }.font(.subheadline).accessibilityIdentifier("continueReply")
-                        } else if item.unavailable != true, item.problem != nil, !chat.busy, item.id == chat.items.last?.id,
+                        } else if item.unavailable != true, item.problem != nil, !chat.busy, !voice.live, item.id == chat.items.last?.id,
                            !item.hasUnconfirmedWrite, item.completedWriteIDs.isEmpty,
                            let prompt = chat.items.dropLast().last, !prompt.context.isEmpty,
                            chat.draft.isEmpty, chat.attachments.isEmpty {
@@ -628,8 +651,36 @@ struct ChatView: View {
         geometry.contentSize.height - geometry.visibleRect.maxY <= 44
     }
 
+    @ViewBuilder private func speechAction(_ item: ChatItem) -> some View {
+        if !voice.live && !item.text.isEmpty {
+            let playing = voice.messageID == item.id
+            Button(playing ? "Остановить озвучивание" : "Озвучить",
+                   systemImage: playing ? "stop.circle" : "speaker.wave.2") {
+                voice.read(item.text, id: item.id)
+            }
+        }
+    }
+
+    private var showVoiceButton: Bool {
+        ready && !chat.busy && !chat.isCaptioning && chat.draft.isEmpty && chat.attachments.isEmpty
+            && !reading && !catalog.checkingModel
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if voice.phase == .speaking {
+                Button { voice.stop() } label: {
+                    HStack {
+                        Image(systemName: "speaker.wave.2.fill")
+                        Text("Остановить озвучивание")
+                        Spacer()
+                        Image(systemName: "stop.circle.fill").font(.title3)
+                    }
+                    .font(.subheadline.weight(.medium)).padding(.horizontal, 7)
+                    .frame(minHeight: 40).contentShape(Rectangle())
+                }
+                Divider()
+            }
             if chat.isCaptioning && chat.attachments.isEmpty && !reading {
                 Text("Прикрепите одно изображение")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7)
@@ -670,16 +721,29 @@ struct ChatView: View {
                 if supportsTools { skillMenu }
                 if ready { thinkingControl }
                 Spacer(minLength: 1)
-                Button {
-                    if chat.busy { chat.stop() }
-                    else if !ready { models = true }
-                    else { send(chat.send) }
-                } label: {
-                    Image(systemName: chat.busy ? "stop.fill" : "arrow.up").font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white).frame(width: 40, height: 40)
-                        .background(canSend ? Color.indigo : Color.secondary.opacity(0.35), in: Circle())
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }.disabled(!canSend).accessibilityLabel(chat.busy ? "Остановить" : "Отправить").accessibilityIdentifier("send")
+                if showVoiceButton {
+                    Button {
+                        focused = false
+                        voice.start(chat)
+                    } label: {
+                        Image(systemName: "waveform").font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white).frame(width: 40, height: 40)
+                            .background(Color.indigo.gradient, in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Голосовой разговор").accessibilityIdentifier("voiceConversation")
+                } else {
+                    Button {
+                        if chat.busy { chat.stop() }
+                        else if !ready { models = true }
+                        else { send(chat.send) }
+                    } label: {
+                        Image(systemName: chat.busy ? "stop.fill" : "arrow.up").font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.white).frame(width: 40, height: 40)
+                            .background(canSend ? Color.indigo : Color.secondary.opacity(0.35), in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.disabled(!canSend).accessibilityLabel(chat.busy ? "Остановить" : "Отправить").accessibilityIdentifier("send")
+                }
             }.buttonStyle(.plain)
         }
         .padding(12)

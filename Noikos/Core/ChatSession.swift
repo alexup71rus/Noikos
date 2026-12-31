@@ -355,6 +355,7 @@ final class ChatSession: ObservableObject {
 
     private var pendingSkillDraft: SkillDraft?
     private var work: Task<Void, Never>?
+    private var voicePreview: ((String) -> Void)?
     private var decision: CheckedContinuation<Bool, Never>?
     private var active: [String: ActiveSkill] = [:]
     private var currentScope = ""
@@ -927,6 +928,7 @@ final class ChatSession: ObservableObject {
                 busy = false
                 if !Task.isCancelled, let pendingSkillDraft { skillDraft = pendingSkillDraft }
                 pendingSkillDraft = nil
+                voicePreview = nil
                 work = nil
                 saveChat(changedFrom: items.count - 1)
             }
@@ -1535,7 +1537,13 @@ final class ChatSession: ObservableObject {
         let messages = try await ChatPromptContext.resolvePhotos(messages)
         let reply = try await ChatGenerationStream.generate(
             request, engine: engine, messages: messages, tools: tools, canCompact: canCompact, measurement: &measurement,
-            hasPreviousReasoning: !items[row].reasoning.isEmpty, updateItem: { update in update(&self.items[row]) },
+            hasPreviousReasoning: !items[row].reasoning.isEmpty, updateItem: { update in
+                update(&self.items[row])
+                // A tool call can replace a provisional answer. Only play a plain text prefix early.
+                if tools.isEmpty, !self.items[row].isReasoning, !Task.isCancelled {
+                    self.voicePreview?(self.items[row].text)
+                }
+            },
             onUsage: { self.recordUsage($0) }
         )
         let completeText = initialText + reply.text
@@ -1738,5 +1746,29 @@ final class ChatSession: ObservableObject {
     private static func json(_ object: [String: Any]) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+extension ChatSession: VoiceChat {
+    func submitVoice(_ text: String, preview: @escaping (String) -> Void) -> UUID? {
+        guard !busy, draft.isEmpty, attachments.isEmpty, !isCaptioning, !loadingHistory,
+              !hasUnavailableHistory, approval == nil, skillDraft == nil,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        draft = text
+        send()
+        guard busy, let reply = items.last, !reply.user else { return nil }
+        voicePreview = preview
+        return reply.id
+    }
+
+    func waitForReply(_ id: UUID) async -> ChatItem? {
+        guard items.last?.id == id else { return nil }
+        await work?.value
+        guard !Task.isCancelled, !busy, items.last?.id == id, skillDraft == nil else { return nil }
+        return items.last
+    }
+
+    func interruptVoice(_ id: UUID) {
+        if busy, items.last?.id == id { stop() }
     }
 }

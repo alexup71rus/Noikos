@@ -1,0 +1,15 @@
+TinyASR native runtime and en-ru-uk quantized model
+License: GNU General Public License, version 3 or later (TinyASR-GPL-3.0.txt)
+Runtime source: https://github.com/dkaraush/tinyasr/tree/39021c5372df3d311c9968583c60331e03ab097b
+Model card: https://huggingface.co/TelegramMessenger/TinyASR
+
+TinyLID spoken language identification model
+License: Apache License, version 2.0 (TinyLID-Apache-2.0.txt)
+Model source: https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
+
+Silero voice activity detection model
+License: MIT (Silero-VAD-MIT.txt)
+Source: https://github.com/snakers4/silero-vad
+
+The mobile app statically links the TinyASR runtime. Scripts/bootstrap-tinyasr.sh
+in the Noikos repository fetches the pinned source and builds the library.

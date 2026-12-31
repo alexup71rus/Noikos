@@ -15,6 +15,21 @@ NOIKOS_BUNDLE_ID = com.example.noikos
 
 При обновлении оставьте прежние команду подписи и Bundle ID. Значение по умолчанию `com.khodyrev.supergem` сохраняет доступ к контейнеру, Связке ключей и фоновым загрузкам Kiwix. Существующий `Signing.local.xcconfig` с `SUPERGEM_BUNDLE_ID` продолжает работать. При наличии обеих настроек приоритет у `NOIKOS_BUNDLE_ID`.
 
+## Голос
+
+Для сборки с TinyASR на Apple Silicon установите Rust и выполните из корня проекта следующие команды.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+./Scripts/bootstrap.sh
+```
+
+На Intel замените `aarch64-apple-ios-sim` на `x86_64-apple-ios`. Скрипт собирает TinyASR для устройства и симулятора. Веса TinyASR и Silero VAD он берёт из `../NoikosDesktop/Resources/TinyASR` или скачивает из закреплённой версии Noikos Desktop, проверяет SHA-256 и добавляет в ресурсы приложения. Для режима **Авто** добавляется [TinyLID](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239) с тем же контролем целостности. При сборке без Rust и без Noikos Search остаётся системное распознавание iPhone.
+
+Для синтеза речи скрипт устанавливает sherpa-onnx и ONNX Runtime. Приложение загружает голоса Piper и Silero только по запросу. Список Piper обновляется из [каталога sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) при открытии выбора голоса, не чаще раза в сутки. Потяните список вниз для ручного обновления. Если сеть недоступна, используется сохранённый каталог или встроенный снимок из `PiperCatalog.json`. Для Silero используется [экспорт v5_ru в ONNX](https://github.com/some1-in-here/silero-tts-onnx/releases/tag/v0.10.0) из тех же весов, что у Noikos Desktop. Подготовка текста, расстановка ударений и синтез выполняются на устройстве. После проверки размеров и SHA-256 всех файлов пакет появляется в списке.
+
+Источники и лицензии компонентов собраны в [TinyASR-Notices.txt](../Noikos/Licenses/TinyASR-Notices.txt), [Voice-Runtime-Notices.txt](../Noikos/Licenses/Voice-Runtime-Notices.txt) и [Silero-TTS-Notices.txt](../Noikos/Licenses/Silero-TTS-Notices.txt).
+
 ## Встроенный Noikos Search
 
 Для автономного поиска установите Rust через rustup и выполните эти команды из корня приложения перед первым запуском Xcode.
@@ -68,6 +83,16 @@ Scripts/quality.sh --compare .build/before.json .build/after.json
 ### Тесты iOS
 
 Обычный прогон в Xcode через **Product → Test** работает на чистом симуляторе. Устанавливать модели, адаптеры и архивы Kiwix для него не нужно.
+
+Для проверки всех пяти голосов Silero на симуляторе укажите папку с распакованным пакетом и словарями. Например, если вы уже скачали Silero в тестовой установке, задайте идентификаторы симулятора и приложения и выполните следующие команды.
+
+```sh
+DATA=$(xcrun simctl get_app_container "$SIMULATOR_ID" "$BUNDLE_ID" data)
+TEST_RUNNER_NOIKOS_TEST_SILERO_DIR="$DATA/Library/Application Support/VoiceModels/silero" \
+  xcodebuild test -project Noikos.xcodeproj -scheme Noikos \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+  -only-testing:NoikosTests/SileroTests/testRealRussianVoicesWhenProvided
+```
 
 Для отдельной проверки на устройстве выберите один метод из [IntegrationTests.swift](../Tests/IntegrationTests.swift). Укажите идентификатор устройства, включите `NOIKOS_INTEGRATION` и передайте имя метода через `-only-testing`. Если нужных файлов нет, выбранный тест завершится с ошибкой.
 

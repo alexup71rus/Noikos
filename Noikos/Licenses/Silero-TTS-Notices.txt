@@ -1,0 +1,15 @@
+Optional Silero v5 Russian voices
+
+Original v5_ru model by the Silero Team, https://github.com/snakers4/silero-models
+Source weights: https://models.silero.ai/models/tts/ru/v5_ru.pt
+SHA-256: 7ba04d42340fe0398042eed2e0d12d62e23096d626b1b9feff4dcb1309197ab4
+ONNX conversion and Russian dictionaries by the silero-tts-onnx contributors
+https://github.com/some1-in-here/silero-tts-onnx/releases/tag/v0.10.0
+https://github.com/some1-in-here/silero-tts-onnx/tree/5449bae2b4afe742185ad39f9d817c3565f6232d/silero_onnx/data
+License: CC BY-NC-SA 4.0, https://creativecommons.org/licenses/by-nc-sa/4.0/
+See Silero-TTS-CC-BY-NC-SA-4.0.txt. The model weights and dictionaries are
+downloaded on demand and used unmodified with the native Noikos frontend.
+
+English pronunciations: CMUdict, Carnegie Mellon University
+https://github.com/cmusphinx/cmudict/tree/74790861f652b15e4ac49015a90074ad62a27690
+See CMUdict.txt.
