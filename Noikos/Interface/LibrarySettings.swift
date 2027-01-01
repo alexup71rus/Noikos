@@ -48,16 +48,30 @@ struct LibrarySettings: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    NavigationLink { ChatRoleEditor(chat: chat) } label: {
+                Section("Новые чаты") {
+                    NavigationLink { ChatRoleEditor(chat: chat, scope: .defaults) } label: {
                         LabeledContent {
                             Text(chat.roles.defaultRole.title)
                         } label: {
-                            Label("Системный промпт", systemImage: "text.bubble")
+                            Label("Роль", systemImage: "text.bubble")
                         }
                     }
                     .accessibilityIdentifier("chatRole")
                     .disabled(chat.loadingHistory || chat.hasUnavailableHistory)
+                    Button(action: showModel) {
+                        HStack {
+                            Label("Модель", systemImage: "cpu")
+                            Spacer()
+                            Text(catalog.isRemote ? catalog.remoteProfile.displayName : catalog.current?.displayName ?? "Выбрать")
+                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    if catalog.isRemote || catalog.current != nil {
+                        Button(action: tune) { Label("Параметры модели", systemImage: "slider.horizontal.3") }
+                    }
+                    Toggle("Инструменты", isOn: $chat.toolsEnabled)
+                }
+                Section {
                     NavigationLink { VoiceSettings() } label: {
                         Label("Голос", systemImage: "waveform")
                     }
@@ -91,22 +105,6 @@ struct LibrarySettings: View {
                     }
                     NavigationLink { ToolsSettingsView(hub: hub).onAppear { chat.refreshServers() } } label: {
                         Label("Инструменты и MCP", systemImage: "wrench.and.screwdriver")
-                    }
-                    Toggle("Разрешить инструменты", isOn: $chat.toolsEnabled)
-                } footer: {
-                    Text("Разрешение инструментов применяется в новых чатах.")
-                }
-                Section {
-                    Button(action: showModel) {
-                        HStack {
-                            Label("Модель", systemImage: "cpu")
-                            Spacer()
-                            Text(catalog.isRemote ? catalog.remoteProfile.displayName : catalog.current?.displayName ?? "Выбрать")
-                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    if catalog.isRemote || catalog.current != nil {
-                        Button(action: tune) { Label("Параметры модели", systemImage: "slider.horizontal.3") }
                     }
                 } footer: {
                     Text("Чаты и вложения хранятся на iPhone до удаления. Онлайн-поиск, загрузка страниц, погода и внешние серверы используют сеть.")

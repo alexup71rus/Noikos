@@ -1206,6 +1206,7 @@ extension GenerationTests {
         chat.skills.setEnabled(false, for: "diagram")
         roles[.assistant] = "Новый промпт."
         try chat.applyRoles(roles)
+        XCTAssertEqual(chat.rolePrompt, "Начальный промпт.")
         try await waitForReply(chat)
         await chat.saveForBackground()
         XCTAssertEqual(chat.items.last?.reasoning, "План")
@@ -1223,6 +1224,7 @@ extension GenerationTests {
         try await waitForReply(restored)
         XCTAssertEqual(restored.usage, 240)
         XCTAssertEqual(restored.memory.summary, "Сжатое сообщение")
+        XCTAssertEqual(restored.rolePrompt, "Начальный промпт.")
         XCTAssertEqual(restored.items.last?.reasoning, "План")
         XCTAssertNil(restored.items.last?.problem)
         let calls = await engine.requests

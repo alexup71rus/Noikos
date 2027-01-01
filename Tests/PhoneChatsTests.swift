@@ -529,6 +529,26 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertTrue(afterClear.conversations.isEmpty)
     }
 
+    @MainActor func testDefaultRoleFollowsAnUntouchedDraftAndRespectsItsOwnChoice() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let chat = chats.chat
+        var roles = chat.roles
+        roles.defaultRole = .analyst
+        try chat.applyRoles(roles)
+        XCTAssertEqual(chat.roles.selected, .analyst)
+        chat.selectDraftRole(.translator)
+        roles = chat.roles
+        roles.defaultRole = .companion
+        try chat.applyRoles(roles)
+        XCTAssertEqual(chat.roles.selected, .translator)
+        XCTAssertEqual(chat.rolePrompt, ChatRole.translator.prompt)
+        XCTAssertEqual(ChatRoles(defaults: files.defaults).selected, .companion)
+        await chats.newChat()
+        XCTAssertEqual(chats.chat.roles.selected, .companion)
+    }
+
     @MainActor func testRoleValidationKeepsAllSavedPresetsOnInvalidEdit() async throws {
         let files = try ChatLibraryFixture()
         defer { files.close() }

@@ -94,73 +94,58 @@ struct CloudModelsView: View {
     }
 
     private var providerControls: some View {
-        Section("Провайдер") {
-            if let provider {
-                HStack(spacing: 12) {
-                    Menu {
-                        ForEach(catalog.providers) { entry in
-                            Button { browse(entry.id) } label: {
-                                if entry.id == provider.id {
-                                    Label(entry.name, systemImage: "checkmark")
-                                } else {
-                                    Text(entry.name)
-                                }
-                            }
-                            .accessibilityIdentifier("cloudProvider." + entry.id.uuidString)
-                        }
-                        Divider()
-                        addProviderButton
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: CloudDiscovery.isOpenAI(provider.profile.base) ? "cloud" : "server.rack")
-                                .foregroundStyle(.tint)
-                                .accessibilityHidden(true)
-                            Text(provider.name)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .accessibilityHidden(true)
-                            Spacer(minLength: 0)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Провайдер")
-                    .accessibilityValue(provider.name)
-                    .accessibilityIdentifier("cloudProviderPicker")
-
-                    Menu {
-                        Button {
-                            searching = false
-                            editor = .edit(provider)
-                        } label: {
-                            Label("Настройки провайдера", systemImage: "slider.horizontal.3")
-                        }
-                        .accessibilityIdentifier("cloudProviderSettings")
-                        Button(role: .destructive) {
-                            searching = false
-                            removing = provider
-                        } label: {
-                            Label("Удалить провайдера", systemImage: "trash")
-                                .foregroundStyle(.red)
-                        }
-                        .accessibilityIdentifier("removeCloudProvider")
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Действия с провайдером")
-                    .accessibilityIdentifier("cloudProviderActions")
-                }
-                .buttonStyle(.borderless)
-            } else {
-                addProviderButton
+        Section("Провайдеры") {
+            ForEach(catalog.providers) { entry in
+                providerRow(entry, selected: provider?.id == entry.id)
             }
+            addProviderButton
         }
+    }
+
+    private func providerRow(_ provider: SavedProvider, selected: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button { browse(provider.id) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: CloudDiscovery.isOpenAI(provider.profile.base) ? "cloud" : "server.rack")
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    Text(provider.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    ModelSelectionMark(selected: selected)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("cloudProvider." + provider.id.uuidString)
+
+            Menu {
+                Button {
+                    searching = false
+                    editor = .edit(provider)
+                } label: {
+                    Label("Настройки провайдера", systemImage: "slider.horizontal.3")
+                }
+                .accessibilityIdentifier("cloudProviderSettings")
+                Button(role: .destructive) {
+                    searching = false
+                    removing = provider
+                } label: {
+                    Label("Удалить провайдера", systemImage: "trash")
+                }
+                .accessibilityIdentifier("removeCloudProvider")
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Действия с провайдером \(provider.name)")
+            .accessibilityIdentifier("cloudProviderActions." + provider.id.uuidString)
+        }
+        .buttonStyle(.borderless)
     }
 
     private var addProviderButton: some View {
@@ -184,10 +169,13 @@ struct CloudModelsView: View {
 
     private func remove(_ id: UUID) {
         do {
+            let removingBrowsedProvider = provider?.id == id
             try catalog.removeProvider(id)
             if browsingID == id { browsingID = nil }
-            query = ""
-            status = .idle
+            if removingBrowsedProvider {
+                query = ""
+                status = .idle
+            }
         } catch {
             catalog.error = error.localizedDescription
         }
@@ -325,6 +313,7 @@ private struct CloudProviderSettings: View {
     @State private var name: String
     @State private var newKey = ""
     @State private var removeKey = false
+    @State private var confirmingServerChange = false
     @State private var error: String?
     @State private var errorTitle = "Не удалось сохранить"
     @State private var scanning = false
@@ -339,16 +328,21 @@ private struct CloudProviderSettings: View {
         _draft = State(initialValue: provider?.profile ?? CloudDiscovery.inferred(base: "", model: ""))
     }
 
-    private var base: String { draft.base.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var base: String {
+        let address = draft.base.trimmingCharacters(in: .whitespacesAndNewlines)
+        var connection = RemoteProfile()
+        connection.base = address
+        if let provider, let endpoint = connection.endpoint, endpoint == provider.profile.endpoint {
+            return provider.profile.base
+        }
+        return address
+    }
     private var model: String { draft.model.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var providerName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var retainsKey: Bool {
-        guard let provider else { return false }
-        var profile = draft
-        profile.base = base
-        guard let endpoint = profile.endpoint else { return false }
-        return endpoint == provider.profile.endpoint && catalog.hasKey(for: provider.id)
+        guard let provider, base == provider.profile.base else { return false }
+        return catalog.hasKey(for: provider.id)
     }
 
     private var isOpenAI: Bool { CloudDiscovery.isOpenAI(base) }
@@ -360,7 +354,7 @@ private struct CloudProviderSettings: View {
             if previous != base {
                 newKey = ""
                 removeKey = false
-                draft.model = ""
+                draft.model = provider.flatMap { $0.profile.base == base ? $0.profile.model : nil } ?? ""
                 resetModelCapabilities()
             }
         })
@@ -405,7 +399,7 @@ private struct CloudProviderSettings: View {
                     }
                 }
             }
-            .navigationTitle("Провайдер")
+            .navigationTitle(provider == nil ? "Новый провайдер" : "Настройки провайдера")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -434,6 +428,20 @@ private struct CloudProviderSettings: View {
                         }
                     }
                 }
+            }
+            .confirmationDialog("Изменить сервер провайдера?", isPresented: $confirmingServerChange,
+                                titleVisibility: .visible, presenting: provider) { provider in
+                Button("Добавить как нового провайдера") {
+                    let name = providerName == provider.name
+                        ? SavedProviderState.defaultName(for: configuredModel) : providerName
+                    saveProvider(name: name, editing: nil)
+                }
+                Button("Заменить сервер", role: .destructive) {
+                    saveProvider(name: providerName, editing: provider.id)
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: { provider in
+                Text("Создайте отдельное подключение, чтобы сохранить «\(provider.name)» и его ключ. Замена сервера удалит сохранённый ключ и отвяжет чаты от этого подключения.")
             }
             .alert(errorTitle, isPresented: Binding(
                 get: { error != nil }, set: { if !$0 { error = nil } }
@@ -536,7 +544,7 @@ private struct CloudProviderSettings: View {
             error = "Отсканируйте QR-код или вставьте данные из раздела подключения Noikos Desktop."
             return
         }
-        draft = CloudDiscovery.inferred(base: connection.base, model: "")
+        baseInput.wrappedValue = connection.base
         if provider == nil || providerName.isEmpty { name = connection.name }
         newKey = connection.key
         removeKey = false
@@ -550,6 +558,14 @@ private struct CloudProviderSettings: View {
     }
 
     private func save() {
+        if let provider, let endpoint = configuredModel.endpoint, endpoint != provider.profile.endpoint {
+            confirmingServerChange = true
+        } else {
+            saveProvider(name: providerName, editing: provider?.id)
+        }
+    }
+
+    private func saveProvider(name: String, editing id: UUID?) {
         var profile = configuredModel
         if !isOpenAI && !model.isEmpty {
             profile.vision = draft.vision
@@ -560,10 +576,16 @@ private struct CloudProviderSettings: View {
                 profile.supportedEfforts = nil
             }
         }
+        // A catalog refresh can update the saved model while the editor is open.
+        if let provider, id == provider.id, profile == provider.profile,
+           let current = catalog.providers.first(where: { $0.id == id }),
+           current.profile.endpoint == profile.endpoint {
+            profile = current.profile
+        }
         let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let id = try catalog.saveProvider(profile, newKey: removeKey ? "" : (key.isEmpty ? nil : key),
-                                              name: providerName, editing: provider?.id)
+                                              name: name, editing: id)
             onSave(id)
             dismiss()
         } catch {

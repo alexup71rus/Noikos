@@ -10,7 +10,11 @@ struct ChatView: View {
     @Binding var reading: Bool
     @StateObject private var voice = PhoneVoice()
     @State private var models = false
-    @State private var tuning = false
+    private enum ModelSheet: Int, Identifiable {
+        case defaults, conversation
+        var id: Int { rawValue }
+    }
+    @State private var tuning: ModelSheet?
     @State private var approval: ToolApproval?
     @State private var editingRole = false
     @State private var following = true
@@ -96,20 +100,29 @@ struct ChatView: View {
             if empty { expandedArtifact = nil; artifactPages.reset() }
         }
         .sheet(isPresented: $models, onDismiss: { chat.syncModel() }) { ModelsView(catalog: catalog) }
-        .sheet(isPresented: $tuning, onDismiss: { approval = chat.approval }) { ModelTuning(chat: chat, catalog: catalog) }
+        .sheet(item: $tuning, onDismiss: { approval = chat.approval }) { sheet in
+            switch sheet {
+            case .conversation: ConversationDetails(chat: chat, modelName: modelName)
+            case .defaults: ModelTuning(chat: chat, catalog: catalog)
+            }
+        }
         .sheet(isPresented: $editingRole) {
             NavigationStack {
-                ChatRoleEditor(chat: chat)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Отмена") { editingRole = false }
+                if chat.hasStarted {
+                    ChatRoleDetails(role: chat.roles.selected, prompt: chat.rolePrompt)
+                } else {
+                    ChatRoleEditor(chat: chat, scope: .draft)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Отмена") { editingRole = false }
+                            }
                         }
-                    }
+                }
             }
         }
         .sheet(isPresented: $settings, onDismiss: { chat.refreshServers() }) {
             LibrarySettings(chat: chat, showModel: { settings = false; models = true },
-                            tune: { settings = false; tuning = true })
+                            tune: { settings = false; tuning = .defaults })
         }
         .sheet(item: $chat.skillDraft) { draft in
             SkillEditorView(library: chat.skills, draft: draft, improve: chat.skillImprover,
@@ -119,8 +132,8 @@ struct ChatView: View {
             AttachmentPreview(item: item)
         }
         .onChange(of: chat.approval?.id) { _, _ in
-            if tuning || preview != nil {
-                tuning = false
+            if tuning != nil || preview != nil {
+                tuning = nil
                 preview = nil
             } else {
                 approval = chat.approval
@@ -304,7 +317,7 @@ struct ChatView: View {
         let value = usage.map {
             "Контекст заполнен на \($0.percentage), \($0.tokens) из \($0.limit) токенов"
         } ?? "\(chat.contextLimit) токенов"
-        return Button { tuning = true } label: {
+        return Button { tuning = chat.hasStarted ? .conversation : .defaults } label: {
             HStack(spacing: 5) {
                 if let usage { ContextGauge(usage: usage) }
                 Text("\(chat.contextLimit / 1024)K").font(.caption.weight(.semibold))
@@ -314,7 +327,7 @@ struct ChatView: View {
             .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
         .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Параметры модели")
+        .accessibilityLabel(chat.hasStarted ? "Параметры чата" : "Параметры модели")
         .accessibilityValue(value)
         .accessibilityIdentifier("modelTuning")
     }
@@ -752,20 +765,22 @@ struct ChatView: View {
             if chat.canScanQR {
                 Button("QR с фото", systemImage: "qrcode.viewfinder") { choosingQRPhoto = true }.disabled(reading)
             }
-            if !chat.isCaptioning && !chat.hasStarted {
+            if !chat.isCaptioning && !chat.loadingHistory && !chat.hasUnavailableHistory {
                 Divider()
-                Menu("Роль · " + chat.roles.selected.title, systemImage: "text.bubble") {
-                    ForEach(ChatRole.allCases, id: \.self) { role in
-                        Button(role.title, systemImage: role == chat.roles.selected ? "checkmark" : role.symbol) {
-                            var roles = chat.roles
-                            roles.selected = role
-                            do { try chat.applyRoles(roles) }
-                            catch { chat.error = error.localizedDescription }
+                let title = "Роль · " + chat.roles.selected.title
+                if chat.hasStarted {
+                    Button(title, systemImage: "text.bubble") { editingRole = true }.disabled(chat.busy)
+                } else {
+                    Menu(title, systemImage: "text.bubble") {
+                        ForEach(ChatRole.allCases, id: \.self) { role in
+                            Button(role.title, systemImage: role == chat.roles.selected ? "checkmark" : role.symbol) {
+                                chat.selectDraftRole(role)
+                            }
                         }
+                        Divider()
+                        Button("Промпт…", systemImage: "square.and.pencil") { editingRole = true }
                     }
-                    Divider()
-                    Button("Промпт…", systemImage: "square.and.pencil") { editingRole = true }
-                        .disabled(chat.busy)
+                    .disabled(chat.busy)
                 }
             }
         } label: {

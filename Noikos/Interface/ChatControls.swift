@@ -35,6 +35,68 @@ struct ContextGauge: View {
     }
 }
 
+struct ConversationDetails: View {
+    @ObservedObject var chat: ChatSession
+    let modelName: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Label(modelName, systemImage: chat.usesRemote ? "cloud" : "iphone")
+                        .font(.headline)
+                    if !chat.isCaptioning {
+                        NavigationLink {
+                            ChatRoleDetails(role: chat.roles.selected, prompt: chat.rolePrompt)
+                        } label: {
+                            LabeledContent("Роль", value: chat.roles.selected.title)
+                        }
+                    }
+                    LabeledContent("Окно контекста", value: "\(chat.contextLimit) токенов")
+                    if let options = chat.configuration?.settings, !chat.isCaptioning {
+                        LabeledContent("Автосжатие", value: options.autoCompact ? "Вкл." : "Выкл.")
+                        switch chat.capabilities.thinking {
+                        case .toggle: LabeledContent("Рассуждения", value: options.thinking ? "Вкл." : "Выкл.")
+                        case .always: LabeledContent("Рассуждения", value: "Всегда")
+                        case .effort: LabeledContent("Усилие", value: options.effort.title)
+                        default: EmptyView()
+                        }
+                    }
+                }
+                if chat.contextUsage != nil || !chat.memory.summary.isEmpty {
+                    Section("Контекст") {
+                        if let usage = chat.contextUsage {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
+                                    Spacer()
+                                    Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
+                                        .monospacedDigit()
+                                }.font(.footnote).foregroundStyle(.secondary)
+                                ProgressView(value: usage.fraction)
+                            }.padding(.vertical, 4)
+                        }
+                        if !chat.memory.summary.isEmpty {
+                            DisclosureGroup("Резюме диалога") {
+                                Text(chat.memory.summary).font(.subheadline).textSelection(.enabled)
+                                if !chat.memory.earlierRequests.isEmpty {
+                                    Text("Из прежних сообщений").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    ForEach(chat.memory.earlierRequests.indices, id: \.self) { i in
+                                        Text(chat.memory.earlierRequests[i]).font(.footnote).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Этот чат").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}
+
 struct ModelTuning: View {
     @ObservedObject var chat: ChatSession
     @ObservedObject var catalog: ModelCatalog
@@ -72,8 +134,8 @@ struct ModelTuning: View {
                         LabeledContent("Рассуждения", value: "Всегда")
                     }
                     LabeledContent("Изображения", value: imageSupport)
-                } footer: {
-                    Text("Параметры сохраняются для этой модели и применяются в новых чатах.")
+                } header: {
+                    if chat.hasStarted { Text("По умолчанию") }
                 }
                 if !chat.studioAdapters.isEmpty {
                     adapterSection
@@ -102,32 +164,6 @@ struct ModelTuning: View {
                         Text("Для внешнего сервера объём запроса оценивается приблизительно.")
                     } else {
                         Text("При смене модели или нехватке памяти загрузка может потребоваться раньше.")
-                    }
-                }
-                if chat.hasStarted && (chat.contextUsage != nil || !chat.memory.summary.isEmpty) {
-                    Section("Контекст текущего чата") {
-                        if let usage = chat.contextUsage {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
-                                    Spacer()
-                                    Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
-                                        .monospacedDigit()
-                                }.font(.footnote).foregroundStyle(.secondary)
-                                ProgressView(value: usage.fraction)
-                            }.padding(.vertical, 4)
-                        }
-                        if !chat.memory.summary.isEmpty {
-                            DisclosureGroup("Резюме диалога") {
-                                Text(chat.memory.summary).font(.subheadline).textSelection(.enabled)
-                                if !chat.memory.earlierRequests.isEmpty {
-                                    Text("Из прежних сообщений").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                                    ForEach(chat.memory.earlierRequests.indices, id: \.self) { i in
-                                        Text(chat.memory.earlierRequests[i]).font(.footnote).textSelection(.enabled)
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 if chat.supportsTemperature {

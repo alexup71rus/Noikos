@@ -30,7 +30,9 @@ extension ChatRole {
 }
 
 struct ChatRoleEditor: View {
+    enum Scope { case defaults, draft }
     let chat: ChatSession
+    let scope: Scope
     private let initialDraft: ChatRoles
     @State private var draft: ChatRoles
     @State private var resetting = false
@@ -39,16 +41,15 @@ struct ChatRoleEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    init(chat: ChatSession) {
+    init(chat: ChatSession, scope: Scope) {
         self.chat = chat
-        var roles = chat.roles
-        if chat.hasStarted { roles.selected = roles.defaultRole }
-        initialDraft = roles
-        _draft = State(initialValue: roles)
+        self.scope = scope
+        initialDraft = chat.roles
+        _draft = State(initialValue: chat.roles)
     }
 
     private var panel: Color { Color(uiColor: .secondarySystemGroupedBackground) }
-    private var role: ChatRole { draft.selected }
+    private var role: ChatRole { scope == .defaults ? draft.defaultRole : draft.selected }
 
     var body: some View {
         ScrollView {
@@ -61,13 +62,20 @@ struct ChatRoleEditor: View {
                 }
                 .sensoryFeedback(.selection, trigger: role)
                 promptEditor(for: role)
-                options
+                DisclosureGroup("Общие инструкции") {
+                    Text(ChatGuidance.commonInstructions)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled).padding(.top, 8)
+                }
+                .font(.subheadline)
+                .padding(16)
+                .background(panel, in: .rect(cornerRadius: 18))
             }
             .padding(18)
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(chat.hasStarted ? "Роли для новых чатов" : "Роль в чате")
+        .navigationTitle(scope == .defaults ? "Роль по умолчанию" : "Роль")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -91,7 +99,8 @@ struct ChatRoleEditor: View {
         let active = preset == role
         return Button {
             editing = false
-            draft.selected = preset
+            if scope == .defaults { draft.defaultRole = preset }
+            else { draft.selected = preset }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: preset.symbol)
@@ -122,7 +131,7 @@ struct ChatRoleEditor: View {
         let text = Binding(get: { draft[preset] }, set: { draft[preset] = $0 })
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Системный промпт").font(.headline)
+                Text("Промпт роли").font(.headline)
                 Spacer()
                 if editing {
                     Button("Скрыть клавиатуру", systemImage: "keyboard.chevron.compact.down") { editing = false }
@@ -151,38 +160,29 @@ struct ChatRoleEditor: View {
             if let invalid = draft.invalidRole {
                 Text("«\(invalid.title)» — введите от 1 до 12 000 знаков.")
                     .font(.footnote).foregroundStyle(.red)
-            } else {
-                Text(chat.hasStarted ? "Правки промпта применяются в новых чатах с этой ролью."
-                     : "Выбранная роль и промпт закрепятся при отправке первого сообщения.")
-                    .font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
+}
 
-    private var options: some View {
-        VStack(spacing: 0) {
-            LabeledContent("Для новых чатов") {
-                Picker("Для новых чатов", selection: $draft.defaultRole) {
-                    ForEach(ChatRole.allCases, id: \.self) { preset in
-                        Text(preset.title).tag(preset)
-                    }
-                }
-                .pickerStyle(.menu).labelsHidden()
-                .accessibilityIdentifier("defaultChatRole")
-            }
-            .font(.subheadline).frame(minHeight: 54)
-            Divider()
-            DisclosureGroup("Общие инструкции") {
-                Text(ChatGuidance.commonInstructions)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled).padding(.top, 8)
-                Text("Инструменты нового чата определяются его настройками при первом сообщении.")
-                    .foregroundStyle(.secondary).padding(.vertical, 10)
-            }
-            .font(.subheadline)
-            .frame(minHeight: 54)
+struct ChatRoleDetails: View {
+    let role: ChatRole
+    let prompt: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: prompt)
+                .textSelection(.enabled)
+                .lineSpacing(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+                .accessibilityIdentifier("savedRolePrompt")
         }
-        .padding(.horizontal, 16)
-        .background(panel, in: .rect(cornerRadius: 18))
+        .navigationTitle(role.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
+        }
     }
 }

@@ -1163,7 +1163,8 @@ final class ModelCatalog: ObservableObject {
     }
 
     @discardableResult
-    func saveProvider(_ profile: RemoteProfile, newKey: String?, name: String, editing id: UUID?) throws -> UUID {
+    func saveProvider(_ input: RemoteProfile, newKey: String?, name: String, editing id: UUID?) throws -> UUID {
+        var profile = input
         guard let endpoint = profile.endpoint else {
             throw NoikosError("Укажите полный HTTPS-адрес API или адрес сервера в локальной сети.")
         }
@@ -1183,12 +1184,14 @@ final class ModelCatalog: ObservableObject {
         if id != nil && index == nil { throw Self.staleProvider }
         let previous = index.map { providers[$0] }
         let changedEndpoint = previous?.profile.endpoint != endpoint
-        let changedBase = previous?.profile.base != profile.base
+        if let previous, !changedEndpoint {
+            // Existing chats identify the endpoint by the originally saved address.
+            profile.base = previous.profile.base
+        }
         let replaceKey = value != nil || changedEndpoint
-        let invalidatesModels = changedBase || replaceKey
 
         var saved = SavedProvider(id: previous?.id ?? UUID(), name: name, profile: profile,
-                                  models: invalidatesModels ? [] : previous?.models ?? [],
+                                  models: replaceKey ? [] : previous?.models ?? [],
                                   credentialID: replaceKey ? UUID() : previous?.credentialID ?? UUID(),
                                   legacyKeyPending: !replaceKey && previous?.legacyKeyPending == true)
         saved.profile.providerID = saved.id
@@ -1200,8 +1203,7 @@ final class ModelCatalog: ObservableObject {
         if let index { next.providers[index] = saved }
         else { next.providers.append(saved) }
         if next.activeID == nil { next.activeID = saved.id }
-        let changedActive = next.activeID == saved.id && (previous == nil || changedEndpoint || changedBase
-            || replaceKey || previous?.profile.model != profile.model)
+        let changedActive = next.activeID == saved.id && (replaceKey || previous?.profile.model != profile.model)
         if changedActive { next.session = UUID() }
 
         if let value, !value.isEmpty { try credential.write(value, saved.account) }
@@ -1213,7 +1215,7 @@ final class ModelCatalog: ObservableObject {
             if let value, !value.isEmpty { try? credential.write(nil, saved.account) }
             throw error
         }
-        if invalidatesModels { cloudRefresh.removeValue(forKey: saved.id) }
+        if replaceKey { cloudRefresh.removeValue(forKey: saved.id) }
         if changedActive { providerRevision += 1 }
         return saved.id
     }

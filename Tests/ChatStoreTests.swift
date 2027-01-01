@@ -819,6 +819,96 @@ final class ChatStoreTests: XCTestCase {
 }
 
 extension ChatStoreTests {
+    @MainActor func testOpenAIAndDeepSeekKeepSeparateModelsAndKeysWhenAddedInEitherOrder() async throws {
+        let openAI = (name: "OpenAI", base: "https://api.openai.com/v1", model: "gpt-4o", key: "fixture-openai")
+        let deepSeek = (name: "DeepSeek", base: "https://api.deepseek.com/v1", model: "deepseek-chat", key: "fixture-deepseek")
+        for (first, second) in [(openAI, deepSeek), (deepSeek, openAI)] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            var keys: [String: String] = [:]
+            let credential = ProviderCredential(read: { keys[$0] }, write: { keys[$1] = $0 })
+            func makeCatalog() -> ModelCatalog {
+                ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory,
+                             cachesDirectory: directory, credential: credential)
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SavedProviderFixtureProtocol.self]
+            let catalog = makeCatalog()
+            let firstConnection = CloudDiscovery.inferred(base: first.base, model: "")
+            let firstID = try catalog.saveProvider(firstConnection, newKey: first.key, name: first.name, editing: nil)
+            try await catalog.refreshCloudModels(for: firstID, configuration: configuration)
+            let firstModel = try XCTUnwrap(catalog.cloudModels.first)
+            try catalog.selectRemote(firstModel, providerID: firstID)
+
+            let secondConnection = CloudDiscovery.inferred(base: second.base, model: "")
+            let secondID = try catalog.saveProvider(secondConnection, newKey: second.key, name: second.name, editing: nil)
+            XCTAssertNotEqual(firstID, secondID)
+            try await catalog.refreshCloudModels(for: secondID, configuration: configuration)
+            XCTAssertEqual(catalog.activeProviderID, firstID)
+            XCTAssertEqual(catalog.remoteProfile.model, first.model)
+
+            let reopened = makeCatalog()
+            XCTAssertEqual(reopened.providers.map(\.name), [first.name, second.name])
+            XCTAssertEqual(reopened.activeProviderID, firstID)
+            for (id, model, key) in [(secondID, second.model, second.key), (firstID, first.model, first.key)] {
+                let provider = try XCTUnwrap(reopened.providers.first { $0.id == id })
+                XCTAssertEqual(provider.models.map(\.model), [model])
+                try reopened.selectRemote(XCTUnwrap(provider.models.first), providerID: id)
+                XCTAssertTrue(reopened.isRemote)
+                XCTAssertEqual(reopened.remoteProfile.model, model)
+                XCTAssertEqual(try SavedProviderState.key(for: reopened.remoteProfile, defaults: defaults,
+                                                          credential: credential), key)
+            }
+            XCTAssertEqual(Set(keys.values), [first.key, second.key])
+        }
+    }
+
+    @MainActor func testEquivalentProviderAddressKeepsActiveModelAndBoundChatOnReopen() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        var keys: [String: String] = [:]
+        let credential = ProviderCredential(read: { keys[$0] }, write: { keys[$1] = $0 })
+        func makeCatalog() -> ModelCatalog {
+            ModelCatalog(defaults: defaults, directory: directory, temporaryDirectory: directory,
+                         cachesDirectory: directory, credential: credential)
+        }
+        let catalog = makeCatalog()
+        let base = "https://api.openai.com/v1"
+        let profile = CloudDiscovery.inferred(base: base, model: "")
+        let id = try catalog.saveProvider(profile, newKey: "fixture-openai", name: "OpenAI", editing: nil)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SavedProviderFixtureProtocol.self]
+        try await catalog.refreshCloudModels(for: id, configuration: configuration)
+        try catalog.selectRemote(XCTUnwrap(catalog.cloudModels.first), providerID: id)
+        let selected = catalog.remoteProfile
+        let identity = try XCTUnwrap(ModelCatalog.endpointIdentity(selected))
+        var stored = selected
+        stored.base = ""
+        stored.providerSession = nil
+
+        for address in [base + "/", base + "/chat/completions"] {
+            var edited = selected
+            edited.base = address
+            XCTAssertEqual(try catalog.saveProvider(edited, newKey: nil, name: "OpenAI API", editing: id), id)
+        }
+
+        let reopened = makeCatalog()
+        XCTAssertTrue(reopened.isRemote)
+        XCTAssertEqual(reopened.remoteProfile, selected)
+        XCTAssertEqual(reopened.cloudModels.map(\.model), ["gpt-4o"])
+        let resolved = try XCTUnwrap(reopened.chatProfile(stored, endpointIdentity: identity))
+        XCTAssertEqual(resolved.base, base)
+        XCTAssertEqual(try SavedProviderState.key(for: resolved, defaults: defaults, credential: credential,
+                                                  chatBound: true), "fixture-openai")
+    }
+
     @MainActor func testCloudContextUsageKeepsEstimateAndProviderScopeOnReopen() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1112,6 +1202,8 @@ private final class SavedProviderFixtureProtocol: URLProtocol {
         guard let url = request.url else { return }
         let model: String?
         switch (url.absoluteString, request.value(forHTTPHeaderField: "Authorization")) {
+        case ("https://api.openai.com/v1/models", "Bearer fixture-openai"): model = "gpt-4o"
+        case ("https://api.deepseek.com/v1/models", "Bearer fixture-deepseek"): model = "deepseek-chat"
         case ("https://fixture.example/v1/models", "Bearer fixture-first"): model = "model-for-first"
         case ("https://fixture.example/v1/models", "Bearer fixture-second"): model = "model-for-second"
         default: model = nil

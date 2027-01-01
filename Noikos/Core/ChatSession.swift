@@ -389,7 +389,7 @@ final class ChatSession: ObservableObject {
     private var allowsMCP: Bool { hub.mcpEnabled && configuration?.mcpEnabled != false }
     private var permitsKiwix: Bool { configuration?.toolNames.contains("kiwix_search") ?? hub.kiwixEnabled }
     private var searchSettings: ChatSearchSettings { configuration?.search ?? hub.chatSearchSettings }
-    private var rolePrompt: String { configuration?.rolePrompt ?? roles[roles.selected] }
+    var rolePrompt: String { configuration?.rolePrompt ?? roles[roles.selected] }
     var studioAdapters: [ModelStudioAdapter] { studioAdapterLibrary.adapters }
     var selectedStudioAdapter: ModelStudioAdapter? { studioAdapterLibrary.selected }
     var studioAdapterControlsDisabled: Bool { busy || improvingSkill }
@@ -581,13 +581,19 @@ final class ChatSession: ObservableObject {
     }
 
     func applyRoles(_ updated: ChatRoles) throws {
-        let selected = roles.selected
-        roles = try updated.save(to: defaults)
-        if hasStarted { roles.selected = selected }
+        var saved = try updated.save(to: defaults)
+        if hasStarted {
+            saved.selected = roles.selected
+        } else if saved.defaultRole != roles.defaultRole,
+                  roles.selected == roles.defaultRole, saved.selected == roles.selected {
+            // An untouched draft follows the default. Keep an explicit per-chat choice.
+            saved.selected = saved.defaultRole
+        }
+        roles = saved
     }
 
     func selectDraftRole(_ role: ChatRole) {
-        guard items.isEmpty else { return }
+        guard !hasStarted else { return }
         roles.selected = role
     }
 
