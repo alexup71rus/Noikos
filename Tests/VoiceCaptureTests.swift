@@ -25,6 +25,39 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertTrue(activity.append(rms: 0.002, duration: 0.06))
     }
 
+    func testLongTurnSurvivesBreathingPausesAndEndsAfterSpeechStops() {
+        var activity = VoiceCapture.VoiceActivity()
+        for chunk in 0..<900 {
+            let rms: Float = chunk.isMultiple(of: 10) ? 0.002 : 0.02
+            XCTAssertFalse(activity.append(rms: rms, duration: 0.05))
+        }
+        XCTAssertFalse(activity.append(rms: 0.002, duration: 1.1))
+        XCTAssertFalse(activity.append(rms: 0.02, duration: 0.05))
+        XCTAssertFalse(activity.append(rms: 0.002, duration: 1.5))
+        XCTAssertTrue(activity.append(rms: 0.002, duration: 0.1))
+    }
+
+    func testSteadyLowBackgroundEndsTurnWithoutCuttingQuietSpeech() {
+        var activity = VoiceCapture.VoiceActivity()
+        for chunk in 0..<900 {
+            let rms: Float = chunk.isMultiple(of: 3) ? 0.0105 : 0.0085
+            XCTAssertFalse(activity.append(rms: rms, duration: 0.05))
+            XCTAssertFalse(activity.backgroundPaused)
+        }
+        XCTAssertTrue(activity.hasSpeech)
+
+        for chunk in 0..<30 {
+            let rms: Float = chunk.isMultiple(of: 2) ? 0.009 : 0.0094
+            XCTAssertFalse(activity.append(rms: rms, duration: 0.05))
+            XCTAssertFalse(activity.backgroundPaused)
+        }
+        activity.resetBackgroundPause()
+        XCTAssertFalse(activity.append(rms: 0.009, duration: 0.1))
+        XCTAssertFalse(activity.backgroundPaused)
+        XCTAssertFalse(activity.append(rms: 0.009, duration: 1.5))
+        XCTAssertTrue(activity.backgroundPaused)
+    }
+
     @MainActor
     func testTranscriptRequiresRecognizableCharacters() {
         XCTAssertEqual(VoiceCapture.cleanTranscript("  … !"), "")

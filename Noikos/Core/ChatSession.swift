@@ -1146,7 +1146,7 @@ final class ChatSession: ObservableObject {
     // changes the selected tool or registers a skill server.
     func openCard(_ id: String) async throws -> Artifact {
         guard skills.canOpenCard(id) else { throw NoikosError("Карточка недоступна без параметров.") }
-        let skill = try skills.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": id]))
+        let skill = try skills.activate(ToolCall(name: SkillLibrary.activationName, arguments: ["name": id]), permitted: [id])
         try Task.checkCancellation()
         return try skill.render([:])
     }
@@ -1212,6 +1212,7 @@ final class ChatSession: ObservableObject {
         let role = request.roles.selected
         var messages = [items[index - 1].turn(vision: request.capabilities.vision, photos: .required)]
         var previousCalls = Set<String>()
+        var toolBudget = ToolCallBudget()
         var loadedCategories: [ChatToolCatalog.Category] = []
         var renderedInstantSkills = Set<String>()
         var webUnavailable = false
@@ -1221,7 +1222,7 @@ final class ChatSession: ObservableObject {
         let internetRestricted = links.forbidsInternet
         let blockOnlineWeb = internetRestricted && searchProvider != .noikos
         var savedReadURLs = Set<URL>()
-        var pageReads = 0
+        var didReadPage = false
         var readingFinished = false
         var repairs = 0
         var toolNamesByStep: [[String]] = []
@@ -1232,10 +1233,10 @@ final class ChatSession: ObservableObject {
         // the chain finishes, including retries of malformed calls.
         var pendingMemory = memory
 
-        for round in 0...ToolSpec.maximumRounds {
+        var firstRound = true
+        while true {
             try Task.checkCancellation()
-            let atLimit = round == ToolSpec.maximumRounds || previousCalls.count >= ToolSpec.maximumCallsPerRequest
-            var tools = atLimit || readingFinished ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
+            var tools = readingFinished ? [] : try toolCatalog(pinnedSkill: pinnedSkill, pinnedGroup: pinnedGroup,
                                                         allowTools: allowTools, renderedInstantSkills: renderedInstantSkills,
                                                         webUnavailable: webUnavailable, blockOnlineWeb: blockOnlineWeb,
                                                         loaded: loadedCategories)
@@ -1246,7 +1247,7 @@ final class ChatSession: ObservableObject {
                 }
                 tools.removeAll { $0.name == "web_read" }
             }
-            if pageReads > 0 { tools.removeAll { $0.name != "web_read" } }
+            if didReadPage { tools.removeAll { $0.name != "web_read" } }
             if searchProvider == .noikos, let readerIndex = tools.firstIndex(where: { $0.name == "web_read" }) {
                 let allowFresh = (search.allowsFreshRead && hub.noikosAllowsFreshRead) && !internetRestricted
                 tools[readerIndex] = CoreToolSpecs.savedWebRead(allowFresh: allowFresh)
@@ -1268,13 +1269,13 @@ final class ChatSession: ObservableObject {
                 if !scoped.isEmpty { generation.systemSkills = skills.bundledIDs(in: scoped.map(\.id)) }
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
-                                        automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty, atLimit: atLimit,
+                                        automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty,
                                         roleID: role.rawValue, rolePromptVersion: 3, reader: reader,
-                                        savedSearchReadAttempted: searchProvider == .noikos && !savedReadURLs.isEmpty ? pageReads > 0 : nil)
+                                        savedSearchReadAttempted: searchProvider == .noikos && !savedReadURLs.isEmpty ? didReadPage : nil)
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
-            if round == 0, pinnedSkill == nil, items[index - 1].attachments.isEmpty,
+            if firstRound, pinnedSkill == nil, items[index - 1].attachments.isEmpty,
                tools.contains(where: { $0.name == "web_read" }), let url = links.direct {
                 // Preserve the exact URL, including its query. This still follows the
                 // ordinary approval, activity, context and Studio recording path.
@@ -1291,6 +1292,7 @@ final class ChatSession: ObservableObject {
                 )
             }
             try Task.checkCancellation()
+            firstRound = false
             if generatedWith == nil { generation = ChatGeneration(.automatic) }
             let names = generatedWith ?? []
             if names.contains(ToolSpec.activationName) {
@@ -1339,6 +1341,7 @@ final class ChatSession: ObservableObject {
                         throw NoikosError("Инструмент больше недоступен.")
                     }
                     if call.name == ChatToolCatalog.toolName {
+                        let continuationNotice = toolBudget.record(call.name)
                         guard let name = call.arguments[ChatToolCatalog.categoryArgument] as? String,
                               let category = ChatToolCatalog.Category(rawValue: name),
                               let loader = available.first(where: { $0.name == call.name }) else {
@@ -1346,6 +1349,12 @@ final class ChatSession: ObservableObject {
                         }
                         // A group can be disabled between generation and execution.
                         try SkillSchema.validate(call.arguments, against: loader.schema, path: call.name)
+                        if let continuationNotice {
+                            try await requestToolApproval(row: index, title: ToolActivity.label(call.name),
+                                                              detail: continuationNotice + "\n\n" + Self.json(call.arguments))
+                            toolBudget.recordApproval()
+                            guard allowsTools else { throw NoikosError("Инструменты выключены.") }
+                        }
                         if !loadedCategories.contains(category) { loadedCategories.append(category) }
                         result = "Инструменты группы «" + name + "» доступны до конца ответа."
                         items[index].activities.append(.init(name: ToolActivity.label(call.name), detail: Self.json(call.arguments),
@@ -1356,7 +1365,7 @@ final class ChatSession: ObservableObject {
                             available.contains(where: ToolGroup.kiwix.includes)
                         result = try await execute(call, remote: request.remote != nil, limit: request.limit,
                                                    preceding: messages + toolRound, savedReadURLs: savedReadURLs, includeKiwix: includeKiwix,
-                                                   search: search)
+                                                   search: search, budget: &toolBudget)
                         if searchProvider == .noikos, call.name == "web_search",
                            let pages = items[index].activities.last?.search?.pages {
                             savedReadURLs.formUnion(pages.map(\.url))
@@ -1414,9 +1423,9 @@ final class ChatSession: ObservableObject {
                     result = Self.json(failure)
                 }
                 if call.name == "web_read" {
-                    // Page content can lead only to another bounded read, with the original allowlist.
-                    pageReads += 1
-                    readingFinished = pageReads >= WebArticle.maximumReads || searchProvider != .noikos ||
+                    // Page content can lead only to another saved read within the original allowlist.
+                    didReadPage = true
+                    readingFinished = searchProvider != .noikos ||
                         call.arguments["fresh"] as? Bool == true
                 }
                 let response = Turn(role: "tool", text: result, callID: call.id, introducedTools: introducedTools)
@@ -1563,9 +1572,6 @@ final class ChatSession: ObservableObject {
     }
 
     private static func validateCalls(_ calls: [ToolCall], tools: [ToolSpec], completed: Set<String>, usedIDs: Set<String>) throws {
-        guard completed.count + calls.count <= ToolSpec.maximumCallsPerRequest else {
-            throw LocalEngineError.invalidToolArguments("Слишком много вызовов. Осталось доступно: \(ToolSpec.maximumCallsPerRequest - completed.count).")
-        }
         // The editor can hold a single draft. Reject incompatible batches
         // before any action runs instead of partially applying them.
         guard calls.count(where: { $0.name == SkillDraft.creationTool.name }) <= 1 else {
@@ -1735,8 +1741,29 @@ final class ChatSession: ObservableObject {
         return reply
     }
 
+    private func requestToolApproval(row: Int, title: String, detail: String, freshURL: URL? = nil) async throws {
+        items[row].interruption = .approvalNotGranted
+        saveChat(changedFrom: row)
+        let approved = await withCheckedContinuation { pending in
+            decision = pending
+            approval = .init(title: title, detail: detail)
+        }
+        try Task.checkCancellation()
+        // Preserve completed lookups if the next action is declined.
+        let keepLookups = items[row].completedWriteIDs.isEmpty && items[row].toolTurns.contains { turn in
+            turn.calls.contains { ChatReplay.retains($0.name, live: false) }
+        }
+        if approved || keepLookups || freshURL != nil { items[row].interruption = nil }
+        guard approved else {
+            if freshURL != nil { throw NoikosError("Загрузка оригинала отменена.") }
+            throw ToolApprovalDenied()
+        }
+    }
+
     private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn],
-                         savedReadURLs: Set<URL>, includeKiwix: Bool, search: ChatSearchSettings) async throws -> String {
+                         savedReadURLs: Set<URL>, includeKiwix: Bool, search: ChatSearchSettings,
+                         budget: inout ToolCallBudget) async throws -> String {
+        let continuationNotice = budget.record(call.name)
         let row = items.count - 1
         let idx = items[row].activities.count
         let detail = Self.json(call.arguments)
@@ -1746,6 +1773,8 @@ final class ChatSession: ObservableObject {
         let title = localSearch ? searchTitle : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
         let readsPersonalData = localSearch || (binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name)))
+        let hasPrivateContext = !items[row - 1].attachments.isEmpty ||
+            items[row].activities.contains { $0.privateRead && !$0.failed }
         let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
                                            writeState: mutates ? .awaitingApproval : nil, callID: call.id))
@@ -1753,12 +1782,11 @@ final class ChatSession: ObservableObject {
             let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs, search: search,
                                                    webAllowed: configuration?.toolNames.contains("web_read"))
             let privateRead = remote && readsPersonalData
-            let outbound = freshURL != nil || !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name)) && items.dropFirst(contextStart).contains {
-                !$0.attachments.isEmpty || $0.activities.contains(where: \.privateRead)
-            }
-            if mutates || privateRead || outbound {
+            let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name))
+            if mutates || freshURL != nil || (outbound && hasPrivateContext) || continuationNotice != nil {
                 let searchProvider = search.provider
-                var explanation = privateRead ? "Результат получит внешний сервер модели.\n\n" : ""
+                var explanation = continuationNotice.map { $0 + "\n\n" } ?? ""
+                if privateRead { explanation += "Результат получит внешний сервер модели.\n\n" }
                 if let destination = binding?.destination { explanation += "MCP · \(destination)\n\n" }
                 if call.name == "web_search", !localSearch {
                     explanation += "Запрос получит \(searchProvider.rawValue).\n\n"
@@ -1768,23 +1796,8 @@ final class ChatSession: ObservableObject {
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
                 }
-                items[row].interruption = .approvalNotGranted
-                saveChat(changedFrom: row)
-                let approved = await withCheckedContinuation { pending in
-                    decision = pending
-                    approval = .init(title: title, detail: explanation + detail)
-                }
-                try Task.checkCancellation()
-                // A declined follow-up must not reintroduce the proposal after
-                // a completed write. Ordinary lookups can still be discussed.
-                let keepLookups = items[row].completedWriteIDs.isEmpty && items[row].toolTurns.contains { turn in
-                    turn.calls.contains { ChatReplay.retains($0.name, live: false) }
-                }
-                if approved || keepLookups || freshURL != nil { items[row].interruption = nil }
-                guard approved else {
-                    if freshURL != nil { throw NoikosError("Загрузка оригинала отменена.") }
-                    throw ToolApprovalDenied()
-                }
+                try await requestToolApproval(row: row, title: title, detail: explanation + detail, freshURL: freshURL)
+                budget.recordApproval()
             }
             if mutates {
                 items[row].activities[idx].writeState = .executing

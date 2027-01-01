@@ -125,6 +125,8 @@ actor TinySpeech {
     private final class Turn {
         private static let minimumSpeech = 32_000
         private static let probeInterval = 8_000
+        private static let maximumLanguageBuffer = 112_000
+        private static let silenceOverlap = 16_000
 
         let id: UUID
         private let model: Model
@@ -152,8 +154,15 @@ actor TinySpeech {
             buffered.append(contentsOf: samples)
             guard buffered.count >= nextProbe, let identifier else { return "" }
             nextProbe = buffered.count + Self.probeInterval
-            guard try identifier.speechCount(in: buffered) >= Self.minimumSpeech else { return "" }
-            try startDetectedSession()
+            let speech = try identifier.speechCount(in: buffered)
+            if speech >= Self.minimumSpeech || (speech > 0 && buffered.count >= Self.maximumLanguageBuffer) {
+                try startDetectedSession()
+            }
+            if session == nil, buffered.count >= Self.maximumLanguageBuffer {
+                // Keep the latest boundary if the language probe found no usable speech.
+                buffered.removeFirst(buffered.count - Self.silenceOverlap)
+                nextProbe = buffered.count + Self.probeInterval
+            }
             return session?.text ?? ""
         }
 

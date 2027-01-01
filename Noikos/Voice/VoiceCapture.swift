@@ -92,7 +92,7 @@ final class VoiceCapture {
                     let text = try await Self.tinyResult { try await TinySpeech.shared.append(samples, id: id) }
                     try Task.checkCancellation()
                     guard self?.turn === turn else { throw CancellationError() }
-                    turn.latestText = Self.cleanTranscript(text)
+                    turn.updateTranscript(Self.cleanTranscript(text))
                     self?.reportPartial(for: turn)
                 }
                 try Task.checkCancellation()
@@ -162,13 +162,9 @@ final class VoiceCapture {
         turn.deadline = Task { [weak self, weak turn] in
             do {
                 try await Task.sleep(for: .seconds(8))
-                guard let turn, self?.turn === turn else { return }
-                guard turn.activity.hasSpeech else {
-                    self?.finish()
-                    return
-                }
-                try await Task.sleep(for: .seconds(22))
-                if self?.turn === turn { self?.finish() }
+                // Bound the wait for speech, not the length of a spoken turn.
+                guard let turn, self?.turn === turn, !turn.activity.hasSpeech else { return }
+                self?.finish()
             } catch {}
         }
         onListening?()
@@ -187,9 +183,11 @@ final class VoiceCapture {
             updateLevel(for: turn, rms: chunk.rms, duration: chunk.duration)
             guard self.turn === turn, turn.recording else { return }
             reportPartial(for: turn)
-            if paused, self.turn === turn { finish() }
+            if self.turn === turn, paused || (!turn.latestText.isEmpty && turn.activity.backgroundPaused) {
+                finish()
+            }
         case .transcription(let text, let final, let error):
-            if let text { turn.latestText = Self.cleanTranscript(text) }
+            if let text { turn.updateTranscript(Self.cleanTranscript(text)) }
             reportPartial(for: turn)
             if final {
                 complete(turn, with: .success(turn.activity.hasSpeech ? turn.latestText : ""))
@@ -326,6 +324,12 @@ final class VoiceCapture {
         var reportedText = ""
         var filteredLevel: Float = 0
         var lastLevelUpdate: ContinuousClock.Instant?
+
+        func updateTranscript(_ text: String) {
+            if text != latestText, !text.isEmpty { activity.resetBackgroundPause() }
+            latestText = text
+        }
+
         var modelLanguage: String {
             language == "auto" ? language : Locale(identifier: language).language.languageCode?.identifier ?? language
         }
@@ -465,19 +469,36 @@ final class VoiceCapture {
         private(set) var hasSpeech = false
         private var noiseFloor: Float = 0.003
         private var voicedDuration = 0.0
+        private var speechDuration = 0.0
         private var quietDuration = 0.0
+        private var lowLevelRun: (rms: Float, duration: Double)?
+
+        var backgroundPaused: Bool { hasSpeech && (lowLevelRun?.duration ?? 0) >= 1.55 }
+
+        mutating func resetBackgroundPause() { lowLevelRun = nil }
 
         mutating func append(rms: Float, duration: Double) -> Bool {
             if rms > max(0.007, noiseFloor * 2.5) {
                 voicedDuration += duration
+                speechDuration += duration
                 quietDuration = 0
                 if voicedDuration >= 0.16 { hasSpeech = true }
+                // A steady low background can sit above the quiet gate. Track
+                // it separately so it does not raise the threshold for speech.
+                if rms > 0.012 { lowLevelRun = nil }
+                else if let run = lowLevelRun, abs(rms - run.rms) <= 0.0008 {
+                    lowLevelRun?.duration += duration
+                } else {
+                    lowLevelRun = (rms, duration)
+                }
             } else {
+                lowLevelRun = nil
                 voicedDuration = max(0, voicedDuration - duration)
                 quietDuration += duration
                 noiseFloor += (rms - noiseFloor) * Float(min(1, duration / 0.5))
             }
-            return hasSpeech && quietDuration >= 0.85
+            let pause = speechDuration >= 2.5 ? 1.55 : 0.85
+            return hasSpeech && quietDuration >= pause
         }
     }
 }

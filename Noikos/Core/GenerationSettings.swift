@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 struct GenerationSettings: Codable, Equatable, Sendable {
-    static let windows = [3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
+    static let windows = [3072, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 32768, LocalOptions.maximumContextTokens]
     var contextLimit = 4096
     var autoCompact = true
     var temperature: Float?
@@ -10,7 +10,23 @@ struct GenerationSettings: Codable, Equatable, Sendable {
     var effort = RemoteProfile.Reasoning.automatic
 
     func effectiveLimit(_ model: ModelCapabilities) -> Int {
-        min(model.maxContext ?? 16384, max(3072, min(16384, contextLimit)))
+        Self.limit(contextLimit, for: model)
+    }
+
+    static func limit(_ requested: Int, for model: ModelCapabilities) -> Int {
+        min(model.maxContext ?? maximum, max(3072, requested), maximum)
+    }
+
+    private static let maximum = LocalOptions.maximumContextTokens
+
+    // Keep the saved preset selected even when the file advertises a smaller, nonstandard window.
+    func windowChoices(for model: ModelCapabilities) -> [Int] {
+        var choices = [Int: Int]()
+        for requested in Self.windows.reversed() {
+            choices[Self.limit(requested, for: model)] = requested
+        }
+        choices[effectiveLimit(model)] = contextLimit
+        return choices.values.sorted()
     }
 
     static func key(fileID: String, remote: RemoteProfile?) -> String {

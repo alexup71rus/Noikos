@@ -569,7 +569,7 @@ final class GenerationTests: XCTestCase {
 
     func testLocalModelIdleTimeFollowsContextWindow() {
         XCTAssertEqual(GenerationSettings.windows.map { LocalOptions.idleMinutes(for: $0) },
-                       [5, 5, 8, 10, 13, 15, 18, 20])
+                       [5, 5, 8, 10, 13, 15, 18, 20, 20, 20])
         let capped = GenerationSettings(contextLimit: 16384).effectiveLimit(.init(maxContext: 8192))
         XCTAssertEqual(LocalOptions.idleMinutes(for: capped), 10)
         XCTAssertEqual(LocalOptions.idleMinutes(for: 32768), 20)
@@ -643,7 +643,20 @@ final class GenerationTests: XCTestCase {
         XCTAssertEqual(GenerationSettings.windows.first, 3072)
         XCTAssertEqual(GenerationSettings(contextLimit: 3072).effectiveLimit(.init()), 3072)
         XCTAssertEqual(LocalOptions().contextLimit, settings.contextLimit)
-        XCTAssertEqual(GenerationSettings.windows.last, 16384)
+        XCTAssertEqual(GenerationSettings.windows.suffix(2), [32_768, 65_536])
+        for requested in GenerationSettings.windows {
+            let choice = GenerationSettings(contextLimit: requested)
+            choice.save(one, defaults: store)
+            XCTAssertEqual(GenerationSettings.load(one, remote: nil, defaults: store).effectiveLimit(.init()), requested)
+            for cap in [2048, 7500, 16384, 32768, 131072] {
+                let capabilities = ModelCapabilities(maxContext: cap)
+                let choices = choice.windowChoices(for: capabilities)
+                XCTAssertTrue(choices.contains(requested))
+                XCTAssertEqual(choices.map { GenerationSettings.limit($0, for: capabilities) },
+                               Set(GenerationSettings.windows.map { min($0, cap) }).sorted())
+            }
+        }
+        XCTAssertEqual(GenerationSettings(contextLimit: .max).effectiveLimit(.init()), 65_536)
         settings.temperature = 0
         settings.contextLimit = 16384
         settings.thinking = true

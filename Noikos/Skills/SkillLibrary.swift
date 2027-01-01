@@ -195,6 +195,7 @@ fileprivate final class SkillActivation {
 final class SkillLibrary: ObservableObject {
     nonisolated static let activationName = ToolSpec.activationName
     nonisolated static let listingName = SkillCatalogSpecs.listingName
+    private static let hiddenCardsKey = "noikos.cards.hidden"
     private static let disabledKey = "noikos.skills.disabled"
     private static let migratedTogglesKey = "noikos.skills.migratedToolToggles"
     private static let reservedToolNames = Set(
@@ -203,6 +204,7 @@ final class SkillLibrary: ObservableObject {
     private static let authoredPrefix = "custom_"
     private static let authoredFileLimit = 1024 * 1024
 
+    @Published private(set) var hiddenCardIDs: Set<String>
     @Published private(set) var disabledSkillIDs: Set<String>
     @Published private(set) var skills: [SkillInfo] = []
     @Published private(set) var errors: [String] = []
@@ -223,7 +225,15 @@ final class SkillLibrary: ObservableObject {
         self.directory = directory
         self.bundledDirectory = bundledDirectory
         self.defaults = defaults
-        self.disabledSkillIDs = Self.loadDisabledIDs(from: defaults)
+        let disabled = Self.loadDisabledIDs(from: defaults)
+        self.disabledSkillIDs = disabled
+        // Preserve the old list on upgrade. Future chat toggles only affect the model.
+        if let hidden = defaults.stringArray(forKey: Self.hiddenCardsKey) {
+            hiddenCardIDs = Set(hidden)
+        } else {
+            hiddenCardIDs = disabled
+            defaults.set(disabled.sorted(), forKey: Self.hiddenCardsKey)
+        }
         reload()
     }
 
@@ -483,8 +493,20 @@ final class SkillLibrary: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    var standaloneCards: [SkillInfo] { skills.filter { supportsStandaloneCard($0.id) } }
+
+    func setCardVisible(_ visible: Bool, for id: String) {
+        guard supportsStandaloneCard(id) else { return }
+        if visible { hiddenCardIDs.remove(id) } else { hiddenCardIDs.insert(id) }
+        defaults.set(hiddenCardIDs.sorted(), forKey: Self.hiddenCardsKey)
+    }
+
     func canOpenCard(_ id: String) -> Bool {
-        guard let entry = entries[id], isEnabled(id), !entry.info.isAuthored,
+        !hiddenCardIDs.contains(id) && supportsStandaloneCard(id)
+    }
+
+    private func supportsStandaloneCard(_ id: String) -> Bool {
+        guard let entry = entries[id], !entry.info.isAuthored,
               entry.info.servers.isEmpty, !entry.info.tools.contains(where: { $0.render == "self" }),
               let tool = entry.tool else { return false }
         return (try? SkillSchema.validate([String: Any](), against: tool.schema)) != nil

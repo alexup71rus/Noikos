@@ -145,10 +145,21 @@ final class ArtifactTests: XCTestCase {
         }
         XCTAssertFalse(library.canOpenCard("weather"))
         library.setEnabled(false, for: "recipes")
+        XCTAssertTrue(library.canOpenCard("recipes"))
+        _ = try await chat.openCard("recipes")
+        XCTAssertFalse(library.isEnabled("recipes"))
+        library.setCardVisible(false, for: "recipes")
+        XCTAssertTrue(library.standaloneCards.contains { $0.id == "recipes" })
         XCTAssertFalse(library.canOpenCard("recipes"))
+        library.setEnabled(true, for: "recipes")
+        let reopened = SkillLibrary(directory: directory, defaults: store)
+        XCTAssertTrue(reopened.isEnabled("recipes"))
+        XCTAssertFalse(reopened.canOpenCard("recipes"))
+        reopened.setCardVisible(true, for: "recipes")
+        XCTAssertTrue(SkillLibrary(directory: directory, defaults: store).canOpenCard("recipes"))
         do {
             _ = try await chat.openCard("recipes")
-            XCTFail("Disabled skill was opened")
+            XCTFail("Hidden card was opened")
         } catch is NoikosError {}
         XCTAssertEqual(chat.draft, "Сохранить черновик")
         XCTAssertFalse(chat.toolsEnabled)

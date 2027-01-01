@@ -9,7 +9,6 @@ import OSLog
 
 actor LocalEngine {
     private static let log = Logger(subsystem: "Noikos", category: "GGUF")
-    private static let maximumContextTokens = 16_384
     private static let loadMemoryReserve = 384 * 1024 * 1024
     private static let backend: Void = {
         let logger: ggml_log_callback = { level, message, _ in
@@ -96,7 +95,8 @@ actor LocalEngine {
         forceTool: Bool, options: LocalOptions, cancellation: CancellationFlag, onText: (String) -> Void
     ) throws -> Reply {
         try cancellation.check()
-        let model = try load(file, cancellation: cancellation, onLoad: options.onLoad)
+        let requestedWindow = min(max(3072, options.contextLimit), LocalOptions.maximumContextTokens)
+        let model = try load(file, contextLimit: requestedWindow, cancellation: cancellation, onLoad: options.onLoad)
         guard family == .auto || family == model.family else { throw LocalEngineError.unsupported }
         try model.configureAdapter(options.adapter, cancellation: cancellation)
         let caption = model.family == .joycaption
@@ -131,7 +131,7 @@ actor LocalEngine {
             firstStringArgument: first.flatMap { properties?[$0]?["type"] as? String == "string" ? $0 : nil },
             gigaSystem: model.gigaSystem
         )
-        let contextLimit = min(max(3072, options.contextLimit), Self.maximumContextTokens, Int(llama_model_n_ctx_train(model.pointer)))
+        let contextLimit = min(requestedWindow, Int(llama_model_n_ctx_train(model.pointer)))
         guard contextLimit >= 512 else { throw LocalEngineError.context }
         let formatted = try prompt.render(
             system: messages.filter { $0.role == "system" },
@@ -345,14 +345,15 @@ actor LocalEngine {
         return try output.finish(reachedOutputLimit: reachedOutputLimit, emit: onText)
     }
 
-    private func load(_ file: URL, cancellation: CancellationFlag, onLoad: () -> Void) throws -> Model {
+    private func load(_ file: URL, contextLimit: Int = 16_384, cancellation: CancellationFlag, onLoad: () -> Void) throws -> Model {
         let url = file.standardizedFileURL
         guard let identity = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
               identity.isRegularFile == true, let size = identity.fileSize, size > 0 else {
             throw LocalEngineError.load
         }
         if let loaded,
-           loaded.url == url, loaded.size == size, loaded.modified == identity.contentModificationDate {
+           loaded.url == url, loaded.size == size, loaded.modified == identity.contentModificationDate,
+           contextLimit <= loaded.checkedWindow {
             Self.log.debug("Reusing GGUF weights")
             return loaded
         }
@@ -360,7 +361,7 @@ actor LocalEngine {
         var parameters = llama_model_default_params()
         parameters.load_mode = LLAMA_LOAD_MODE_MMAP
         parameters.lazy_mode = try Self.weightLazyMode(for: url, fileSize: size, availableMemory: availableMemory(),
-                                                      pageSize: Int(getpagesize()), parameters: parameters)
+                                                      pageSize: Int(getpagesize()), parameters: parameters, contextLimit: contextLimit)
         try cancellation.check()
         onLoad()
         Self.log.debug("Loading GGUF weights")
@@ -398,6 +399,7 @@ actor LocalEngine {
         do {
             try cancellation.check()
             let model = try Model(pointer: pointer, url: url, size: size, modified: identity.contentModificationDate)
+            if parameters.lazy_mode == LLAMA_LAZY_MODE_ON { model.checkedWindow = contextLimit }
             loaded = model
             weightLoadCount += 1
             return model
@@ -408,18 +410,18 @@ actor LocalEngine {
     }
 
     static func weightLazyMode(for file: URL, fileSize: Int, availableMemory: Int, pageSize: Int,
-                               parameters: llama_model_params) throws -> llama_lazy_mode {
+                               parameters: llama_model_params, contextLimit: Int = 16_384) throws -> llama_lazy_mode {
         guard availableMemory > 0 else { return parameters.lazy_mode }
         let availableForWeights = max(0, availableMemory - loadMemoryReserve)
         if fileSize <= availableForWeights { return parameters.lazy_mode }
         guard availableForWeights > 0, parameters.load_mode == LLAMA_LOAD_MODE_MMAP,
               !parameters.check_tensors, llama_supports_mmap(),
-              let estimate = gemmaLazyWeightBytes(file: file, fileSize: fileSize, pageSize: pageSize),
+              let estimate = gemmaLazyWeightBytes(file: file, fileSize: fileSize, pageSize: pageSize, contextLimit: contextLimit),
               estimate <= availableForWeights else { throw LocalEngineError.insufficientMemory }
         return LLAMA_LAZY_MODE_ON
     }
 
-    private static func gemmaLazyWeightBytes(file: URL, fileSize: Int, pageSize: Int) -> Int? {
+    private static func gemmaLazyWeightBytes(file: URL, fileSize: Int, pageSize: Int, contextLimit: Int) -> Int? {
         guard pageSize > 0 else { return nil }
         let header = file.withUnsafeFileSystemRepresentation { path in
             path.flatMap { gguf_init_from_file($0, gguf_init_params(no_alloc: true, ctx: nil)) }
@@ -458,7 +460,7 @@ actor LocalEngine {
         let (span, spanOverflow) = (rowBytes - 1).addingReportingOverflow(pageSize - 1)
         guard !spanOverflow else { return nil }
         let pagesPerRow = span / pageSize + 1
-        let (pageCount, countOverflow) = pagesPerRow.multipliedReportingOverflow(by: min(rows, maximumContextTokens + 1))
+        let (pageCount, countOverflow) = pagesPerRow.multipliedReportingOverflow(by: min(rows, contextLimit + 1))
         let (residentTableBytes, sizeOverflow) = pageCount.multipliedReportingOverflow(by: pageSize)
         guard !countOverflow, !sizeOverflow else { return nil }
         return fileSize - tableBytes + min(tableBytes, residentTableBytes)
@@ -734,6 +736,8 @@ private final class Model {
     let topK: Int32
     let topP: Float
     let repeatPenalty: Float
+    // A larger chat window needs a new memory estimate only for lazily mapped embeddings.
+    var checkedWindow = LocalOptions.maximumContextTokens
     var textContext: DecodeContext?
     var visionProjector: VisionProjector?
     private var adapterBase: StudioAdapter.Base?

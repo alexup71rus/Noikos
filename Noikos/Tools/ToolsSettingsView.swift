@@ -112,11 +112,6 @@ struct WebSearchSettings: View {
                 if hub.webSearchProvider == .noikos {
                     Toggle("Дополнять из интернета", isOn: $hub.noikosAllowsFreshRead)
                 }
-                NoikosSearchButton(database: hub.searchDatabase)
-#else
-                if hub.webSearchProvider == .noikos {
-                    Text("В этой сборке нет Noikos Search. Выберите другую поисковую систему.").foregroundStyle(.secondary)
-                }
 #endif
                 if hub.webSearchProvider == .duckDuckGo {
                     Toggle("Предпочитать русскоязычные сайты", isOn: $hub.preferRussianSearchDomains)
@@ -128,6 +123,16 @@ struct WebSearchSettings: View {
                          ? "Поиск работает по сохранённым страницам. Для загрузки оригинала Noikos спросит разрешение."
                          : "Noikos ищет и читает сохранённые страницы.")
                 }
+#endif
+            }
+            Section("Локальный индекс и новости") {
+#if canImport(NoikosSearchKit)
+                NoikosSearchButton(database: hub.searchDatabase)
+#else
+                Text(hub.webSearchProvider == .noikos
+                     ? "Для работы поиска выберите другой провайдер. Индекс и подписки требуют сборки с Noikos Search."
+                     : "Для индекса и подписок RSS и Atom нужна сборка с Noikos Search.")
+                    .foregroundStyle(.secondary)
 #endif
             }
             if hub.webSearchProvider == .langSearch {
@@ -144,7 +149,7 @@ struct WebSearchSettings: View {
                                 url: URL(string: "https://api-dashboard.search.brave.com/register")!, save: hub.setBraveKey)
             }
         }
-        .navigationTitle("Веб-поиск")
+        .navigationTitle("Веб-поиск и RSS")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Не удалось сохранить", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
             Button("Закрыть") { error = "" }

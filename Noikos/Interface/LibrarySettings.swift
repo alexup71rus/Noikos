@@ -77,7 +77,6 @@ struct LibrarySettings: View {
                     }
                     .accessibilityIdentifier("voiceSettings")
                 }
-                Section { DesktopDownloadLink() }
                 Section("Знания") {
                     source("Kiwix", "books.vertical.fill", .orange, detail: kiwixDetail, enabled: $hub.kiwixEnabled) {
                         KiwixView(store: kiwix)
@@ -90,25 +89,20 @@ struct LibrarySettings: View {
                            detail: "Личные факты · \(hub.facts.count) из \(ToolHub.factLimit)", enabled: $hub.factsEnabled) {
                         PersonalFactsView(hub: hub)
                     }
-                    source("Веб-поиск", "globe", .teal, detail: hub.webSearchProvider.rawValue, enabled: $hub.webEnabled) {
+                    source("Веб-поиск и RSS", "globe", .teal, detail: hub.webSearchProvider.rawValue, enabled: $hub.webEnabled) {
                         WebSearchSettings(hub: hub)
                     }
                 }
                 Section {
                     NavigationLink {
-                        SkillsSettingsView(library: chat.skills, improve: chat.skillImprover, remote: catalog.isRemote)
+                        SkillsSettingsView(chat: chat, library: chat.skills, improve: chat.skillImprover, remote: catalog.isRemote)
                     } label: { Label("Навыки и карточки", systemImage: "square.stack.3d.up") }
-                    if chat.skills.enabledSkills.contains(where: { chat.skills.canOpenCard($0.id) }) {
-                        NavigationLink { LocalCardsView(chat: chat, library: chat.skills) } label: {
-                            Label("Локальные карточки", systemImage: "rectangle.on.rectangle")
-                        }
-                    }
+                    .accessibilityIdentifier("skillsAndCards")
                     NavigationLink { ToolsSettingsView(hub: hub).onAppear { chat.refreshServers() } } label: {
                         Label("Инструменты и MCP", systemImage: "wrench.and.screwdriver")
                     }
-                } footer: {
-                    Text("Чаты и вложения хранятся на iPhone до удаления. Онлайн-поиск, загрузка страниц, погода и внешние серверы используют сеть.")
                 }
+                Section { DesktopDownloadLink() }
             }
             .navigationTitle("Настройки")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }

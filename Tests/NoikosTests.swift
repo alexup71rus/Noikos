@@ -584,6 +584,10 @@ final class NoikosTests: XCTestCase {
                                            pageSize: page, parameters: params)
         }
         XCTAssertEqual(try mode(minimum), LLAMA_LAZY_MODE_ON)
+        XCTAssertEqual(try LocalEngine.weightLazyMode(for: file, fileSize: size, availableMemory: minimum,
+                                                     pageSize: page, parameters: params, contextLimit: 4096), LLAMA_LAZY_MODE_ON)
+        XCTAssertThrowsError(try LocalEngine.weightLazyMode(for: file, fileSize: size, availableMemory: minimum,
+                                                           pageSize: page, parameters: params, contextLimit: 65_536))
         XCTAssertThrowsError(try mode(minimum - 1))
         XCTAssertEqual(try mode(size * 2), params.lazy_mode)
         params.check_tensors = true

@@ -18,6 +18,7 @@ struct CloudModelsView: View {
 
     private enum Editor: Identifiable {
         case add
+        case desktop
         case edit(SavedProvider)
 
         var provider: SavedProvider? {
@@ -25,7 +26,21 @@ struct CloudModelsView: View {
             return nil
         }
 
-        var id: String { provider?.id.uuidString ?? "new" }
+        var id: String {
+            switch self {
+            case .add: "new"
+            case .desktop: "desktop"
+            case .edit(let provider): provider.id.uuidString
+            }
+        }
+
+        var connectsDesktop: Bool {
+            switch self {
+            case .add: false
+            case .desktop: true
+            case .edit(let provider): DesktopProviderConnection.isLocalBase(provider.profile.base)
+            }
+        }
     }
 
     @ObservedObject var catalog: ModelCatalog
@@ -77,7 +92,7 @@ struct CloudModelsView: View {
         .scrollDismissesKeyboard(.interactively)
         .task(id: request) { await refresh(request) }
         .sheet(item: $editor) { editor in
-            CloudProviderSettings(catalog: catalog, provider: editor.provider) { id in
+            CloudProviderSettings(catalog: catalog, provider: editor.provider, connectsDesktop: editor.connectsDesktop) { id in
                 browse(id)
                 attempts += 1
             }
@@ -99,6 +114,13 @@ struct CloudModelsView: View {
                 providerRow(entry, selected: provider?.id == entry.id)
             }
             addProviderButton
+            Button {
+                searching = false
+                editor = .desktop
+            } label: {
+                Label("Подключить Mac", systemImage: "desktopcomputer")
+            }
+            .accessibilityIdentifier("connectDesktopProvider")
         }
     }
 
@@ -301,14 +323,16 @@ struct CloudModelsView: View {
 
 private struct CloudProviderSettings: View {
     private enum ScannerResult {
-        case payload(String)
+        case connection(DesktopProviderConnection)
         case unavailable
     }
 
     @ObservedObject var catalog: ModelCatalog
     let provider: SavedProvider?
+    let connectsDesktop: Bool
     let onSave: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var draft: RemoteProfile
     @State private var name: String
     @State private var newKey = ""
@@ -318,11 +342,14 @@ private struct CloudProviderSettings: View {
     @State private var errorTitle = "Не удалось сохранить"
     @State private var scanning = false
     @State private var scannerResult: ScannerResult?
+    @State private var unrecognizedCode = false
+    @State private var manualConnection = false
     @State private var cameraRequest: Task<Void, Never>?
 
-    init(catalog: ModelCatalog, provider: SavedProvider?, onSave: @escaping (UUID) -> Void) {
+    init(catalog: ModelCatalog, provider: SavedProvider?, connectsDesktop: Bool, onSave: @escaping (UUID) -> Void) {
         self.catalog = catalog
         self.provider = provider
+        self.connectsDesktop = connectsDesktop
         self.onSave = onSave
         _name = State(initialValue: provider?.name ?? "")
         _draft = State(initialValue: provider?.profile ?? CloudDiscovery.inferred(base: "", model: ""))
@@ -377,48 +404,67 @@ private struct CloudProviderSettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                if provider == nil || provider.map({ DesktopProviderConnection.isLocalBase($0.profile.base) }) == true {
+                if connectsDesktop {
                     desktopSetup
                 }
-                connectionFields
-                Section("Модель вручную") {
-                    TextField("Идентификатор модели", text: modelInput)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .accessibilityIdentifier("cloudProviderManualModel")
-                }
-                if !isOpenAI && !model.isEmpty {
-                    Section("Возможности ручной модели") {
-                        Toggle("Принимает изображения", isOn: $draft.vision)
-                        Toggle("Вызовы инструментов", isOn: $draft.tools)
-                        Picker("Рассуждения", selection: $draft.thinkingSupport) {
-                            Text("Настраивает сервер").tag(ThinkingSupport.none)
-                            Text("Переключатель").tag(ThinkingSupport.toggle)
-                            Text("Всегда включены").tag(ThinkingSupport.always)
-                            Text("Уровни усилия").tag(ThinkingSupport.effort)
+                if connectsDesktop && provider == nil && !manualConnection && base.isEmpty {
+                    Section {
+                        Button("Ввести вручную", systemImage: "keyboard") {
+                            manualConnection = true
+                            if name.isEmpty { name = "Noikos Desktop" }
+                        }
+                    }
+                } else {
+                    connectionFields
+                    Section("Модель вручную") {
+                        TextField("Идентификатор модели", text: modelInput)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("cloudProviderManualModel")
+                    }
+                    if !isOpenAI && !model.isEmpty {
+                        Section("Возможности ручной модели") {
+                            Toggle("Принимает изображения", isOn: $draft.vision)
+                            Toggle("Вызовы инструментов", isOn: $draft.tools)
+                            Picker("Рассуждения", selection: $draft.thinkingSupport) {
+                                Text("Настраивает сервер").tag(ThinkingSupport.none)
+                                Text("Переключатель").tag(ThinkingSupport.toggle)
+                                Text("Всегда включены").tag(ThinkingSupport.always)
+                                Text("Уровни усилия").tag(ThinkingSupport.effort)
+                            }
                         }
                     }
                 }
             }
-            .navigationTitle(provider == nil ? "Новый провайдер" : "Настройки провайдера")
+            .navigationTitle(provider == nil ? (connectsDesktop ? "Подключить Mac" : "Новый провайдер") : "Настройки провайдера")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
+                    Button("Отмена", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
                         .accessibilityIdentifier("cancelCloudProvider")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Сохранить", action: save)
+                    Button("Сохранить", systemImage: "checkmark", action: save)
+                        .labelStyle(.iconOnly)
                         .disabled(base.isEmpty || providerName.isEmpty)
                         .accessibilityIdentifier("saveCloudProvider")
                 }
             }
             .sheet(isPresented: $scanning, onDismiss: handleScan) {
                 NavigationStack {
-                    CloudProviderScanner { payload in
-                        scannerResult = payload.map(ScannerResult.payload) ?? .unavailable
+                    CloudProviderScanner(onOtherCode: { unrecognizedCode = true }) { connection in
+                        scannerResult = connection.map(ScannerResult.connection) ?? .unavailable
                         scanning = false
                     }
                     .ignoresSafeArea(edges: .bottom)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        Text(unrecognizedCode
+                             ? "Этот QR-код не содержит подключения. Наведите камеру на код из «Локального сервера»."
+                             : "Наведите камеру на QR-код из настроек локального сервера Noikos Desktop.")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity).padding()
+                            .background(.regularMaterial)
+                    }
                     .navigationTitle("QR-код с Mac")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -446,6 +492,10 @@ private struct CloudProviderSettings: View {
             .alert(errorTitle, isPresented: Binding(
                 get: { error != nil }, set: { if !$0 { error = nil } }
             )) {
+                if errorTitle == "Камера недоступна", AVCaptureDevice.authorizationStatus(for: .video) == .denied,
+                   let settings = URL(string: UIApplication.openSettingsURLString) {
+                    Button("Открыть настройки iPhone") { openURL(settings) }
+                }
                 Button("Закрыть") { error = nil }
             } message: { Text(error ?? "") }
         }
@@ -453,7 +503,7 @@ private struct CloudProviderSettings: View {
     }
 
     private var desktopSetup: some View {
-        Section("Noikos Desktop") {
+        Section {
             if DataScannerViewController.isSupported {
                 Button(action: scan) {
                     Label("Сканировать QR-код", systemImage: "qrcode.viewfinder")
@@ -466,13 +516,16 @@ private struct CloudProviderSettings: View {
             }
             .accessibilityLabel("Вставить подключение")
             .accessibilityIdentifier("pasteCloudProvider")
-            DesktopDownloadLink()
+        } header: {
+            Text("Noikos Desktop")
+        } footer: {
+            Text("На Mac откройте «Настройки» → «Локальный сервер». Выберите локальную сеть, запустите сервер и нажмите «Показать QR-код» или «Скопировать подключение».")
         }
     }
 
     private var connectionFields: some View {
         Section {
-            if provider == nil && !isOpenAI {
+            if provider == nil && !connectsDesktop && !isOpenAI {
                 Button("Использовать OpenAI") {
                     baseInput.wrappedValue = RemoteProfile().base
                     name = "OpenAI"
@@ -484,7 +537,7 @@ private struct CloudProviderSettings: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Базовый адрес API").font(.subheadline).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("Базовый адрес API", text: baseInput, prompt: Text(verbatim: "https://server.example/v1"))
+                TextField("Базовый адрес API", text: baseInput, prompt: Text(verbatim: connectsDesktop ? "Адрес из настроек Mac" : "https://server.example/v1"))
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .accessibilityIdentifier("cloudProviderBase")
             }
@@ -516,6 +569,7 @@ private struct CloudProviderSettings: View {
             }
             guard !Task.isCancelled else { return }
             if granted && DataScannerViewController.isAvailable {
+                unrecognizedCode = false
                 scanning = true
             } else {
                 cameraUnavailable()
@@ -527,7 +581,7 @@ private struct CloudProviderSettings: View {
         let result = scannerResult
         scannerResult = nil
         switch result {
-        case .payload(let text): importConnection(text)
+        case .connection(let connection): applyConnection(connection)
         case .unavailable: cameraUnavailable()
         case nil: break
         }
@@ -544,6 +598,11 @@ private struct CloudProviderSettings: View {
             error = "Отсканируйте QR-код или вставьте данные из раздела подключения Noikos Desktop."
             return
         }
+        applyConnection(connection)
+    }
+
+    private func applyConnection(_ connection: DesktopProviderConnection) {
+        manualConnection = true
         baseInput.wrappedValue = connection.base
         if provider == nil || providerName.isEmpty { name = connection.name }
         newKey = connection.key
@@ -641,9 +700,10 @@ struct DesktopProviderConnection {
 }
 
 private struct CloudProviderScanner: UIViewControllerRepresentable {
-    let onResult: (String?) -> Void
+    let onOtherCode: () -> Void
+    let onResult: (DesktopProviderConnection?) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onResult: onResult) }
+    func makeCoordinator() -> Coordinator { Coordinator(onOtherCode: onOtherCode, onResult: onResult) }
 
     func makeUIViewController(context: Context) -> DataScannerViewController {
         let controller = DataScannerViewController(
@@ -656,7 +716,7 @@ private struct CloudProviderScanner: UIViewControllerRepresentable {
         Task { @MainActor [weak controller] in
             guard let controller, !coordinator.completed else { return }
             do { try controller.startScanning() }
-            catch { coordinator.finish(controller, payload: nil) }
+            catch { coordinator.finish(controller, connection: nil) }
         }
         return controller
     }
@@ -671,32 +731,39 @@ private struct CloudProviderScanner: UIViewControllerRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        let onResult: (String?) -> Void
+        let onOtherCode: () -> Void
+        let onResult: (DesktopProviderConnection?) -> Void
         var completed = false
 
-        init(onResult: @escaping (String?) -> Void) { self.onResult = onResult }
+        init(onOtherCode: @escaping () -> Void, onResult: @escaping (DesktopProviderConnection?) -> Void) {
+            self.onOtherCode = onOtherCode
+            self.onResult = onResult
+        }
 
         func dataScanner(_ controller: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            guard !completed else { return }
             for item in items {
-                if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue {
-                    finish(controller, payload: payload)
+                if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue,
+                   let connection = DesktopProviderConnection.parse(payload) {
+                    finish(controller, connection: connection)
                     return
                 }
             }
+            if !items.isEmpty { onOtherCode() }
         }
 
         func dataScanner(
             _ controller: DataScannerViewController,
             becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
         ) {
-            finish(controller, payload: nil)
+            finish(controller, connection: nil)
         }
 
-        func finish(_ controller: DataScannerViewController, payload: String?) {
+        func finish(_ controller: DataScannerViewController, connection: DesktopProviderConnection?) {
             guard !completed else { return }
             completed = true
             controller.stopScanning()
-            onResult(payload)
+            onResult(connection)
         }
     }
 }

@@ -32,15 +32,43 @@ if [[ -d Vendor/Simulator/llama.framework ]]; then
     echo 'OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -framework llama $(NOIKOS_SEARCH_LINK) $(NOIKOS_VOICE_LINK)' > Vendor/Simulator/Link.xcconfig
 fi
 
-# Noikos Search is a sibling checkout during development. Existing standalone
-# builds keep the other search providers when the optional dependency is absent.
-search_root="${NOIKOS_SEARCH_ROOT:-$PWD/../NoikosSearch}"
-if [[ -f "$search_root/apple/build.sh" ]]; then
-    "$search_root/apple/build.sh" ios "$PWD/Vendor/NoikosSearch"
-elif [[ -n ${NOIKOS_SEARCH_ROOT:-} ]]; then
-    echo "Missing Noikos Search project at $search_root" >&2
-    exit 1
-fi
+# Develop against the sibling checkout on both platforms. Standalone clones
+# use the same pinned revision as the macOS release build.
+case "${NOIKOS_SEARCH:-1}" in
+    0)
+        # Remove the module and link settings from any earlier enabled build.
+        rm -f Vendor/NoikosSearch/Link.xcconfig \
+            Vendor/NoikosSearch/{iphoneos,iphonesimulator}/NoikosSearchKit.swiftmodule
+        ;;
+    1)
+        search_revision=5487c7804c8ae5d2a07a44eb1dc29042bfa7de65
+        search_digest=a078ee834f7186559a23476625f977b6e564cce150972fc67b1bb37c55b18554
+        search_root="${NOIKOS_SEARCH_ROOT:-$PWD/../NoikosSearch}"
+        if [[ -z "${NOIKOS_SEARCH_ROOT:-}" && ! -f "$search_root/apple/build.sh" ]]; then
+            search_root="$PWD/.build/NoikosSearch-$search_revision"
+        fi
+        if [[ -z ${NOIKOS_SEARCH_ROOT:-} && ! -f "$search_root/apple/build.sh" ]]; then
+            (
+                scratch="$(mktemp -d "$PWD/.build/noikos-search.XXXXXX")"
+                trap 'rm -rf -- "$scratch"' EXIT
+                curl -fLSs --retry 3 "https://codeload.github.com/alexup71rus/Noikos-Search/tar.gz/$search_revision" \
+                    -o "$scratch/source.tar.gz"
+                echo "$search_digest  $scratch/source.tar.gz" | shasum -a 256 -c -
+                tar -xzf "$scratch/source.tar.gz" -C "$scratch"
+                mv "$scratch/Noikos-Search-$search_revision" "$search_root"
+            )
+        fi
+        if [[ ! -x "$search_root/apple/build.sh" ]]; then
+            echo "Missing Noikos Search build script at $search_root/apple/build.sh" >&2
+            exit 1
+        fi
+        "$search_root/apple/build.sh" ios "$PWD/Vendor/NoikosSearch"
+        ;;
+    *)
+        echo 'NOIKOS_SEARCH must be 1 (default) or 0.' >&2
+        exit 1
+        ;;
+esac
 
 # Search also prepares the Rust targets needed by TinyASR.
 ./Scripts/bootstrap-tinyasr.sh

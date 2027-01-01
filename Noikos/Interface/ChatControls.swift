@@ -142,9 +142,9 @@ struct ModelTuning: View {
                 }
                 Section {
                     Picker("Окно контекста", selection: $chat.settings.contextLimit) {
-                        ForEach(GenerationSettings.windows, id: \.self) { amount in
-                            Text("\(amount / 1024)K").tag(amount)
-                                .disabled(amount > (chat.defaultCapabilities.maxContext ?? 16384))
+                        ForEach(chat.settings.windowChoices(for: chat.defaultCapabilities), id: \.self) { choice in
+                            let limit = GenerationSettings.limit(choice, for: chat.defaultCapabilities)
+                            Text(limit.isMultiple(of: 1024) ? "\(limit / 1024)K" : "\(limit) токенов").tag(choice)
                         }
                     }
                     if !catalog.isRemote {
@@ -250,23 +250,7 @@ private struct AdapterRemoval: ViewModifier {
     }
 }
 
-struct LocalCardsView: View {
-    @ObservedObject var chat: ChatSession
-    @ObservedObject var library: SkillLibrary
-
-    var body: some View {
-        List(library.enabledSkills.filter { library.canOpenCard($0.id) }) { skill in
-            NavigationLink {
-                StandaloneCard(chat: chat, skillID: skill.id)
-            } label: {
-                Label(skill.title, systemImage: "rectangle.on.rectangle")
-            }
-        }
-        .navigationTitle("Локальные карточки")
-    }
-}
-
-private struct StandaloneCard: View {
+struct StandaloneCard: View {
     let chat: ChatSession
     let skillID: String
     @State private var artifact: Artifact?

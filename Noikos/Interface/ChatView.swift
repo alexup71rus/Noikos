@@ -676,6 +676,36 @@ struct ChatView: View {
             && !reading && !chat.checkingConversationModel
     }
 
+    private var composerButton: some View {
+        let speak = showVoiceButton
+        let enabled = speak || canSend
+        let needsModel = !ready && !chat.hasStarted
+        return Button {
+            if chat.busy { chat.stop() }
+            else if speak {
+                focused = false
+                voice.start(chat)
+            } else if needsModel { models = true }
+            else { send(chat.send) }
+        } label: {
+            ZStack {
+                Circle().fill(Color.indigo.gradient).opacity(enabled ? 1 : 0.35)
+                if chat.busy {
+                    Image(systemName: "stop.fill").font(.system(size: 17, weight: .semibold))
+                } else {
+                    WaveformArrow(progress: speak ? 0 : 1)
+                        .frame(width: 21, height: 21)
+                        .animation(reduceMotion ? nil : .timingCurve(0.26, 0.02, 0.18, 1, duration: 0.24), value: speak)
+                }
+            }
+            .foregroundStyle(.white).frame(width: 40, height: 40)
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .disabled(!enabled)
+        .accessibilityLabel(speak ? "Голосовой разговор" : chat.busy ? "Остановить" : needsModel ? "Выбрать модель" : "Отправить")
+        .accessibilityIdentifier(speak ? "voiceConversation" : "send")
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 7) {
             if voice.phase == .speaking {
@@ -726,29 +756,7 @@ struct ChatView: View {
                 options
                 if ready && !chat.hasStarted { thinkingControl }
                 Spacer(minLength: 1)
-                if showVoiceButton {
-                    Button {
-                        focused = false
-                        voice.start(chat)
-                    } label: {
-                        Image(systemName: "waveform").font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white).frame(width: 40, height: 40)
-                            .background(Color.indigo.gradient, in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Голосовой разговор").accessibilityIdentifier("voiceConversation")
-                } else {
-                    Button {
-                        if chat.busy { chat.stop() }
-                        else if !ready && !chat.hasStarted { models = true }
-                        else { send(chat.send) }
-                    } label: {
-                        Image(systemName: chat.busy ? "stop.fill" : "arrow.up").font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white).frame(width: 40, height: 40)
-                            .background(canSend ? Color.indigo : Color.secondary.opacity(0.35), in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.disabled(!canSend).accessibilityLabel(chat.busy ? "Остановить" : "Отправить").accessibilityIdentifier("send")
-                }
+                composerButton
             }.buttonStyle(.plain)
         }
         .padding(12)
@@ -823,5 +831,39 @@ struct ChatView: View {
             .foregroundStyle(on ? Color.white : .secondary)
             .background(on ? Color.indigo : Color.secondary.opacity(0.07), in: Circle())
             .frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+}
+
+private struct WaveformArrow: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let t = progress
+        let fold = sin(.pi * t)
+        let scale = min(rect.width, rect.height) / 18 * (1 - 0.14 * fold)
+        var path = Path()
+        // Each pair of bars joins into one stroke of the arrow.
+        func bar(_ x: CGFloat, _ halfHeight: CGFloat, from start: CGPoint, to end: CGPoint) {
+            func point(_ y: CGFloat, _ target: CGPoint) -> CGPoint {
+                CGPoint(x: rect.midX + scale * (x + (target.x - x) * t),
+                        y: rect.midY + scale * (y + (target.y - y) * t - fold))
+            }
+            path.move(to: point(-halfHeight, start))
+            path.addLine(to: point(halfHeight, end))
+        }
+        let tip = CGPoint(x: 0, y: -7.2)
+        let left = CGPoint(x: -3, y: -4.25)
+        let right = CGPoint(x: 3, y: -4.25)
+        bar(-6.9, 1.5, from: left, to: CGPoint(x: -5.9, y: -1.4))
+        bar(-4.15, 4.6, from: tip, to: left)
+        bar(-1.38, 7.65, from: tip, to: CGPoint(x: 0, y: 7.2))
+        bar(1.38, 3.55, from: tip, to: CGPoint(x: 0, y: -2))
+        bar(4.15, 5.9, from: tip, to: right)
+        bar(6.9, 2.1, from: right, to: CGPoint(x: 5.9, y: -1.4))
+        return path.strokedPath(.init(lineWidth: scale * (1.55 + 0.7 * t), lineCap: .round))
     }
 }

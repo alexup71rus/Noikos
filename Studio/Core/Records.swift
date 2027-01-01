@@ -192,7 +192,7 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         let latest = messages[..<index].lastIndex { $0.role == .user }
         let savedReader = answer.generation?.savedWebReadAllowsFresh != nil
         if phoneRules {
-            if reachedLimit(before: index) { return [] }
+            if reachedLegacyLimit(before: index) { return [] }
             if !savedReader, let latest,
                messages[latest..<index].contains(where: { $0.calls.contains { $0.name == "web_read" } }) { return [] }
         }
@@ -271,7 +271,6 @@ struct StudioRecord: Codable, Equatable, Identifiable {
         var used = Set<String>()
         var opened = Set<String>()
         var signatures = Set<String>()
-        var rounds = 0
         var requestsJSON = false
         var previous: MessageRole?
         for (index, message) in messages.enumerated() {
@@ -299,7 +298,6 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                     opened.removeAll()
                 }
                 signatures.removeAll()
-                rounds = 0
             case .assistant:
                 guard previous == .user || previous == .tool else {
                     throw NoikosError("\(at). Перед ответом нужен запрос или результат функции.")
@@ -316,11 +314,6 @@ struct StudioRecord: Codable, Equatable, Identifiable {
                 }
                 guard message.calls.count <= LocalOutput.maximumCalls else {
                     throw NoikosError("\(at). Noikos поддерживает до \(LocalOutput.maximumCalls) вызовов в одном ответе.")
-                }
-                if !message.calls.isEmpty { rounds += 1 }
-                guard rounds <= ToolSpec.maximumRounds,
-                      signatures.count + message.calls.count <= ToolSpec.maximumCallsPerRequest else {
-                    throw NoikosError("\(at). На один запрос доступно до \(ToolSpec.maximumCallsPerRequest) вызовов за \(ToolSpec.maximumRounds) раундов.")
                 }
                 guard message.calls.filter({ $0.name == SkillCatalogSpecs.creation.name }).count <= 1 else {
                     throw NoikosError("\(at). В одном сообщении можно создать один черновик навыка.")

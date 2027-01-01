@@ -143,7 +143,32 @@ enum PhoneChatTests {
         return PhoneSnapshot(index: try PropertyListSerialization.data(fromPropertyList: index, format: .binary, options: 0), rows: rows)
     }
 
+    private static func checkLongToolChain() throws {
+        let source = try snapshot(withMenus: true)
+        var rows = source.rows
+        guard var row = try PropertyListSerialization.propertyList(from: rows[1], format: nil) as? [String: Any],
+              var item = row["item"] as? [String: Any] else { throw NoikosError("Missing phone fixture") }
+        let count = 14
+        let turns = (1...count).flatMap { number -> [Turn] in
+            let call = ToolCall(name: "fact_search", arguments: ["query": "Раздел \(number)"])
+            return [Turn(role: "assistant", text: "", calls: [call]), Turn(role: "tool", text: "Раздел найден", callID: call.id)]
+        }
+        let encoder = PropertyListEncoder()
+        item["toolTurns"] = try PropertyListSerialization.propertyList(from: encoder.encode(turns), format: nil)
+        item["toolNamesByStep"] = Array(repeating: ["fact_search"], count: count + 1)
+        item["guidanceByStep"] = try PropertyListSerialization.propertyList(
+            from: encoder.encode(Array(repeating: ChatGuidance(group: .facts), count: count + 1)), format: nil)
+        row["item"] = item
+        rows[1] = try PropertyListSerialization.data(fromPropertyList: row, format: .binary, options: 0)
+        let imported = try PhoneChat.decode(PhoneSnapshot(index: source.index, rows: rows), catalog: tools)
+        guard let record = imported.first, record.callCount == count, record.issue == nil,
+              record.toolNames(before: record.messages.count - 1) == ["fact_search"] else {
+            throw NoikosError("A long phone tool chain lost its recorded menu")
+        }
+    }
+
     static func run() throws {
+        try checkLongToolChain()
         try checkArticleImport()
         try checkSavedArticleImport()
         try checkDecisions()

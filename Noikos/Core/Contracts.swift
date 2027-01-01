@@ -334,8 +334,6 @@ struct ToolSpec {
     static let activationName = "activate_skill"
     static let loaderName = "load_tools"
     static let loaderCategoryArgument = "category"
-    static let maximumRounds = 8
-    static let maximumCallsPerRequest = 12
 
     let name: String
     let summary: String
@@ -343,6 +341,29 @@ struct ToolSpec {
     var needsMessageTimes = false
     // A hint for local prefix caching only. Never sent to a provider.
     var isTemporary = false
+}
+
+/// Tracks validated calls across all model rounds in one user answer.
+struct ToolCallBudget {
+    private static let automaticUsesPerTool = 4
+    private static let automaticCallsBeforeCheck = 12
+    private var usesByName: [String: Int] = [:]
+    private var unattendedCalls = 0
+
+    mutating func record(_ name: String) -> String? {
+        let uses = usesByName[name, default: 0] + 1
+        usesByName[name] = uses
+        unattendedCalls += 1
+        if uses > Self.automaticUsesPerTool {
+            return "Вызов инструмента «\(name)» в этом ответе: \(uses). Продолжить?"
+        }
+        if unattendedCalls > Self.automaticCallsBeforeCheck {
+            return "В этом ответе уже было \(unattendedCalls - 1) вызовов инструментов без подтверждения. Продолжить?"
+        }
+        return nil
+    }
+
+    mutating func recordApproval() { unattendedCalls = 0 }
 }
 
 struct ToolCall {
@@ -398,6 +419,7 @@ struct LocalAdapter: Sendable, Equatable {
 
 struct LocalOptions: Sendable {
     static let maxGGUFImages = 12
+    static let maximumContextTokens = 65_536
     var contextLimit = 4096
     var temperature: Float? = nil
     var projector: URL? = nil

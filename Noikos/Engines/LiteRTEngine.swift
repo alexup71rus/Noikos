@@ -85,7 +85,7 @@ actor LiteRTEngine {
             throw LocalEngineError.generation
         }
         let request = try LocalPrompt.json(input.json(includeReasoning: false))
-        let limit = min(16_384, max(512, options.contextLimit))
+        let limit = min(LocalOptions.maximumContextTokens, max(512, options.contextLimit))
         let temperature = options.temperature.flatMap { $0.isFinite ? min(2, max(0, $0)) : nil } ?? 1
         let system = messages.filter { $0.role == "system" }.map { LocalPrompt.escape($0.text) }.joined(separator: "\n\n")
         let config = Conversation.Config(system: system, tools: try Self.toolJSON(tools),

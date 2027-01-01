@@ -4,7 +4,7 @@
 
 ## На iPhone
 
-Для сборки нужны macOS, Xcode и iPhone с iOS 18 или новее. Из корня проекта выполните `Scripts/bootstrap.sh`, затем откройте `Noikos.xcodeproj`. Скрипт скачивает закреплённые версии llama.cpp, [LiteRT-LM 0.20.1](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1) и CoreKiwix и проверяет SHA-256. Xcode получает ZIPFoundation через Swift Package Manager.
+Для стандартной сборки нужны macOS, Xcode и Rust через rustup. Для установки нужен iPhone с iOS 18 или новее. Из корня проекта выполните `Scripts/bootstrap.sh`, затем откройте `Noikos.xcodeproj`. Скрипт скачивает закреплённые версии llama.cpp, [LiteRT-LM 0.20.1](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1) и CoreKiwix и проверяет SHA-256. Xcode получает ZIPFoundation через Swift Package Manager.
 
 Для установки на свой iPhone задайте команду подписи Apple и уникальный Bundle ID в Xcode или создайте рядом с `Signing.xcconfig` файл `Signing.local.xcconfig`. Git игнорирует локальный файл. Замените оба значения своими.
 
@@ -32,15 +32,11 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
 ## Встроенный Noikos Search
 
-Для автономного поиска установите Rust через rustup и выполните эти команды из корня приложения перед первым запуском Xcode.
+По умолчанию `./Scripts/bootstrap.sh` собирает Noikos Search для iPhone и симулятора. Скрипт использует соседнюю папку `../NoikosSearch`. Если её нет, он скачивает закреплённую версию движка и сверяет SHA-256 архива. Отдельно клонировать поисковик не требуется.
 
-```sh
-git clone https://github.com/alexup71rus/Noikos-Search.git ../NoikosSearch
-git -C ../NoikosSearch checkout 856111d37b8242e647ff6cadb3e1ffb3a2a337c0
-./Scripts/bootstrap.sh
-```
+Для разработки можно указать абсолютный путь к исходникам в `NOIKOS_SEARCH_ROOT`. После изменения исходников повторите `./Scripts/bootstrap.sh`, чтобы обновить библиотеки в `Vendor/NoikosSearch`.
 
-Скрипт ищет движок в соседней папке `NoikosSearch`. Для другой папки задайте её абсолютный путь в `NOIKOS_SEARCH_ROOT`. После обновления движка повторите `./Scripts/bootstrap.sh`, чтобы пересобрать библиотеки в `Vendor/NoikosSearch`. В чистой сборке без исходников поисковика остаются обычные провайдеры.
+Для сборки только с обычными провайдерами выполните `NOIKOS_SEARCH=0 ./Scripts/bootstrap.sh`. Локальный индекс и подписки RSS в такой сборке недоступны.
 
 ## На симуляторе
 

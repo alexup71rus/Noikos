@@ -2,7 +2,10 @@ import Foundation
 
 extension StudioRecord {
     // Older iPhone exports did not record the last round's empty tool menu.
-    func reachedLimit(before index: Int) -> Bool {
+    func reachedLegacyLimit(before index: Int) -> Bool {
+        let answer = messages[index]
+        guard phone != nil, answer.availableTools == nil,
+              answer.generation == nil, answer.guidance == nil else { return false }
         var rounds = 0, calls = 0
         for message in messages[..<index].reversed() {
             if message.role == .user { break }
@@ -11,7 +14,7 @@ extension StudioRecord {
                 calls += message.calls.count
             }
         }
-        return rounds >= ToolSpec.maximumRounds || calls >= ToolSpec.maximumCallsPerRequest
+        return rounds >= 8 || calls >= 12
     }
 
     /// The phone renders a separate system instruction for each generation.
@@ -21,7 +24,7 @@ extension StudioRecord {
         let step = ordered[index].generation
         let prefix = Array(ordered[..<index])
         guard phone != nil || ordered[index].guidance != nil || step != nil else { return prefix }
-        let rule = ordered[index].guidance ?? ChatGuidance(atLimit: reachedLimit(before: index))
+        let rule = ordered[index].guidance ?? ChatGuidance(atLimit: reachedLegacyLimit(before: index))
         let instruction = rule.instruction(tools: visible, prefix: StudioToolCatalog.systemPrefix(step?.systemSkills))
         var result = [prefix.first?.role == .system ? prefix[0] : StudioMessage(role: .system, text: instruction)]
         let users = prefix.indices.filter { prefix[$0].role == .user }

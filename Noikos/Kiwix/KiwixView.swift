@@ -3,7 +3,8 @@ import UniformTypeIdentifiers
 
 struct KiwixView: View {
     @ObservedObject var store: KiwixStore
-    @State private var catalog = true
+    @State private var catalog: Bool
+    @State private var catalogOpened: Bool
     @State private var importing = false
     @State private var selected: KiwixBook?
     @State private var deleting: KiwixArchive?
@@ -23,6 +24,13 @@ struct KiwixView: View {
     @State private var problem: String?
     @State private var request = UUID()
     @State private var page = 0
+
+    init(store: KiwixStore) {
+        self.store = store
+        let showCatalog = store.archives.isEmpty
+        _catalog = State(initialValue: showCatalog)
+        _catalogOpened = State(initialValue: showCatalog)
+    }
 
     private var visible: [KiwixBook] {
         books.filter { book in
@@ -51,8 +59,14 @@ struct KiwixView: View {
             }
         }
         .scrollDismissesKeyboard(.immediately)
-        .task(id: request) { await load() }
-        .task {
+        .onChange(of: catalog) { _, visible in
+            if visible { catalogOpened = true }
+        }
+        .task(id: catalogOpened ? request : nil) { [catalogOpened] in
+            if catalogOpened { await load() }
+        }
+        .task(id: catalogOpened) { [catalogOpened] in
+            guard catalogOpened else { return }
             if let items = try? await KiwixCatalog.languages() {
                 let ru = Locale(identifier: "ru")
                 let localized = Dictionary(uniqueKeysWithValues: items.map { id, name in

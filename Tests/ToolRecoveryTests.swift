@@ -750,6 +750,32 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertNil(chat.items.last?.problem)
     }
 
+    @MainActor func testMemoryLookupChecksTheFifthCallAndContinuesBeyondOldRoundLimit() async throws {
+        let calls = (1...10).map { ToolRecoveryFixture.Step.call("fact_search", ["query": "Раздел \($0)"]) }
+        let engine = ToolRecoveryFixture(Array(calls.prefix(3)) + [.batch((4...5).map {
+            ToolCall(name: "fact_search", arguments: ["query": "Раздел \($0)"])
+        })] + Array(calls.dropFirst(5)) + [.text("Поиск завершён."), calls[0], .text("Новый ответ.")])
+        var confirmationCounts = [Int]()
+        let chat = try await submit("Найди разделы.", followUps: ["Найди первый раздел ещё раз."],
+                                    approve: true, onApproval: {
+            confirmationCounts.append($0.items.last?.toolTurns.flatMap(\.calls).count ?? 0)
+        }, engine: engine)
+        XCTAssertEqual(confirmationCounts, [4, 5, 6, 7, 8, 9])
+        XCTAssertEqual(chat.items[1].toolTurns.flatMap(\.calls).count, 10)
+        XCTAssertEqual(chat.items[1].text, "Поиск завершён.")
+        XCTAssertEqual(chat.items.last?.text, "Новый ответ.")
+    }
+
+    @MainActor func testStoppingAtReadApprovalDoesNotRunTheFifthCall() async throws {
+        let calls = (1...5).map { ToolRecoveryFixture.Step.call("fact_search", ["query": "Раздел \($0)"]) }
+        let engine = ToolRecoveryFixture(calls)
+        let chat = try await submit("Найди разделы.", approve: true, onApproval: { $0.stop() }, engine: engine)
+        XCTAssertNil(chat.approval)
+        XCTAssertEqual(chat.items.last?.interruption, .approvalNotGranted)
+        XCTAssertEqual(chat.items.last?.problem, ChatItem.Interruption.stopped.continuationNotice)
+        XCTAssertEqual(chat.items.last?.toolTurns.flatMap(\.calls).count, 4)
+    }
+
     @MainActor func testDuplicateMutationDoesNotWriteTwice() async throws {
         let text = "Синтетическая запись"
         let engine = ToolRecoveryFixture([
@@ -2303,6 +2329,7 @@ final class ToolRecoveryTests: XCTestCase {
                                    history: ChatStore? = nil, continuations: Int = 0, expectError: Bool = false,
                                    makeHub: ((UserDefaults, KiwixStore) -> ToolHub)? = nil,
                                    configure: ((ChatSession) throws -> Void)? = nil,
+                                   onApproval: ((ChatSession) -> Void)? = nil,
                                    family: ModelFamily = .gemma4,
                                    engine: ToolRecoveryFixture) async throws -> ChatSession {
         let suite = UUID().uuidString
@@ -2367,7 +2394,10 @@ final class ToolRecoveryTests: XCTestCase {
                 chat.send()
             }
             for _ in 0..<200 where chat.busy {
-                if chat.approval != nil, let decision = decisions.next() ?? approve { chat.answer(decision) }
+                if chat.approval != nil, let decision = decisions.next() ?? approve {
+                    onApproval?(chat)
+                    if chat.approval != nil { chat.answer(decision) }
+                }
                 if chat.items.count == 2, let stopAfterRequests, await engine.requests.count >= stopAfterRequests {
                     chat.stop()
                 }
