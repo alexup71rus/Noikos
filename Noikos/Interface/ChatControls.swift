@@ -114,9 +114,9 @@ struct ConversationDetails: View {
                     LabeledContent("Инструменты", value: chat.chatToolStatus)
                     if !chat.isCaptioning {
                         NavigationLink {
-                            ChatRoleDetails(role: chat.roles.selected, prompt: chat.rolePrompt)
+                            ChatRoleDetails(title: chat.roleTitle, prompt: chat.rolePrompt)
                         } label: {
-                            LabeledContent("Роль", value: chat.roles.selected.title)
+                            LabeledContent("Роль", value: chat.roleTitle)
                         }
                     }
                     if chat.contextUsage == nil {

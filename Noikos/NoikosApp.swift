@@ -27,6 +27,7 @@ struct NoikosApp: App {
 private struct ChatWindow: View {
     @StateObject private var chats = PhoneChats(catalog: ModelCatalog(), skills: SkillLibrary(), hub: ToolHub())
     @State private var showingChats = false
+    @State private var reminderSheet = false
     @State private var reading = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -87,8 +88,39 @@ private struct ChatWindow: View {
                 progress = fraction
             }, settle: settle))
         }
-        .task { await chats.loadInitialHistory() }
+        .task {
+            await chats.loadInitialHistory()
+            let store = chats.chat.hub.reminders
+            store.onOpen = { [weak chats = self.chats] id in
+                Task { @MainActor in
+                    guard let chats else { return }
+                    if showingChats { settle(false) }
+                    if let id {
+                        if id != chats.activeID { await chats.select(id) }
+                        if id == chats.activeID { return }
+                    }
+                    chats.chat.hub.reminders.showsReminders = true
+                    reminderSheet = true
+                }
+            }
+            store.connectNotifications()
+            store.notifications?.setActive(scenePhase == .active)
+        }
+        .onDisappear { chats.chat.hub.reminders.onOpen = nil }
+        .sheet(isPresented: $reminderSheet) {
+            NavigationStack {
+                PersonalFactsView(hub: chats.chat.hub)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Готово") { reminderSheet = false }
+                        }
+                    }
+            }
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            chats.reminderConversation.setActive(phase == .active)
+            chats.chat.hub.reminders.notifications?.setActive(phase == .active)
+            ProfileInbox.shared.setActive(phase == .active, chats: chats)
             KiwixStore.shared.setUSBActive(phase == .active)
 #if canImport(NoikosSearchKit)
             NoikosNews.setActive(phase == .active, database: PublicTools.indexURL)

@@ -146,7 +146,9 @@ struct MessageView: View {
     var chat: ChatSession?
 
     var body: some View {
-        if item.user {
+        if item.user, let time = item.reminderSignal {
+            ReminderSignalView(title: item.text, time: time)
+        } else if item.user {
             userMessage
         } else {
             assistantMessage
@@ -242,6 +244,18 @@ struct MessageView: View {
                 RichMessage(source: item.text, streaming: generating)
                     .padding(.vertical, 2)
                     .simultaneousGesture(TapGesture().onEnded(dismissKeyboard))
+            }
+            if let failure = item.reminderProblem {
+                Label("Напоминание не сохранено. " + failure, systemImage: "bell.slash")
+                    .font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let receipts = item.reminderReceipts {
+                if let chat {
+                    ChatReminderReceipts(receipts: receipts, store: chat.hub.reminders, prepareToEdit: dismissKeyboard)
+                } else {
+                    ForEach(receipts.indices, id: \.self) { ReminderReceiptCard(receipt: receipts[$0]) }
+                }
             }
 #if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
             ChatFileGallery(chat: chat, item: item)

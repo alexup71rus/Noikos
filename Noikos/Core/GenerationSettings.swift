@@ -56,51 +56,168 @@ struct GenerationSettings: Codable, Equatable, Sendable {
     }
 }
 
+struct SyncedRole: Codable, Equatable, Sendable, Identifiable {
+    let id: String
+    var name: String
+    var instructions: String
+}
+
+extension ChatRole {
+    var preset: SyncedRole? {
+        guard Self.allCases.contains(self) else { return nil }
+        return SyncedRole(id: rawValue, name: title, instructions: prompt)
+    }
+}
+
 struct ChatRoles: Equatable, Sendable {
     static let characterLimit = 12_000
-    var selected: ChatRole
-    var defaultRole: ChatRole
-    private var edits: [ChatRole: String] = [:]
+    private static let storageKey = "roles.catalog"
+    private static let presets = ChatRole.allCases.compactMap(\.preset)
+    private static let presetIDs = Set(presets.map(\.id))
+
+    private struct Storage: Codable {
+        let defaultID: String
+        let overrides: [SyncedRole]
+    }
+
+    var defaultRole: ChatRole = .assistant
+    var selectionOverride: ChatRole?
+    private var overrides: [SyncedRole] = []
+
+    var selected: ChatRole {
+        get { selectionOverride ?? defaultRole }
+        set { selectionOverride = newValue }
+    }
+
+    var defaultID: String { defaultRole.rawValue }
 
     init(defaults: UserDefaults) {
-        defaultRole = defaults.string(forKey: "roles.default").flatMap(ChatRole.init(rawValue:)) ?? .assistant
-        selected = defaultRole
-        let saved = defaults.dictionary(forKey: "roles.prompts") ?? [:]
-        for role in ChatRole.allCases {
-            if let text = saved[role.rawValue] as? String, Self.valid(text) {
-                edits[role] = text
+        if let data = defaults.data(forKey: Self.storageKey),
+           let storage = try? JSONDecoder().decode(Storage.self, from: data) {
+            var ids = Set<String>()
+            overrides = storage.overrides.filter { Self.isValid($0) && ids.insert($0.id).inserted }
+            defaultRole = ChatRole(rawValue: storage.defaultID).flatMap { contains($0) ? $0 : nil } ?? .assistant
+        } else {
+            // Previous versions stored only edited prompts and a stock default ID.
+            for role in ChatRole.allCases {
+                self[role] = Self.legacyPrompt(for: role, defaults: defaults)
+            }
+            if let id = defaults.string(forKey: "roles.default"), let role = ChatRole(rawValue: id), contains(role) {
+                defaultRole = role
             }
         }
     }
 
+    func contains(_ role: ChatRole) -> Bool { entry(for: role) != nil }
+
+    func entry(for role: ChatRole) -> SyncedRole? {
+        overrides.first { $0.id == role.rawValue } ?? role.preset
+    }
+
+    func title(for role: ChatRole) -> String { entry(for: role)?.name ?? role.title }
+
     subscript(role: ChatRole) -> String {
-        get { edits[role] ?? role.prompt }
-        set { edits[role] = newValue == role.prompt ? nil : newValue }
+        get { entry(for: role)?.instructions ?? ChatRole.assistant.prompt }
+        set {
+            guard var entry = entry(for: role) else { return }
+            entry.instructions = newValue
+            if let index = overrides.firstIndex(where: { $0.id == entry.id }) {
+                if entry == role.preset { overrides.remove(at: index) }
+                else { overrides[index] = entry }
+            } else if entry != role.preset {
+                overrides.append(entry)
+            }
+        }
     }
 
-    private static func valid(_ text: String) -> Bool {
-        (1...characterLimit).contains(text.trimmingCharacters(in: .whitespacesAndNewlines).count)
+    var syncEntries: [SyncedRole] {
+        let stock = Self.presets.map { preset in overrides.first { $0.id == preset.id } ?? preset }
+        return stock + additionalEntries
     }
 
-    var invalidRole: ChatRole? { ChatRole.allCases.first { !Self.valid(self[$0]) } }
+    var additionalEntries: [SyncedRole] { overrides.filter { !Self.presetIDs.contains($0.id) } }
+
+    var unmodifiedIDs: Set<String> { Self.presetIDs.subtracting(overrides.map(\.id)) }
+
+    func validateStoredCatalog(in defaults: UserDefaults) throws {
+        guard let data = defaults.data(forKey: Self.storageKey) else { return }
+        guard let stored = try? JSONDecoder().decode(Storage.self, from: data),
+              stored.defaultID == defaultID, stored.overrides == overrides else {
+            throw NoikosError("Не удалось сверить сохранённые роли на iPhone. Перезапустите Noikos.")
+        }
+    }
+
+    mutating func mergeSynced(_ entries: [SyncedRole], defaultID: String) throws {
+        let ids = try Self.validate(entries, defaultID: defaultID)
+        guard Set(syncEntries.map(\.id)).isSubset(of: ids), let newDefault = ChatRole(rawValue: defaultID) else {
+            throw NoikosError("Синхронизация не может удалить существующую роль.")
+        }
+        overrides = Self.overriddenEntries(entries)
+        defaultRole = newDefault
+    }
+
+    private static func overriddenEntries(_ entries: [SyncedRole]) -> [SyncedRole] {
+        entries.filter { !presets.contains($0) }
+    }
+
+    private static func legacyPrompt(for role: ChatRole, defaults: UserDefaults) -> String {
+        if let text = defaults.dictionary(forKey: "roles.prompts")?[role.rawValue] as? String, validPrompt(text) {
+            return text
+        }
+        return role.preset?.instructions ?? ChatRole.assistant.prompt
+    }
+
+    private static func validPrompt(_ text: String) -> Bool {
+        !text.contains("\0") && (1...characterLimit).contains(text.trimmingCharacters(in: .whitespacesAndNewlines).count)
+    }
+
+    private static func isValid(_ entry: SyncedRole) -> Bool {
+        ChatRole(rawValue: entry.id) != nil && !entry.name.contains("\0") &&
+            (1...40).contains(entry.name.trimmingCharacters(in: .whitespacesAndNewlines).count) &&
+            validPrompt(entry.instructions)
+    }
+
+    private static func validate(_ entries: [SyncedRole], defaultID: String) throws -> Set<String> {
+        var ids = Set<String>()
+        var uniqueIDs = Set<String>()
+        var names = Set<String>()
+        for entry in entries {
+            guard isValid(entry) else { throw NoikosError("Получена роль с недопустимым названием или промптом.") }
+            let uniqueID = UUID(uuidString: entry.id)?.uuidString ?? entry.id
+            let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: .caseInsensitive, locale: .current)
+            guard uniqueIDs.insert(uniqueID).inserted, names.insert(name).inserted else {
+                throw NoikosError("У ролей повторяются идентификаторы или названия.")
+            }
+            ids.insert(entry.id)
+        }
+        guard ids.contains(defaultID) else { throw NoikosError("Роль по умолчанию отсутствует.") }
+        return ids
+    }
+
+    var invalidRole: ChatRole? {
+        overrides.first { !Self.validPrompt($0.instructions) }.flatMap { ChatRole(rawValue: $0.id) }
+    }
 
     func save(to defaults: UserDefaults) throws -> Self {
         guard invalidRole == nil else {
             throw NoikosError("Промпт должен содержать от 1 до 12 000 знаков.")
         }
         var saved = self
-        for (role, text) in edits {
-            saved[role] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entries = syncEntries.map { entry in
+            var normalized = entry
+            normalized.instructions = entry.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            return normalized
         }
-        // Only overrides belong in preferences. Unedited presets follow app updates.
-        defaults.set(Dictionary(uniqueKeysWithValues: saved.edits.map { ($0.key.rawValue, $0.value) }),
-                     forKey: "roles.prompts")
-        defaults.set(defaultRole.rawValue, forKey: "roles.default")
+        _ = try Self.validate(entries, defaultID: defaultID)
+        saved.overrides = Self.overriddenEntries(entries)
+        let data = try JSONEncoder().encode(Storage(defaultID: defaultID, overrides: saved.overrides))
+        defaults.set(data, forKey: Self.storageKey)
         return saved
     }
 }
 
-// Only identifiers, inference settings and the selected role prompt belong in
+// Only identifiers, inference settings and the selected role belong in
 // history. Credentials and tool permissions are resolved at each use.
 struct ChatConfiguration: Codable, Equatable, Sendable {
     var localModelID: String?
@@ -112,6 +229,7 @@ struct ChatConfiguration: Codable, Equatable, Sendable {
     var settings: GenerationSettings
     var capabilities: ModelCapabilities?
     var roleID: String
+    var roleName: String? = nil
     var rolePrompt: String
     var adapter: Adapter?
     var toolsEnabled: Bool
@@ -145,7 +263,8 @@ struct GenerationRequest {
     let weight: URL?
     let projector: URL?
     var adapter: LocalAdapter? = nil
-    let roles: ChatRoles
+    let role: ChatRole
+    let rolePrompt: String
     var chatBoundRemote = false
     var requiresProviderKey = false
 
@@ -511,7 +630,7 @@ extension ChatItem {
             vision && (loading != .history || analyzesPhotos || !file.usedOCR)
         }
         let data = files.compactMap { $0.inferenceText(vision: usesVision(for: $0)) }.joined()
-        var turn = Turn(role: user ? "user" : "assistant", text: text + data,
+        var turn = Turn(role: user ? "user" : "assistant", text: historyText + data,
                         sentAt: user ? createdAt : nil, utcOffset: user ? utcOffset : nil)
         if vision {
             // A legacy chat can recover a model with vision today after

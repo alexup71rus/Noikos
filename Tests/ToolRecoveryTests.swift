@@ -2129,13 +2129,77 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(chat.items.last?.artifacts.first?.title, "Расходы")
     }
 
+    @MainActor func testReminderFailureAndSuccessfulRepairHaveDistinctRecords() async throws {
+        let missingTime = ToolRecoveryFixture.Step.call("reminder_add", ["title": "Размяться", "repeat": "weekdays"])
+        let failure = ToolRecoveryFixture([missingTime, .text("Готово.")])
+        let first = try await submit("Напомни размяться", engine: failure)
+        XCTAssertTrue(first.hub.reminders.items.isEmpty)
+        XCTAssertNil(first.items.last?.reminderReceipts)
+        XCTAssertNotNil(first.items.last?.reminderProblem)
+        let retry = ToolRecoveryFixture([missingTime,
+            .call("reminder_add", ["title": "Размяться", "repeat": "weekdays", "due_at": "10:00"]),
+            .text("Готово.")
+        ])
+        let chat = try await submit("В 10 утра по будням напомни размяться", approve: true, engine: retry)
+        XCTAssertEqual(chat.hub.reminders.items.count, 1)
+        XCTAssertEqual(chat.hub.reminders.items.first?.cadence, .weekdays)
+        XCTAssertNil(chat.items.last?.reminderProblem)
+        XCTAssertEqual(chat.items.last?.reminderReceipts?.count, 1)
+    }
+
+    @MainActor func testReminderDue() async throws {
+        let id = UUID()
+        let engine = ToolRecoveryFixture([
+            .call("reminder_add", ["title": "Сделать перерыв", "notes": "Прогулка", "after_minutes": 5,
+                                  "comment": "Как насчёт свежего воздуха?"]),
+            .text("Договорились."),
+            .text("Самое время размять ноги."),
+            .text("Про прогулку.")
+        ])
+        _ = try await submit("Напомни про перерыв через пять минут", approve: true, configure: { chat in
+            chat.bindFolder(to: id, defaults: chat.defaults)
+        }, verify: { chat in
+            let reminders = chat.hub.reminders
+            reminders.speechEnabled = true
+            let controller = ReminderConversation()
+            var spoken: [String] = []
+            controller.speak = { spoken.append($0) }
+            controller.bind(chat)
+            let item = try XCTUnwrap(reminders.items.first)
+            XCTAssertEqual(chat.items.last?.reminderReceipts?.first?.id, item.id.uuidString)
+            XCTAssertEqual(reminders.chatID(for: item.id), id)
+            let due = try XCTUnwrap(item.due)
+            chat.draft = "Сохранить"
+            reminders.collectDue(at: due)
+            reminders.collectDue(at: due)
+            for _ in 0..<200 where reminders.pending(in: id) != nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(chat.items.count, 4)
+            XCTAssertEqual(chat.draft, "Сохранить")
+            XCTAssertEqual(spoken, ["Самое время размять ноги."])
+            XCTAssertEqual(chat.items.dropLast().last?.reminderID, item.id)
+            XCTAssertEqual(chat.items.last?.text, "Самое время размять ноги.")
+            chat.draft = "О чём речь?"
+            chat.send()
+            for _ in 0..<200 where chat.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(chat.busy)
+            let requests = await engine.requests
+            guard requests.count == 4 else { return XCTFail("Unexpected request count \(requests.count)") }
+            XCTAssertEqual(requests[0].tools.filter { $0.hasPrefix("reminder_") }, ["reminder_add"])
+            XCTAssertTrue(requests[2].tools.isEmpty)
+            XCTAssertFalse(requests[2].thinking)
+            XCTAssertTrue(requests[2].messages.contains { $0.contains("Прогулка") })
+            XCTAssertTrue(requests[3].messages.contains { $0.contains("Самое время размять ноги.") })
+            XCTAssertEqual(requests[3].messages.filter { $0.contains("[Сработало напоминание Noikos]") }.count, 1)
+        }, engine: engine)
+    }
+
     @MainActor func testReminderSkillRequiresApprovalWithoutStartingEventKitOnDenial() async throws {
         let engine = ToolRecoveryFixture([.call("reminder_add", ["title": "Не записывать"])])
         let chat = try await submit("Добавь", skill: "reminders", approve: false, engine: engine)
         let requests = await engine.requests
         XCTAssertEqual(requests.first?.tools.sorted(), ["reminder_add", "reminder_edit", "reminder_list"])
         XCTAssertEqual(chat.items.last?.text, "Действие отменено.")
-        XCTAssertFalse(chat.availableTools.contains { $0.name == "reminder_add" })
+        XCTAssertEqual(chat.availableTools.filter { $0.name.hasPrefix("reminder_") }.map(\.name), ["reminder_add"])
     }
 
     @MainActor func testHarnessAndSharedFolderThenFailedLinkPreserveActualStepMenus() async throws {
@@ -2655,6 +2719,7 @@ final class ToolRecoveryTests: XCTestCase {
                                    makeHub: ((UserDefaults, KiwixStore) -> ToolHub)? = nil,
                                    configure: ((ChatSession) throws -> Void)? = nil,
                                    onApproval: ((ChatSession) -> Void)? = nil,
+                                   verify: ((ChatSession) async throws -> Void)? = nil,
                                    family: ModelFamily = .gemma4, header: Data = Data("GGUF".utf8),
                                    engine: ToolRecoveryFixture) async throws -> ChatSession {
         let suite = UUID().uuidString
@@ -2748,6 +2813,7 @@ final class ToolRecoveryTests: XCTestCase {
             }
             if !expectError { XCTAssertNil(chat.error) }
         }
+        try await verify?(chat)
         return chat
     }
 }

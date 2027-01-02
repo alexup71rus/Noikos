@@ -148,12 +148,44 @@ final class SkillAuthorTests: XCTestCase {
             defaults.set(false, forKey: "tools.weather")
             let files = ["manifest.json", "skill.md"].map { root.appending(path: "reminders/" + $0) }
             let original = try files.map { try String(contentsOf: $0, encoding: .utf8) }
-            for (file, contents) in zip(files, original) {
-                try contents.replacingOccurrences(of: "Noikos", with: "SuperGem").write(to: file, atomically: true, encoding: .utf8)
+            // Exercise the actual shipped bytes. Rebranding the current bundled
+            // files would simulate a revision which never existed.
+            let previous = [
+                """
+                {
+                  "title": "Напоминания",
+                  "description": "Показать, создать или изменить напоминания Noikos в приложении «Напоминания»",
+                  "tools": [
+                    {"native": "reminder_list"},
+                    {"native": "reminder_add"},
+                    {"native": "reminder_edit"}
+                  ]
+                }
+
+                """,
+                """
+                # Напоминания
+
+                Для просмотра напоминаний Noikos вызови reminder_list. Для нового напоминания
+                вызови reminder_add и передай title. Если указан срок, передай due_at в формате
+                ISO 8601 с часовым поясом. Дополнительный текст можно передать в notes.
+
+                Для изменения существующего напоминания получи его id через reminder_list и
+                вызови reminder_edit с полями, которые нужно изменить. Чтобы отметить напоминание
+                выполненным, передай completed со значением true. Пустая строка в due_at
+                снимает срок. Если срок указан неоднозначно, уточни его у пользователя.
+
+                """
+            ]
+            for name in ["SuperGem", "Noikos"] {
+                for (file, contents) in zip(files, previous) {
+                    try contents.replacingOccurrences(of: "Noikos", with: name).write(to: file, atomically: true, encoding: .utf8)
+                }
+                let migrated = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
+                XCTAssertEqual(migrated.disabledSkillIDs, ["currency"])
+                XCTAssertEqual(try files.map { try String(contentsOf: $0, encoding: .utf8) }, original)
             }
             let reopened = SkillLibrary(directory: root, bundledDirectory: bundles, defaults: defaults)
-            XCTAssertEqual(reopened.disabledSkillIDs, ["currency"])
-            XCTAssertEqual(try files.map { try String(contentsOf: $0, encoding: .utf8) }, original)
             reopened.setEnabled(true, for: "currency")
             let custom = "Мой текст SuperGem"
             try custom.write(to: files[1], atomically: true, encoding: .utf8)

@@ -41,8 +41,8 @@ case "${NOIKOS_SEARCH:-1}" in
             Vendor/NoikosSearch/{iphoneos,iphonesimulator}/NoikosSearchKit.swiftmodule
         ;;
     1)
-        search_revision=63332e4e5909f4d02f8df45c387fcf4ba9d06832
-        search_digest=dadc396c661942b0259d3b8efc014d04d64f81b07c90223b44161b10220d49b1
+        search_revision=96ee5d615e3912494033204fc5af2c584b90fd40
+        search_digest=b13e124e7ef71d512cec9b283d68b14480c35b6e2d7667e92a3cb2336381ead3
         search_root="${NOIKOS_SEARCH_ROOT:-$PWD/../NoikosSearch}"
         if [[ -z "${NOIKOS_SEARCH_ROOT:-}" && ! -f "$search_root/apple/build.sh" ]]; then
             search_root="$PWD/.build/NoikosSearch-$search_revision"

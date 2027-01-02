@@ -810,6 +810,7 @@ extension KiwixStore {
         do {
             try JSONEncoder().encode(reply).write(to: usbDirectory.appending(path: "reply.json"), options: .atomic)
             usbError = error
+            if error == nil { defaults.set(Date().timeIntervalSince1970, forKey: "kiwix.lastUSB") }
         } catch { usbError = error.localizedDescription }
     }
 
@@ -977,6 +978,14 @@ extension KiwixStore: @preconcurrency URLSessionDownloadDelegate {
 }
 
 final class NoikosAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     willFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // A notification action can launch iOS in the background without
+        // constructing a chat window. Connect the same store before launch.
+        if NSClassFromString("XCTestCase") == nil { ReminderStore.application.connectNotifications() }
+        return true
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         guard identifier == KiwixStore.sessionID else { completionHandler(); return }

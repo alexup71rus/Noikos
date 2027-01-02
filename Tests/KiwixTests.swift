@@ -74,6 +74,7 @@ extension KiwixTests {
         try JSONEncoder().encode(first).write(to: request)
         let firstReply = try await usbReply(first.id, in: usb)
         XCTAssertNil(firstReply.error)
+        XCTAssertGreaterThan(defaults.double(forKey: "kiwix.lastUSB"), 0)
         XCTAssertTrue(firstReply.entries.isEmpty)
         XCTAssertGreaterThanOrEqual(firstReply.availableBytes, 0)
 

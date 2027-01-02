@@ -617,6 +617,109 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(chats.chat.roles.selected, .companion)
     }
 
+    @MainActor func testSyncedRolesMigratePromptsAndPersistNamesAndSelection() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        files.defaults.set("translator", forKey: "roles.default")
+        files.defaults.set(["analyst": "Сравни цены."], forKey: "roles.prompts")
+        let chats = await files.load()
+        let chat = chats.chat
+        let baseline = chat.roles
+        XCTAssertEqual(baseline.selected, .translator)
+        XCTAssertEqual(baseline[.analyst], "Сравни цены.")
+        XCTAssertEqual(baseline.unmodifiedIDs, ["default", "assistant", "translator", "companion"])
+
+        let custom = SyncedRole(id: UUID().uuidString.lowercased(), name: "Каталог", instructions: "Перечисли результаты.")
+        let desktop = SyncedRole(id: "editor", name: "Редактор", instructions: "Исправь ошибки.")
+        let role = try XCTUnwrap(ChatRole(rawValue: custom.id))
+        var incoming = baseline.syncEntries + [custom, desktop]
+        let index = try XCTUnwrap(incoming.firstIndex { $0.id == "translator" })
+        incoming[index].name = "Переводчик с Mac"
+        var synced = baseline
+        try synced.mergeSynced(incoming, defaultID: custom.id)
+        XCTAssertEqual(chat.roles, baseline)
+        XCTAssertEqual(ChatRoles(defaults: files.defaults), baseline)
+        try chat.applyRoles(synced)
+        XCTAssertEqual(chat.roles.selected, role)
+        XCTAssertEqual(chat.roleTitle, custom.name)
+        XCTAssertEqual(chat.rolePrompt, custom.instructions)
+
+        chat.selectDraftRole(role)
+        synced = chat.roles
+        try synced.mergeSynced(incoming, defaultID: desktop.id)
+        try chat.applyRoles(synced)
+        XCTAssertEqual(chat.draftRoleOverride, role)
+        XCTAssertEqual(chat.roleTitle, custom.name)
+        var edited = chat.roles
+        edited[role] = "   Сгруппируй результаты.   "
+        try chat.applyRoles(edited)
+        XCTAssertEqual(chat.rolePrompt, "Сгруппируй результаты.")
+        await chats.newChat()
+        XCTAssertEqual(chat.roleTitle, desktop.name)
+        XCTAssertNil(chat.draftRoleOverride)
+
+        let reopened = await files.load()
+        XCTAssertEqual(reopened.chat.roles.defaultID, desktop.id)
+        XCTAssertEqual(reopened.chat.roleTitle, desktop.name)
+        XCTAssertEqual(reopened.chat.roles[role], "Сгруппируй результаты.")
+        XCTAssertEqual(reopened.chat.roles.title(for: .translator), "Переводчик с Mac")
+        XCTAssertEqual(reopened.chat.roles[.analyst], "Сравни цены.")
+        XCTAssertEqual(reopened.chat.roles.unmodifiedIDs, ["default", "assistant", "companion"])
+    }
+
+    @MainActor func testSyncedRoleCatalogRejectsImplicitDeletionAndInvalidRecords() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        var baseline = chats.chat.roles
+        let extra = SyncedRole(id: "0A000000-0000-4000-8000-000000000001", name: "Каталог", instructions: "Перечисли результаты.")
+        try baseline.mergeSynced(baseline.syncEntries + [extra], defaultID: extra.id)
+        try chats.chat.applyRoles(baseline)
+        let entries = baseline.syncEntries
+        let repeatedName = SyncedRole(id: UUID().uuidString, name: extra.name.lowercased(), instructions: extra.instructions)
+        let repeatedUUID = SyncedRole(id: extra.id.lowercased(), name: "Поиск", instructions: extra.instructions)
+        let invalidID = SyncedRole(id: "EDITOR", name: "Редактор", instructions: extra.instructions)
+        let invalidPrompt = SyncedRole(id: "tutor", name: "Учитель", instructions: " ")
+
+        for (incoming, defaultID) in [
+            (entries.filter { $0.id != extra.id }, "default"),
+            (entries + [extra], "default"),
+            (entries + [repeatedName], "default"),
+            (entries + [repeatedUUID], "default"),
+            (entries + [invalidID], "default"),
+            (entries + [invalidPrompt], "default"),
+            (entries, "developer"),
+        ] {
+            var draft = baseline
+            XCTAssertThrowsError(try draft.mergeSynced(incoming, defaultID: defaultID))
+            XCTAssertEqual(draft, baseline)
+        }
+        XCTAssertEqual(ChatRoles(defaults: files.defaults), baseline)
+    }
+
+    @MainActor func testOpenRoleEditorCannotReplaceMoreRecentSync() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let chat = chats.chat
+        let before = chat.roles
+        var opened = before
+        opened[.assistant] = "Из редактора."
+        let incoming = SyncedRole(id: "developer", name: "Разработчик", instructions: "Проверь код.")
+        var synced = before
+        try synced.mergeSynced(before.syncEntries + [incoming], defaultID: incoming.id)
+        try chat.applyRoles(synced)
+
+        XCTAssertFalse(try chat.applyRoleEdits(opened, replacing: before))
+        XCTAssertEqual(chat.roles, synced)
+        XCTAssertEqual(ChatRoles(defaults: files.defaults), synced)
+        var fresh = chat.roles
+        let role = try XCTUnwrap(ChatRole(rawValue: incoming.id))
+        fresh[role] = "Исправь ошибку."
+        XCTAssertTrue(try chat.applyRoleEdits(fresh, replacing: synced))
+        XCTAssertEqual(chat.rolePrompt, "Исправь ошибку.")
+    }
+
     @MainActor func testRoleValidationKeepsAllSavedPresetsOnInvalidEdit() async throws {
         let files = try ChatLibraryFixture()
         defer { files.close() }
@@ -1224,5 +1327,180 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertTrue(chats.problem?.contains("Не удалось удалить все чаты") == true)
         XCTAssertTrue(manager.fileExists(atPath: folder.path))
         XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link.path), externalArchive.path)
+    }
+}
+
+extension PhoneChatsTests {
+    @MainActor
+    func testCableProfileRequiresFreshRequestAndAppliesOnlySelectedSection() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let folder = files.root.appending(path: "Exchange", directoryHint: .isDirectory)
+        let inbox = ProfileInbox(folder: folder)
+        var id = UUID()
+        func file(_ suffix: String) -> URL { folder.appendingPathComponent(id.uuidString + "." + suffix) }
+        func signal(_ command: String) throws { try Data([1]).write(to: file(command), options: .atomic) }
+        func receive(_ suffix: String) async throws -> USBProfile.Reply {
+            let url = file(suffix)
+            for _ in 0..<150 where !FileManager.default.fileExists(atPath: url.path) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try USBProfile.read(USBProfile.Reply.self, at: url)
+        }
+        let fact = try chats.chat.hub.saveFact(id: nil, text: "Демо")
+        let added = PersonalFact(text: "С Mac")
+        let data = try JSONEncoder().encode(USBProfile.memory([added, fact]))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try data.write(to: file("input"))
+        try signal("apply")
+        inbox.setActive(true, chats: chats)
+        defer { inbox.setActive(false, chats: chats) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("input").path))
+        XCTAssertEqual(chats.chat.hub.facts, [fact])
+        let oldRoles = chats.chat.roles
+        try signal("memory")
+        guard case .snapshot(.memory(let facts)) = try await receive("reply") else { return XCTFail() }
+        XCTAssertEqual(facts, [fact])
+        try data.write(to: file("input"))
+        try signal("apply")
+        guard case .saved = try await receive("ack") else { return XCTFail() }
+        XCTAssertEqual(chats.chat.hub.facts, [added, fact])
+        XCTAssertEqual(chats.chat.roles, oldRoles)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("input").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("reply").path))
+        try signal("finish")
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: file("ack").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        id = UUID()
+        try signal("roles")
+        guard case .snapshot(.roles(var roles, _, _)) = try await receive("reply") else { return XCTFail() }
+        let extra = SyncedRole(id: "editor", name: "Редактор", instructions: "Проверь текст.")
+        roles.append(extra)
+        try JSONEncoder().encode(USBProfile.roles(roles, defaultID: extra.id, stock: [])).write(to: file("input"))
+        try signal("apply")
+        guard case .saved = try await receive("ack") else { return XCTFail() }
+        XCTAssertEqual(chats.chat.rolePrompt, extra.instructions)
+        XCTAssertEqual(chats.chat.roles.defaultID, extra.id)
+
+        let draft = NoikosReminder(title: "На iPhone")
+        let localChatID = UUID()
+        try chats.chat.hub.reminders.save(draft, chatID: localChatID, prepared: "Локальный текст.")
+        let local = try chats.chat.hub.reminders.find(draft.id)
+        var completed = local
+        completed.modifiedAt = local.modifiedAt.addingTimeInterval(1)
+        completed.completed = true
+        var addedReminder = NoikosReminder(title: "На Mac")
+        addedReminder.comment = "Пора размять ноги."
+        id = UUID()
+        try signal("reminders")
+        guard case .snapshot(let snapshot) = try await receive("reply") else { return XCTFail() }
+        XCTAssertEqual(snapshot, .reminders([local]))
+        XCTAssertEqual(inbox.progress, "Сверяю напоминания…")
+        let incoming = USBProfile.reminders([addedReminder, completed])
+        try JSONEncoder().encode(incoming).write(to: file("input"))
+        try signal("apply")
+        guard case .saved = try await receive("ack") else { return XCTFail() }
+        XCTAssertEqual(.reminders(try chats.chat.hub.reminders.synchronizedRecords()), incoming)
+        XCTAssertEqual(chats.chat.hub.reminders.chatID(for: local.id), localChatID)
+        XCTAssertNil(chats.chat.hub.reminders.chatID(for: addedReminder.id))
+        XCTAssertGreaterThan(files.defaults.double(forKey: "profileSync.last.reminders"), 0)
+        XCTAssertNil(inbox.progress)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("input").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("reply").path))
+        let reopened = await files.load()
+        XCTAssertEqual(reopened.chat.roles.defaultID, extra.id)
+        XCTAssertEqual(reopened.chat.hub.facts, [added, fact])
+        XCTAssertEqual(.reminders(try reopened.chat.hub.reminders.synchronizedRecords()), incoming)
+        XCTAssertEqual(reopened.chat.hub.reminders.preparedLine(for: local.id), "Локальный текст.")
+        XCTAssertEqual(reopened.chat.hub.reminders.preparedLine(for: addedReminder.id), "Пора размять ноги.")
+    }
+
+    @MainActor
+    func testCableProfileProtectsEditsAndIgnoresUnconfirmedOrExpiredData() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let folder = files.root.appending(path: "Exchange", directoryHint: .isDirectory)
+        let inbox = ProfileInbox(folder: folder)
+        inbox.setActive(true, chats: chats)
+        defer { inbox.setActive(false, chats: chats) }
+        let id = UUID()
+        func file(_ suffix: String) -> URL { folder.appendingPathComponent(id.uuidString + "." + suffix) }
+        try Data([1]).write(to: file("memory"))
+        for _ in 0..<150 where !FileManager.default.fileExists(atPath: file("reply").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("reply").path))
+        let edit = try chats.chat.hub.saveFact(id: nil, text: "Изменено на телефоне")
+        let stale = USBProfile.memory([PersonalFact(text: "Изменено на Mac")])
+        try JSONEncoder().encode(stale).write(to: file("input"))
+        try Data([1]).write(to: file("apply"))
+        for _ in 0..<150 where !FileManager.default.fileExists(atPath: file("ack").path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .failed = try USBProfile.read(USBProfile.Reply.self, at: file("ack")) else { return XCTFail() }
+        XCTAssertEqual(chats.chat.hub.facts, [edit])
+        XCTAssertNoThrow(try chats.chat.hub.checkFact(edit))
+        _ = try chats.chat.hub.saveFact(id: edit.id, text: "Новая версия")
+        XCTAssertThrowsError(try chats.chat.hub.checkFact(edit))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("reply").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("input").path))
+        inbox.setActive(false, chats: chats)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
+    @MainActor
+    func testCableReminderProfileRejectsInvalidPacketsAndProtectsLaterEdits() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let reminders = chats.chat.hub.reminders
+        let folder = files.root.appending(path: "Exchange", directoryHint: .isDirectory)
+        let inbox = ProfileInbox(folder: folder)
+        inbox.setActive(true, chats: chats)
+        defer { inbox.setActive(false, chats: chats) }
+
+        func file(_ id: UUID, _ suffix: String) -> URL {
+            folder.appendingPathComponent(id.uuidString + "." + suffix)
+        }
+        func receive(_ id: UUID, _ suffix: String) async throws -> USBProfile.Reply {
+            let url = file(id, suffix)
+            for _ in 0..<150 where !FileManager.default.fileExists(atPath: url.path) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try USBProfile.read(USBProfile.Reply.self, at: url)
+        }
+        func transfer(_ profile: USBProfile, edit: (() throws -> Void)? = nil) async throws -> USBProfile.Reply {
+            let id = UUID()
+            try Data([1]).write(to: file(id, "reminders"), options: .atomic)
+            guard case .snapshot(.reminders) = try await receive(id, "reply") else {
+                throw NoikosError("Ожидался снимок напоминаний.")
+            }
+            try edit?()
+            try JSONEncoder().encode(profile).write(to: file(id, "input"))
+            try Data([1]).write(to: file(id, "apply"), options: .atomic)
+            let result = try await receive(id, "ack")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file(id, "input").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file(id, "reply").path))
+            return result
+        }
+
+        let original = NoikosReminder(title: "На iPhone", modifiedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        try reminders.applySynchronized([original])
+        let invalid: [USBProfile] = [.reminders([]), .reminders([original, original]), .memory([])]
+        for packet in invalid {
+            guard case .failed = try await transfer(packet) else { return XCTFail() }
+            XCTAssertEqual(try reminders.synchronizedRecords(), [original])
+        }
+        let later = NoikosReminder(id: original.id, title: "Поздняя правка на iPhone",
+                                   modifiedAt: original.modifiedAt.addingTimeInterval(60))
+        let stale = USBProfile.reminders([original, NoikosReminder(title: "На Mac")])
+        guard case .failed = try await transfer(stale, edit: {
+            try reminders.applySynchronized([later])
+        }) else { return XCTFail() }
+        XCTAssertEqual(try reminders.synchronizedRecords(), [later])
+        XCTAssertEqual(files.defaults.double(forKey: "profileSync.last.reminders"), 0)
     }
 }

@@ -19,6 +19,7 @@ struct ChatView: View {
     @State private var showingContext = false
     @State private var approval: ToolApproval?
     @State private var editingRole = false
+    @State private var choosingAdditionalRole = false
     @State private var following = true
     @State private var dragging = false
     private static let historyPage = 20
@@ -96,6 +97,12 @@ struct ChatView: View {
         .onChange(of: showingChats) { _, open in
             if open { focused = false; voice.stop() }
         }
+        .onAppear {
+            chats?.reminderConversation.speak = { [weak voice = self.voice] text in
+                guard let voice, !voice.live, voice.phase == .idle else { return }
+                voice.read(text)
+            }
+        }
         .onDisappear { voice.stop() }
         .onChange(of: expandedArtifact) { _, value in if value != nil { voice.stop() } }
         .onChange(of: settings) { _, visible in if visible { voice.stop() } }
@@ -114,10 +121,15 @@ struct ChatView: View {
             case .defaults: ModelTuning(chat: chat, catalog: catalog)
             }
         }
+        .sheet(isPresented: $choosingAdditionalRole) {
+            AdditionalChatRolePicker(entries: chat.roles.additionalEntries, selected: chat.roles.selected) {
+                chat.selectDraftRole($0)
+            }
+        }
         .sheet(isPresented: $editingRole) {
             NavigationStack {
                 if chat.hasStarted {
-                    ChatRoleDetails(role: chat.roles.selected, prompt: chat.rolePrompt)
+                    ChatRoleDetails(title: chat.roleTitle, prompt: chat.rolePrompt)
                 } else {
                     ChatRoleEditor(chat: chat, scope: .draft)
                         .toolbar {
@@ -128,7 +140,10 @@ struct ChatView: View {
                 }
             }
         }
-        .sheet(isPresented: $settings, onDismiss: { chat.refreshServers() }) {
+        .sheet(isPresented: $settings, onDismiss: {
+            chat.refreshServers()
+            chat.hub.reminders.notifications?.refresh()
+        }) {
             LibrarySettings(chat: chat, showModel: { settings = false; models = ModelsView.startingSection(catalog) },
                             tune: { settings = false; tuning = .defaults })
         }
@@ -538,7 +553,10 @@ struct ChatView: View {
             let entering = !reduceMotion && arriving.contains(item.id)
             let pop = Animation.spring(duration: 0.46, bounce: 0.32).delay(item.user ? 0 : 0.09)
             VStack(alignment: .leading, spacing: 0) {
-                if item.unavailable == true && (item.user || item.text.isEmpty) {
+                if item.user, item.reminderSignal != nil {
+                    MessageView(item: item, generating: false, preview: openAttachment)
+                        .simultaneousGesture(dismissKeyboardTap)
+                } else if item.unavailable == true && (item.user || item.text.isEmpty) {
                     Label(item.user ? "Сообщение недоступно" : "Ответ недоступен", systemImage: "exclamationmark.bubble")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -897,15 +915,21 @@ struct ChatView: View {
             }
             if !chat.isCaptioning && !chat.loadingHistory && !chat.hasUnavailableHistory {
                 Divider()
-                let title = "Роль · " + chat.roles.selected.title
+                let title = "Роль · " + chat.roleTitle
                 if chat.hasStarted {
                     Button(title, systemImage: "text.bubble") { editingRole = true }.disabled(chat.busy)
                 } else {
                     Menu(title, systemImage: "text.bubble") {
                         ForEach(ChatRole.allCases, id: \.self) { role in
-                            Button(role.title, systemImage: role == chat.roles.selected ? "checkmark" : role.symbol) {
+                            Button(chat.roles.title(for: role), systemImage: role == chat.roles.selected ? "checkmark" : role.symbol) {
                                 chat.selectDraftRole(role)
                             }
+                        }
+                        if !chat.roles.additionalEntries.isEmpty {
+                            Button("Другие роли…", systemImage: "text.bubble") { choosingAdditionalRole = true }
+                        }
+                        if chat.draftRoleOverride != nil {
+                            Button("Роль по умолчанию", systemImage: "arrow.counterclockwise") { chat.selectDraftRole(nil) }
                         }
                         Divider()
                         Button("Промпт…", systemImage: "square.and.pencil") { editingRole = true }

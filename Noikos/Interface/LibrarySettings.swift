@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(NoikosSearchKit)
+import NoikosSearchKit
+#endif
 
 struct DesktopDownloadLink: View {
     private static let latestRelease = URL(string: "https://github.com/alexup71rus/Noikos-Desktop/releases/latest")!
@@ -22,6 +25,65 @@ struct DesktopDownloadLink: View {
         }
         .accessibilityHint("Открывает последний релиз Noikos Desktop на GitHub")
         .accessibilityIdentifier("downloadNoikosDesktop")
+    }
+}
+
+private struct PhoneSyncSettings: View {
+    @ObservedObject var hub: ToolHub
+    @ObservedObject private var inbox = ProfileInbox.shared
+    @ObservedObject var kiwix: KiwixStore
+#if canImport(NoikosSearchKit) && NOIKOS_SEARCH_USB_SYNC
+    @AppStorage(NoikosSearchPreferences.lastUSBSyncKey) private var searchDate: Double = 0
+#endif
+    @AppStorage("kiwix.lastUSB") private var kiwixDate: Double = 0
+    @AppStorage("profileSync.last.roles") private var rolesDate: Double = 0
+    @AppStorage("profileSync.last.memory") private var memoryDate: Double = 0
+    @AppStorage("profileSync.last.reminders") private var remindersDate: Double = 0
+
+    var body: some View {
+        List {
+            Section("С Mac по USB") {
+                Label("Подключите кабель и оставьте Noikos открытым. На Mac выберите «Синхронизация» в настройках Noikos.", systemImage: "macbook.and.iphone")
+                    .font(.subheadline)
+                if let progress = inbox.progress {
+                    HStack { ProgressView(); Text(progress) }
+                } else if kiwix.usbSyncing {
+                    HStack { ProgressView(); Text("Сверяю архивы Kiwix…") }
+                }
+                if let problem = inbox.problem { Text(problem).foregroundStyle(.red) }
+            }
+            Section("Последняя сверка по USB") {
+#if canImport(NoikosSearchKit) && NOIKOS_SEARCH_USB_SYNC
+                stamp("Поиск и новости", "globe", .teal, at: searchDate)
+#endif
+                stamp("Архивы Kiwix", "books.vertical.fill", .orange, at: kiwixDate)
+                stamp("Роли", "person.2.fill", .blue, at: rolesDate)
+                stamp("Память", "brain.head.profile", .purple, at: memoryDate)
+                stamp("Напоминания", "checklist", .blue, at: remindersDate)
+            }
+#if canImport(NoikosSearchKit) && NOIKOS_SEARCH_USB_SYNC
+            Section("По Wi-Fi") {
+                NavigationLink { SearchSyncView(database: hub.searchDatabase) } label: {
+                    Label("Поиск и новости", systemImage: "qrcode.viewfinder")
+                }.accessibilityIdentifier("syncWiFi")
+            }
+#endif
+        }
+        .navigationTitle("Синхронизация")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func stamp(_ title: String, _ symbol: String, _ tint: Color, at time: Double) -> some View {
+        LabeledContent {
+            if time > 0 {
+                Text(Date(timeIntervalSince1970: time), format: .dateTime.day().month().hour().minute())
+                    .font(.subheadline.monospacedDigit())
+            } else {
+                Text("—").accessibilityLabel("Ещё не было")
+            }
+        } label: {
+            Label { Text(title) } icon: { Image(systemName: symbol).foregroundStyle(tint) }
+        }
     }
 }
 
@@ -52,7 +114,7 @@ struct LibrarySettings: View {
                 Section("Новые чаты") {
                     NavigationLink { ChatRoleEditor(chat: chat, scope: .defaults) } label: {
                         LabeledContent {
-                            Text(chat.roles.defaultRole.title)
+                            Text(chat.roles.title(for: chat.roles.defaultRole))
                         } label: {
                             Label("Роль", systemImage: "text.bubble")
                         }
@@ -91,12 +153,16 @@ struct LibrarySettings: View {
                         DocumentSourcesView(sources: documents)
                     }
                     source("Память", "brain.head.profile", .purple,
-                           detail: "Личные факты · \(hub.facts.count) из \(ToolHub.factLimit)", enabled: $hub.factsEnabled) {
+                           detail: "Факты и напоминания") {
                         PersonalFactsView(hub: hub)
                     }
                     source("Веб-поиск и RSS", "globe", .teal, detail: hub.webSearchProvider.rawValue, enabled: $hub.webEnabled) {
                         WebSearchSettings(hub: hub)
                     }
+                    NavigationLink { PhoneSyncSettings(hub: hub, kiwix: kiwix) } label: {
+                        Label("Синхронизация", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .accessibilityIdentifier("syncSettings")
                 }
                 Section {
                     NavigationLink {
@@ -127,7 +193,7 @@ struct LibrarySettings: View {
     }
 
     @ViewBuilder private func source<Destination: View>(_ title: String, _ symbol: String, _ color: Color, detail: String,
-                                           enabled: Binding<Bool>, @ViewBuilder destination: () -> Destination) -> some View {
+                                           enabled: Binding<Bool>? = nil, @ViewBuilder destination: () -> Destination) -> some View {
         let link = Group {
             NavigationLink(destination: destination()) {
                 HStack(spacing: 11) {
@@ -143,6 +209,14 @@ struct LibrarySettings: View {
                 }.contentShape(Rectangle())
             }
         }
+        if let enabled {
+            sourceControls(link, title: title, enabled: enabled)
+        } else {
+            link.padding(.vertical, 3)
+        }
+    }
+
+    @ViewBuilder private func sourceControls(_ link: some View, title: String, enabled: Binding<Bool>) -> some View {
         if typeSize >= .xxLarge {
             VStack(alignment: .leading, spacing: 12) {
                 link

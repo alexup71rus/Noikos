@@ -5,6 +5,7 @@ struct SkillToolOutput {
     var data: [String: Any]? = nil
     var source: URL? = nil
     var detail: String? = nil
+    var reminder: ReminderReceipt? = nil
 
     static func mcp(_ response: String) throws -> Self {
         guard let result = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any] else {
@@ -39,13 +40,13 @@ struct SkillBinding {
         return "\(server.name) · \(server.url.host ?? "") → \(remote)"
     }
 
-    @MainActor func invoke(_ call: ToolCall, hub: ToolHub, mcpEnabled: Bool? = nil) async throws -> SkillToolOutput {
+    @MainActor func invoke(_ call: ToolCall, hub: ToolHub, mcpEnabled: Bool? = nil, chatID: UUID? = nil) async throws -> SkillToolOutput {
         try SkillSchema.validate(call.arguments, against: spec.schema, path: call.name)
         if let server = declaration.server, let remote = declaration.remoteName {
             let response = try await hub.callSkillMCP(server, tool: remote, arguments: call.arguments, enabled: mcpEnabled)
             return try .mcp(response)
         }
-        return try await hub.nativeSkills.run(call)
+        return try await hub.nativeSkills.run(call, chatID: chatID)
     }
 }
 

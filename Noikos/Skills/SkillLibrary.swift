@@ -706,6 +706,12 @@ final class SkillLibrary: ObservableObject {
                 } else if seeded, let fingerprint = Self.previousCardTemplates[id] {
                     try updateOriginalFiles(["card.html": fingerprint], from: sample, at: target)
                 }
+                if id == "reminders", files.fileExists(atPath: target.path) {
+                    try updateOriginalFiles([
+                        "manifest.json": "d1db60431678a2a7dedb693e733d304ceff14c903bb81b15fdbb270fb7205862",
+                        "skill.md": "ab397e1d6552d7168a6589f9c02dc071891f79d3dc68611d51aa330111e6cc86"
+                    ], from: sample, at: target)
+                }
                 if let originals = Self.previousBundleFiles[id], files.fileExists(atPath: target.path) {
                     try updateOriginalFiles(originals, from: sample, at: target)
                 }

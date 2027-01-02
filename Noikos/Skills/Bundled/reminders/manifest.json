@@ -1,9 +1,9 @@
 {
   "title": "Напоминания",
-  "description": "Показать, создать или изменить напоминания Noikos в приложении «Напоминания»",
+  "description": "Разовые и повторяющиеся напоминания в Noikos и Apple",
   "tools": [
     {"native": "reminder_list"},
-    {"native": "reminder_add"},
+    {"native": "reminder_add", "expose": "direct"},
     {"native": "reminder_edit"}
   ]
 }

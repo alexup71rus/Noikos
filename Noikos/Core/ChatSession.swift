@@ -173,6 +173,10 @@ struct ChatItem: Identifiable, Codable {
     var artifacts: [Artifact] = []
     var creations: [ChatCreation]?
     var fileReceipts: [String]?
+    var reminderReceipts: [ReminderReceipt]?
+    var reminderProblem: String?
+    var reminderSignal: Date?
+    var reminderID: UUID?
     var fileEvidence: [FileEvidence]?
     var fileSearchNote: String?
     var sources: [SearchPage] = []
@@ -341,6 +345,8 @@ final class ChatSession: ObservableObject {
         }
     }
     @Published private(set) var configuration: ChatConfiguration?
+    // Older conversations may lack enough model information to create their configuration immediately.
+    private var restoredRole: SyncedRole?
     private var modelKey = ""
     private var observers = Set<AnyCancellable>()
 
@@ -451,7 +457,13 @@ final class ChatSession: ObservableObject {
     private var allowsMCP: Bool { hub.mcpEnabled && configuration?.mcpEnabled != false }
     private var permitsKiwix: Bool { configuration?.toolNames.contains("kiwix_search") ?? hub.kiwixEnabled }
     private var searchSettings: ChatSearchSettings { configuration?.search ?? hub.chatSearchSettings }
-    var rolePrompt: String { configuration?.rolePrompt ?? roles[roles.selected] }
+    var roleTitle: String {
+        configuration?.roleName ?? restoredRole?.name ?? (configuration == nil ? roles.title(for: roles.selected) : roles.selected.title)
+    }
+
+    var rolePrompt: String {
+        configuration?.rolePrompt ?? restoredRole?.instructions ?? roles[roles.selected]
+    }
     var studioAdapters: [ModelStudioAdapter] { studioAdapterLibrary.adapters }
     var selectedStudioAdapter: ModelStudioAdapter? { studioAdapterLibrary.selected }
     var studioAdapterControlsDisabled: Bool { busy || improvingSkill }
@@ -585,7 +597,10 @@ final class ChatSession: ObservableObject {
         case .success(let restored?):
             items = restored.items
             configuration = restored.configuration
-            roles.selected = (configuration?.roleID ?? restored.roleID).flatMap(ChatRole.init(rawValue:)) ?? .assistant
+            if hasStarted {
+                roles.selected = (configuration?.roleID ?? restored.roleID).flatMap(ChatRole.init(rawValue:)) ?? .assistant
+                restoredRole = configuration == nil ? roles.entry(for: roles.selected) : nil
+            }
             historyRecoveryNotice = restored.recoveryNotice
             contextStart = restored.contextStart
             currentScope = restored.currentScope
@@ -635,8 +650,8 @@ final class ChatSession: ObservableObject {
                      localProjectorID: features?.vision == true ? model?.projector?.sha256 : nil,
                      requiresProviderKey: profile?.providerID.map { catalog.hasKey(for: $0) }, remote: profile,
                      remoteEndpointIdentity: remote.flatMap(ModelCatalog.endpointIdentity),
-                     settings: options, capabilities: features, roleID: role.rawValue,
-                     rolePrompt: roles[role], adapter: adapter.map {
+                     settings: options, capabilities: features, roleID: role.rawValue, roleName: roleTitle,
+                     rolePrompt: rolePrompt, adapter: adapter.map {
                          .init(id: $0.url.lastPathComponent, strength: $0.scale, checksum: $0.expectedSHA256)
                      }, toolsEnabled: toolsEnabled, mcpEnabled: hub.mcpEnabled, toolNames: names,
                      skillRevisions: skills.chatRevisions(in: ids),
@@ -647,19 +662,21 @@ final class ChatSession: ObservableObject {
 
     func applyRoles(_ updated: ChatRoles) throws {
         var saved = try updated.save(to: defaults)
-        if hasStarted {
-            saved.selected = roles.selected
-        } else if saved.defaultRole != roles.defaultRole,
-                  roles.selected == roles.defaultRole, saved.selected == roles.selected {
-            // An untouched draft follows the default. Keep an explicit per-chat choice.
-            saved.selected = saved.defaultRole
-        }
+        if hasStarted { saved.selected = roles.selected }
         roles = saved
     }
 
-    func selectDraftRole(_ role: ChatRole) {
+    func applyRoleEdits(_ updated: ChatRoles, replacing baseline: ChatRoles) throws -> Bool {
+        guard roles == baseline else { return false }
+        try applyRoles(updated)
+        return true
+    }
+
+    var draftRoleOverride: ChatRole? { hasStarted ? nil : roles.selectionOverride }
+
+    func selectDraftRole(_ role: ChatRole?) {
         guard !hasStarted else { return }
-        roles.selected = role
+        roles.selectionOverride = role.flatMap { roles.contains($0) ? $0 : nil }
     }
 
     func syncModel() {
@@ -717,7 +734,8 @@ final class ChatSession: ObservableObject {
     private func clearSession() {
         items.removeAll()
         configuration = nil
-        roles.selected = roles.defaultRole
+        restoredRole = nil
+        roles.selectionOverride = nil
         contextStart = 0
         currentScope = ""
         if hasUnavailableHistory { error = nil }
@@ -806,6 +824,22 @@ final class ChatSession: ObservableObject {
                 store.save(historySnapshot, changedFrom: row) { continuation.resume(with: $0) }
             }
         } catch { throw ActionCheckpointFailure(completed: completed) }
+    }
+
+    func reminderAdapter(for model: ModelFile) throws -> LocalAdapter? {
+        if let configuration { return try configuration.adapter.map(studioAdapterLibrary.resolve) }
+        return try activeAdapter(for: model)
+    }
+
+    func recordReminder(_ event: ReminderStore.Event, text: String) async throws {
+        let row = items.count
+        var signal = ChatItem(user: true, text: event.record.title)
+        signal.reminderSignal = event.date
+        signal.reminderID = event.record.id
+        signal.context = signal.historyText
+        signal.utcOffset = TimeZone.current.secondsFromGMT(for: signal.createdAt)
+        items += [signal, ChatItem(user: false, text: text)]
+        try await checkpointWrite(row: row, completed: true)
     }
 
     func stop() {
@@ -1048,13 +1082,12 @@ final class ChatSession: ObservableObject {
             self.error = error.localizedDescription
             return
         }
-        var requestRoles = roles
-        requestRoles[roles.selected] = rolePrompt
         var tuning = options
         if retry { tuning.thinking = false }
         let request = GenerationRequest(model: model, remote: profile, settings: tuning, capabilities: features,
                                         weight: model.map(catalog.installedWeightURL),
-                                        projector: features.vision ? projector : nil, adapter: adapter, roles: requestRoles,
+                                        projector: features.vision ? projector : nil, adapter: adapter,
+                                        role: roles.selected, rolePrompt: rolePrompt,
                                         chatBoundRemote: profile != nil,
                                         requiresProviderKey: configuration?.requiresProviderKey ??
                                             profile?.providerID.map { catalog.hasKey(for: $0) } ?? false)
@@ -1301,7 +1334,7 @@ final class ChatSession: ObservableObject {
             if recent.rendered { previousRenderer = skill.id }
         }
         let deferTools = request.remote.map(OpenAIResponses.supportsAdditionalTools) ?? (request.model?.family == .lfm3)
-        let role = request.roles.selected
+        let role = request.role
         var folderLookup: FolderLookup?
         var messages = [items[index - 1].turn(vision: request.capabilities.vision, photos: .required)]
         if chatFolder != nil, pinnedSkill == nil,
@@ -1392,7 +1425,7 @@ final class ChatSession: ObservableObject {
                 generation.recordMenu(tools)
             } else {
                 (answer, generatedWith) = try await nextReply(
-                    request, system: guidance.instruction(tools: tools, prefix: instructions, rolePrompt: request.roles[role]),
+                    request, system: guidance.instruction(tools: tools, prefix: instructions, rolePrompt: request.rolePrompt),
                     messages: &messages, tools: tools,
                     allowEmpty: items[index].hasOutput, completed: previousCalls,
                     usedIDs: usedIDs, repairs: &repairs, pendingMemory: &pendingMemory, generation: &generation
@@ -1517,6 +1550,9 @@ final class ChatSession: ObservableObject {
                 } catch {
                     try Task.checkCancellation()
                     var failure = ["error": error.localizedDescription]
+                    if call.name == "reminder_add" || call.name == "reminder_edit" {
+                        failure["next_step"] = "Запись не сохранена. Исправь параметры по просьбе пользователя и повтори. Для повтора передай due_at в формате HH:mm. Если данных мало, уточни. Не сообщай об успехе."
+                    }
                     if call.name == "web_read" {
                         failure["tool"] = call.name
                         if call.arguments["fresh"] as? Bool == true {
@@ -1893,6 +1929,7 @@ final class ChatSession: ObservableObject {
         do {
             let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs, search: search,
                                                    webAllowed: configuration?.toolNames.contains("web_read"))
+            let reminder = binding?.owner == "reminders" ? try hub.nativeSkills.reminders.proposal(call) : nil
             let preview = writesFolder ? try await previewChanges(call) : nil
             let privateRead = remote && readsPersonalData
             let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name))
@@ -1909,7 +1946,7 @@ final class ChatSession: ObservableObject {
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
                 }
-                let info = preview == nil ? call.approvalDetail(fallback: detail) : (chatFolder?.name ?? "")
+                let info = reminder?.detail ?? (preview == nil ? call.approvalDetail(fallback: detail) : (chatFolder?.name ?? ""))
                 try await requestToolApproval(row: row, title: title, detail: explanation + info, freshURL: freshURL,
                                               files: preview?.files ?? [],
                                               continuesSearch: continuationNotice != nil && !mutates && freshURL == nil && !outbound)
@@ -1934,7 +1971,11 @@ final class ChatSession: ObservableObject {
                 return output.result
             } else if let binding {
                 guard runtime.isCurrent(binding) else { throw NoikosError("Инструмент навыка отключён.") }
-                let output = try await binding.invoke(call, hub: hub, mcpEnabled: allowsMCP)
+                let output = try await binding.invoke(reminder?.call ?? call, hub: hub, mcpEnabled: allowsMCP, chatID: folderSessionID)
+                if let receipt = output.reminder {
+                    items[row].reminderProblem = nil
+                    items[row].reminderReceipts = (items[row].reminderReceipts ?? []) + [receipt]
+                }
                 // A cancellation after a successful write must not erase the receipt.
                 if !mutates { try Task.checkCancellation() }
                 if allowsTools, runtime.isCurrent(binding) {
@@ -2065,6 +2106,10 @@ final class ChatSession: ObservableObject {
             }
             items[row].activities[idx].failed = true
             items[row].activities[idx].result = error.localizedDescription
+            if (call.name == "reminder_add" || call.name == "reminder_edit"),
+               !(error is ToolApprovalDenied || error is CancellationError) {
+                items[row].reminderProblem = error.localizedDescription
+            }
             throw error
         }
     }

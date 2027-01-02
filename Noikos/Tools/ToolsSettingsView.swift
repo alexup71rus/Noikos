@@ -192,6 +192,14 @@ struct WebSearchSettings: View {
 
 struct PersonalFactsView: View {
     @ObservedObject var hub: ToolHub
+    @ObservedObject private var reminders: ReminderStore
+
+    init(hub: ToolHub) {
+        self.hub = hub
+        self.reminders = hub.reminders
+    }
+
+    @State private var reminderDraft: ReminderDraft?
     @State private var query = ""
     @State private var editing: PersonalFact?
     @State private var deleting: PersonalFact?
@@ -200,7 +208,45 @@ struct PersonalFactsView: View {
     @State private var error = ""
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("Память", selection: $reminders.showsReminders) {
+                Text("Факты").tag(false)
+                Text("Напоминания").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("memory.section")
+
+            if reminders.showsReminders {
+                ReminderPreferences(store: hub.reminders) { reminderDraft = ReminderDraft(editing: $0) }
+            } else {
+                facts
+            }
+        }
+        .navigationTitle("Память")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    if reminders.showsReminders { reminderDraft = ReminderDraft() }
+                    else { edit(nil) }
+                } label: {
+                    Label(reminders.showsReminders ? "Добавить напоминание" : "Добавить факт", systemImage: "plus")
+                }
+                .accessibilityIdentifier(reminders.showsReminders ? "reminders.add" : "facts.add")
+            }
+        }
+        .sheet(item: $reminderDraft) { draft in
+            ReminderEditor(store: hub.reminders, draft: draft)
+        }
+    }
+
+    private var facts: some View {
         List {
+            Section {
+                Toggle("Искать и сохранять факты", isOn: $hub.factsEnabled)
+            }
             Section {
                 let visible = hub.facts.filter { query.isEmpty || $0.text.localizedStandardContains(query) }
                 if visible.isEmpty {
@@ -208,11 +254,31 @@ struct PersonalFactsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(visible) { fact in
-                    Button(fact.text) { edit(fact) }
-                        .foregroundStyle(.primary)
-                        .swipeActions {
-                            Button("Удалить", role: .destructive) { deleting = fact }
+                    HStack(spacing: 8) {
+                        Button { edit(fact) } label: {
+                            Text(fact.text)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        Menu {
+                            Button("Напомнить об этом…", systemImage: "bell") {
+                                reminderDraft = ReminderDraft(title: fact.text)
+                            }
+                            Button("Удалить…", systemImage: "trash", role: .destructive) { deleting = fact }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Действия с фактом")
+                    }
+                    .swipeActions {
+                        Button("Удалить", role: .destructive) { deleting = fact }
+                    }
                 }
             } header: {
                 Text("\(hub.facts.count) из \(ToolHub.factLimit)")
@@ -220,11 +286,7 @@ struct PersonalFactsView: View {
                 Text("Когда память заполнится, новый факт заменит запись, которую обновляли раньше остальных.")
             }
         }
-        .navigationTitle("Личные факты")
         .searchable(text: $query, prompt: "Поиск по фактам")
-        .toolbar {
-            Button { edit(nil) } label: { Label("Добавить факт", systemImage: "plus") }
-        }
         .sheet(isPresented: $editorOpen) {
             NavigationStack {
                 Form {
@@ -238,6 +300,7 @@ struct PersonalFactsView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Сохранить") {
                             do {
+                                try hub.checkFact(editing)
                                 try hub.saveFact(id: editing?.id, text: text)
                                 editorOpen = false
                             } catch {
@@ -257,10 +320,16 @@ struct PersonalFactsView: View {
         .confirmationDialog("Удалить факт?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible, presenting: deleting) { fact in
             Button("Удалить", role: .destructive) {
-                try? hub.deleteFact(fact.id)
+                do {
+                    try hub.checkFact(fact)
+                    try hub.deleteFact(fact.id)
+                } catch { self.error = error.localizedDescription }
                 deleting = nil
             }
         }
+        .alert("Не удалось удалить факт", isPresented: Binding(get: { !editorOpen && !error.isEmpty }, set: { if !$0 { error = "" } })) {
+            Button("Закрыть") { error = "" }
+        } message: { Text(error) }
     }
 
     private func edit(_ fact: PersonalFact?) {

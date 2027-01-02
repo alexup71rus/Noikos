@@ -128,8 +128,47 @@ struct Reply {
     var responseItems: [Data]?
 }
 
-enum ChatRole: String, CaseIterable, Sendable {
-    case assistant = "default", femaleAssistant = "assistant", translator, analyst, companion
+enum ChatRole: RawRepresentable, CaseIterable, Hashable, Sendable {
+    case assistant, femaleAssistant, translator, analyst, companion
+    case custom(String)
+
+    static let allCases: [ChatRole] = [.assistant, .femaleAssistant, .translator, .analyst, .companion]
+
+    init?(rawValue: String) {
+        switch rawValue {
+        case "default": self = .assistant
+        case "assistant": self = .femaleAssistant
+        case "translator": self = .translator
+        case "analyst": self = .analyst
+        case "companion": self = .companion
+        case "editor", "tutor", "developer": self = .custom(rawValue)
+        default:
+            guard UUID(uuidString: rawValue) != nil else { return nil }
+            self = .custom(rawValue)
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .assistant: "default"
+        case .femaleAssistant: "assistant"
+        case .translator: "translator"
+        case .analyst: "analyst"
+        case .companion: "companion"
+        case .custom(let id): id
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .assistant: "Помощник"
+        case .femaleAssistant: "Помощница"
+        case .translator: "Переводчик"
+        case .analyst: "Аналитик"
+        case .companion: "Собеседник"
+        case .custom: "Роль"
+        }
+    }
 
     var prompt: String {
         ChatGuidance.PromptDefaults.current?.roles[rawValue] ?? ""
@@ -219,7 +258,7 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 } else {
                     instructions[0] = Self.commonInstructions
                 }
-                let prompt = rolePrompt ?? ChatRole(rawValue: roleID)?.prompt ?? ChatRole.assistant.prompt
+                let prompt = rolePrompt ?? PromptDefaults.current?.roles[roleID] ?? ChatRole.assistant.prompt
                 instructions.insert(prompt, at: 1)
             }
         } else if let model, let config = PromptDefaults.current {

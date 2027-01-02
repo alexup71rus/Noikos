@@ -207,13 +207,16 @@ final class PhoneChats: ObservableObject {
         let files: [Attachment]
         let skill: String?
         let group: ToolGroup?
-        let role: ChatRole
+        let role: ChatRole?
         var title: String?
     }
 
     @Published private(set) var chat: ChatSession
     @Published private(set) var activeID: UUID
-    @Published private(set) var changing = true
+    let reminderConversation = ReminderConversation()
+    @Published private(set) var changing = true {
+        didSet { reminderConversation.bind(changing ? nil : chat) }
+    }
     private var needsInitialLoad = true
     @Published private var history: [PhoneConversation] = []
     @Published private var title: String?
@@ -348,6 +351,7 @@ final class PhoneChats: ObservableObject {
     }
 
     private func forgetChat(_ id: UUID) {
+        chat.hub.reminders.detach(chatID: id)
         ChatFolder.remove(id, in: defaults, documents: chat.hub.documents)
         artifactStateStore.removeChat(id)
     }
@@ -358,7 +362,7 @@ final class PhoneChats: ObservableObject {
             chat.updateFolder(nil)
             chat.selectedSkill = nil
             chat.selectedGroup = nil
-            chat.selectDraftRole(chat.roles.defaultRole)
+            chat.selectDraftRole(nil)
             return
         }
         await open(nil)
@@ -386,7 +390,7 @@ final class PhoneChats: ObservableObject {
                 if hasDraft {
                     drafts[outgoing.id] = Draft(text: chat.draft, files: chat.attachments,
                                                 skill: chat.selectedSkill, group: chat.selectedGroup,
-                                                role: chat.roles.selected, title: title)
+                                                role: chat.draftRoleOverride, title: title)
                 }
             } else {
                 chat.updateFolder(nil)

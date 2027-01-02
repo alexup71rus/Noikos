@@ -66,7 +66,7 @@ struct SkillsSmoke {
         precondition(currency.tool == nil && currency.tools.first?.render == "chart")
         let reminders = try activate("reminders")
         precondition(Set(reminders.tools.map(\.name)) == ["reminder_list", "reminder_add", "reminder_edit"])
-        precondition(reminders.tools.allSatisfy { $0.native && !$0.direct && $0.spec == nil })
+        precondition(reminders.tools.allSatisfy { $0.native && $0.direct == ($0.name == "reminder_add") && $0.spec == nil })
         let days = (0..<7).map { day -> [String: Any] in
             ["date": "2026-12-\(13 + day)", "min_c": -7 + day, "max_c": -3 + day,
              "weather_code": [71, 3, 0, 3, 1, 0, 3][day], "precipitation_probability_pct": 35]

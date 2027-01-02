@@ -1,16 +1,6 @@
 import SwiftUI
 
 extension ChatRole {
-    var title: String {
-        switch self {
-        case .assistant: "Помощник"
-        case .femaleAssistant: "Помощница"
-        case .translator: "Переводчик"
-        case .analyst: "Аналитик"
-        case .companion: "Собеседник"
-        }
-    }
-
     var symbol: String {
         switch self {
         case .assistant: "sparkles"
@@ -18,6 +8,7 @@ extension ChatRole {
         case .translator: "translate"
         case .analyst: "chart.bar.xaxis"
         case .companion: "bubble.left.and.bubble.right.fill"
+        case .custom: "text.bubble"
         }
     }
 
@@ -28,17 +19,20 @@ extension ChatRole {
         case .translator: .teal
         case .analyst: .orange
         case .companion: .pink
+        case .custom: .accentColor
         }
     }
 }
 
 struct ChatRoleEditor: View {
     enum Scope { case defaults, draft }
-    let chat: ChatSession
+    @ObservedObject var chat: ChatSession
     let scope: Scope
-    private let initialDraft: ChatRoles
+    @State private var initialDraft: ChatRoles
     @State private var draft: ChatRoles
     @State private var resetting = false
+    @State private var choosingAdditional = false
+    @State private var stale = false
     @State private var error: String?
     @FocusState private var editing: Bool
     @Environment(\.dismiss) private var dismiss
@@ -47,7 +41,7 @@ struct ChatRoleEditor: View {
     init(chat: ChatSession, scope: Scope) {
         self.chat = chat
         self.scope = scope
-        initialDraft = chat.roles
+        _initialDraft = State(initialValue: chat.roles)
         _draft = State(initialValue: chat.roles)
     }
 
@@ -65,6 +59,26 @@ struct ChatRoleEditor: View {
                         ForEach(presets.prefix(paired), id: \.self) { presetButton($0) }
                     }
                     ForEach(presets.dropFirst(paired), id: \.self) { presetButton($0) }
+                    if !draft.additionalEntries.isEmpty {
+                        Button {
+                            editing = false
+                            choosingAdditional = true
+                        } label: {
+                            HStack {
+                                Label(role.preset == nil ? draft.title(for: role) : "Другие роли",
+                                      systemImage: role.preset == nil ? "checkmark" : "text.bubble")
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(panel, in: .rect(cornerRadius: 18))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("additionalChatRoles")
+                    }
                 }
                 .sensoryFeedback(.selection, trigger: role)
                 promptEditor(for: role)
@@ -87,7 +101,10 @@ struct ChatRoleEditor: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить", systemImage: "checkmark") {
                     do {
-                        try chat.applyRoles(draft)
+                        guard try chat.applyRoleEdits(draft, replacing: initialDraft) else {
+                            stale = true
+                            return
+                        }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
                 }
@@ -98,15 +115,37 @@ struct ChatRoleEditor: View {
         .alert("Не удалось сохранить роль", isPresented: .constant(error != nil)) {
             Button("Понятно") { error = nil }
         } message: { Text(error ?? "") }
+        .alert("Роли обновились", isPresented: $stale) {
+            Button("Загрузить текущие роли") { reload(chat.roles) }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("При загрузке текущих ролей несохранённые правки будут потеряны.")
+        }
+        .onChange(of: chat.roles) { _, latest in
+            if draft == initialDraft { reload(latest) }
+        }
+        .sheet(isPresented: $choosingAdditional) {
+            AdditionalChatRolePicker(entries: draft.additionalEntries, selected: role, select: choose)
+        }
         .interactiveDismissDisabled(draft != initialDraft)
+    }
+
+    private func reload(_ latest: ChatRoles) {
+        editing = false
+        draft = latest
+        initialDraft = latest
+    }
+
+    private func choose(_ preset: ChatRole) {
+        editing = false
+        if scope == .defaults { draft.defaultRole = preset }
+        else { draft.selected = preset }
     }
 
     private func presetButton(_ preset: ChatRole) -> some View {
         let active = preset == role
         return Button {
-            editing = false
-            if scope == .defaults { draft.defaultRole = preset }
-            else { draft.selected = preset }
+            choose(preset)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: active ? "checkmark" : preset.symbol)
@@ -114,7 +153,7 @@ struct ChatRoleEditor: View {
                     .foregroundStyle(active ? Color.white : preset.tint)
                     .frame(width: 31, height: 31)
                     .background(active ? preset.tint : preset.tint.opacity(0.13), in: .circle)
-                Text(preset.title).font(.subheadline.weight(.semibold))
+                Text(draft.title(for: preset)).font(.subheadline.weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
             }
@@ -137,14 +176,16 @@ struct ChatRoleEditor: View {
                     Button("Скрыть клавиатуру", systemImage: "keyboard.chevron.compact.down") { editing = false }
                         .labelStyle(.iconOnly)
                 }
-                Button("Сбросить", systemImage: "arrow.counterclockwise") {
-                    resetting = true
-                }
-                .font(.subheadline)
-                .disabled(text.wrappedValue == preset.prompt)
-                .confirmationDialog("Вернуть исходный промпт роли?", isPresented: $resetting, titleVisibility: .visible) {
-                    Button("Сбросить", role: .destructive) { draft[preset] = preset.prompt }
-                    Button("Отмена", role: .cancel) {}
+                if let original = preset.preset?.instructions {
+                    Button("Сбросить", systemImage: "arrow.counterclockwise") {
+                        resetting = true
+                    }
+                    .font(.subheadline)
+                    .disabled(text.wrappedValue == original)
+                    .confirmationDialog("Вернуть исходный промпт роли?", isPresented: $resetting, titleVisibility: .visible) {
+                        Button("Сбросить", role: .destructive) { draft[preset] = original }
+                        Button("Отмена", role: .cancel) {}
+                    }
                 }
             }
             TextEditor(text: text)
@@ -154,19 +195,52 @@ struct ChatRoleEditor: View {
                 .frame(minHeight: 182)
                 .padding(10)
                 .background(panel, in: .rect(cornerRadius: 18))
-                .accessibilityLabel("Промпт роли «\(preset.title)»")
+                .accessibilityLabel("Промпт роли «\(draft.title(for: preset))»")
                 .accessibilityIdentifier("rolePrompt")
                 .id(preset)
             if let invalid = draft.invalidRole {
-                Text("«\(invalid.title)» — введите от 1 до 12 000 знаков.")
+                Text("«\(draft.title(for: invalid))» — введите от 1 до 12 000 знаков.")
                     .font(.footnote).foregroundStyle(.red)
             }
         }
     }
 }
 
+struct AdditionalChatRolePicker: View {
+    let entries: [SyncedRole]
+    let selected: ChatRole
+    let select: (ChatRole) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            List(entries.filter { query.isEmpty || $0.name.localizedStandardContains(query) }) { entry in
+                Button {
+                    if let role = ChatRole(rawValue: entry.id) { select(role) }
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(verbatim: entry.name)
+                        Spacer()
+                        if entry.id == selected.rawValue { Image(systemName: "checkmark").accessibilityHidden(true) }
+                    }
+                }
+                .accessibilityAddTraits(entry.id == selected.rawValue ? .isSelected : [])
+                .accessibilityIdentifier("role." + entry.id)
+            }
+            .searchable(text: $query, prompt: "Название роли")
+            .navigationTitle("Другие роли")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+            }
+        }
+    }
+}
+
 struct ChatRoleDetails: View {
-    let role: ChatRole
+    let title: String
     let prompt: String
     @Environment(\.dismiss) private var dismiss
 
@@ -179,7 +253,7 @@ struct ChatRoleDetails: View {
                 .padding(20)
                 .accessibilityIdentifier("savedRolePrompt")
         }
-        .navigationTitle(role.title)
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }

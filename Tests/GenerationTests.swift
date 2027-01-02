@@ -1203,7 +1203,8 @@ extension GenerationTests {
             $0.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
         }
         var roles = chat.roles
-        roles[.assistant] = "Начальный промпт."
+        let role = SyncedRole(id: UUID().uuidString, name: "Первое имя", instructions: "Начальный промпт.")
+        try roles.mergeSynced(roles.syncEntries + [role], defaultID: role.id)
         try chat.applyRoles(roles)
         chat.attachments = [Attachment(name: "photo", text: "Запрещённая подсказка OCR", jpeg: photo)]
         chat.draft = "Первое"
@@ -1217,9 +1218,13 @@ extension GenerationTests {
         chat.hub.webEnabled = true
         chat.hub.webSearchProvider = .wikipedia
         chat.skills.setEnabled(false, for: "diagram")
-        roles[.assistant] = "Новый промпт."
+        var updatedRole = role
+        updatedRole.name = "Новое имя"
+        updatedRole.instructions = "Новый промпт."
+        try roles.mergeSynced(roles.syncEntries.map { $0.id == role.id ? updatedRole : $0 }, defaultID: role.id)
         try chat.applyRoles(roles)
-        XCTAssertEqual(chat.rolePrompt, "Начальный промпт.")
+        XCTAssertEqual(chat.rolePrompt, role.instructions)
+        XCTAssertEqual(chat.roleTitle, role.name)
         try await waitForReply(chat)
         await chat.saveForBackground()
         XCTAssertEqual(chat.items.last?.reasoning, "План")
@@ -1229,6 +1234,8 @@ extension GenerationTests {
                                    defaults: chat.hub.defaults, store: ChatStore(directory: root),
                                    studioAdapterDirectory: root.appending(path: "Adapters"))
         XCTAssertEqual(restored.configuration, original)
+        XCTAssertEqual(restored.configuration?.roleID, role.id)
+        XCTAssertEqual(restored.roleTitle, role.name)
         XCTAssertTrue(restored.availableSkills.contains { $0.id == "diagram" })
         XCTAssertFalse(restored.availableTools.contains { $0.name == "web_search" })
         XCTAssertTrue(restored.availableTools.contains { $0.name == "fact_search" })
@@ -1275,6 +1282,7 @@ extension GenerationTests {
         XCTAssertTrue(latest.toolNames.isEmpty)
         XCTAssertTrue(latest.turns.first?.contains("Новый промпт.") == true)
         XCTAssertEqual(newer.configuration?.search.provider, .wikipedia)
+        XCTAssertEqual(newer.roleTitle, updatedRole.name)
     }
 
 }
@@ -2007,8 +2015,11 @@ extension GenerationTests {
         let tool = ToolSpec.object("reminder_list", "Показать напоминания SuperGem.")
         let digest = try XCTUnwrap(ChatReplay.fingerprint(previous, tools: [tool]))
         let current = [Turn(role: "system", text: "Ты Noikos. Роль Noikos."), question]
-        let menu = [NativeSkillDefinition.reminderList.spec]
+        let menu = [ToolSpec.object("reminder_list", "Показать напоминания Noikos.")]
         XCTAssertTrue(ChatReplay.matchesFingerprint(digest, prompt: current, tools: menu))
+        // The current tool can query a different store and has additional fields.
+        // Rebranding is equivalent, changing the tool schema is not.
+        XCTAssertFalse(ChatReplay.matchesFingerprint(digest, prompt: current, tools: [NativeSkillDefinition.reminderList.spec]))
         XCTAssertFalse(ChatReplay.matchesFingerprint(digest, prompt: [current[0]], tools: menu))
         XCTAssertFalse(ChatReplay.matchesFingerprint(digest, prompt: current, tools: []))
         XCTAssertEqual(current[1].text, question.text)
