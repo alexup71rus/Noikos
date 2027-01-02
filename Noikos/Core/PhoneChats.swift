@@ -34,12 +34,15 @@ private struct PhoneHistoryFiles: Sendable {
         let url = folder.appending(path: "Title.plist")
         let data = try PropertyListEncoder().encode(header)
         var displaced: URL?
-        if let mode = try entryMode(url), mode != S_IFREG {
-            // Keep an unexpected directory or link with its own conversation.
-            // Never descend into it or write through it.
+        if let mode = try entryMode(url), mode != S_IFREG || (try? self.header(in: folder)) == nil {
+            // Keep unreadable metadata with its conversation. Never write through a link.
             let backup = folder.appending(path: "Title.backup-\(UUID().uuidString)")
-            try FileManager.default.moveItem(at: url, to: backup)
-            displaced = backup
+            if mode == S_IFREG {
+                try FileManager.default.copyItem(at: url, to: backup)
+            } else {
+                try FileManager.default.moveItem(at: url, to: backup)
+                displaced = backup
+            }
         }
         do {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -51,7 +54,7 @@ private struct PhoneHistoryFiles: Sendable {
 
     func archived(excluding activeID: UUID) throws
         -> (entries: [(row: PhoneConversation, location: ArchivedChatLocation)], skipped: Int, untitled: Int, recovered: Int) {
-        var candidates: [(row: PhoneConversation, folder: URL, slot: UUID, unreadableTitle: Bool)] = []
+        var candidates: [(row: PhoneConversation, folder: URL, slot: UUID, header: Result<PhoneConversation?, Error>)] = []
         var skipped = 0
         for folder in try archiveSlots().sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let slot = UUID(uuidString: folder.lastPathComponent) else { continue }
@@ -63,16 +66,14 @@ private struct PhoneHistoryFiles: Sendable {
             }
             let header = Result { try self.header(in: folder) }
             if case .success(let row?) = header {
-                candidates.append((row, folder, slot, false))
+                candidates.append((row, folder, slot, header))
             } else {
                 // A switch can preserve unreadable title metadata without a transcript.
                 if (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["Title.plist"] { continue }
                 let values = try? folder.resourceValues(forKeys: [.contentModificationDateKey])
                 let fallback = PhoneConversation(id: slot, title: "Сохранённый чат",
                                                  modified: values?.contentModificationDate ?? .distantPast)
-                let unreadable: Bool
-                if case .failure = header { unreadable = true } else { unreadable = false }
-                candidates.append((fallback, folder, slot, unreadable))
+                candidates.append((fallback, folder, slot, header))
             }
         }
 
@@ -90,7 +91,9 @@ private struct PhoneHistoryFiles: Sendable {
                     continue
                 }
             }
-            var location = ArchivedChatLocation(folder: candidate.folder)
+            // Persist the fallback identity before this slot can become ChatHistory.
+            var location = ArchivedChatLocation(folder: candidate.folder,
+                                                needsIdentityWrite: (try? candidate.header.get()) == nil)
             if claimedIDs.insert(row.id).inserted {
                 entries.append((row, location))
             } else {
@@ -100,7 +103,7 @@ private struct PhoneHistoryFiles: Sendable {
                 entries.append((PhoneConversation(id: id, title: row.title, modified: row.modified), location))
                 recovered += 1
             }
-            if candidate.unreadableTitle { untitled += 1 }
+            if case .failure = candidate.header { untitled += 1 }
         }
         return (entries, skipped, untitled, recovered)
     }
@@ -154,7 +157,8 @@ private struct PhoneHistoryFiles: Sendable {
             guard try isDirectory(incoming) else {
                 throw NoikosError("Папка чата недоступна.")
             }
-            // Write the recovered identity before moving the folder, so a failed write leaves both chats in place.
+            // After a restart the incoming history must identify itself even if
+            // the app stopped before updating the active selection.
             if let restoredIdentity { try write(restoredIdentity, to: incoming) }
         }
         if let outgoing {
@@ -217,7 +221,9 @@ final class PhoneChats: ObservableObject {
     private var folders: [UUID: ArchivedChatLocation] = [:]
     private var drafts: [UUID: Draft] = [:]
     private let files: PhoneHistoryFiles
+    let artifactStateStore: ArtifactStateStore
     private let defaults: UserDefaults
+    private let activeIdentityKey: String
     private let adapters: URL
 
     init(catalog: ModelCatalog, skills: SkillLibrary, hub: ToolHub, engine: any ChatInference = OnDeviceEngine(),
@@ -225,9 +231,15 @@ final class PhoneChats: ObservableObject {
          adapters: URL = ModelStudioAdapter.directory) {
         let files = PhoneHistoryFiles(root: directory)
         self.files = files
+        let isDefaultDirectory = directory.standardizedFileURL.path == URL.applicationSupportDirectory.standardizedFileURL.path
+        self.artifactStateStore = isDefaultDirectory
+            ? .shared : ArtifactStateStore(root: directory.appending(path: "ArtifactState", directoryHint: .isDirectory))
         self.defaults = defaults
         self.adapters = adapters
-        self.activeID = UUID()
+        let identityKey = isDefaultDirectory ? "conversation.activeIdentity"
+            : "conversation.activeIdentity." + ArtifactStateStore.revision(of: directory.standardizedFileURL.path)
+        self.activeIdentityKey = identityKey
+        self.activeID = defaults.string(forKey: identityKey).flatMap(UUID.init(uuidString:)) ?? UUID()
         self.chat = ChatSession(catalog: catalog, skills: skills, hub: hub, engine: engine, defaults: defaults,
                                 store: ChatStore(directory: files.current), studioAdapterDirectory: adapters, deferHistory: true)
     }
@@ -235,19 +247,30 @@ final class PhoneChats: ObservableObject {
     func loadInitialHistory() async {
         guard needsInitialLoad else { return }
         needsInitialLoad = false
-        defer { changing = false }
+        defer {
+            defaults.set(activeID.uuidString, forKey: activeIdentityKey)
+            changing = false
+        }
         let files = self.files
         let current = await Task.detached(priority: .userInitiated) {
-            Result<PhoneConversation?, Error> {
-                guard try files.isDirectory(files.current, allowOtherFileTypes: false) else { return nil }
-                return try? files.header(in: files.current)
+            Result<(header: PhoneConversation?, exists: Bool), Error> {
+                guard try files.isDirectory(files.current, allowOtherFileTypes: false) else { return (nil, false) }
+                return (try? files.header(in: files.current), true)
             }
         }.value
         switch current {
-        case .success(let header):
-            if let header { activeID = header.id; title = header.title }
+        case .success(let current):
+            if let header = current.header {
+                activeID = header.id
+                title = header.title
+            } else if !current.exists, defaults.string(forKey: activeIdentityKey) != nil {
+                // A switch can move the outgoing folder before the active selection is updated.
+                activeID = UUID()
+            }
+            chat.bindFolder(to: activeID, defaults: defaults)
             await chat.restoreHistory()
         case .failure(let error):
+            chat.bindFolder(to: activeID, defaults: defaults)
             await chat.restoreHistory(directoryError: error)
         }
         do {
@@ -270,7 +293,9 @@ final class PhoneChats: ObservableObject {
     }
 
     private var hasTranscript: Bool { !chat.items.isEmpty || chat.hasUnavailableHistory || chat.historyRecoveryNotice != nil }
-    private var hasDraft: Bool { !chat.draft.isEmpty || !chat.attachments.isEmpty }
+    private var hasDraft: Bool {
+        !chat.draft.isEmpty || !chat.attachments.isEmpty || (!hasTranscript && chat.chatFolder != nil)
+    }
     private var activeRow: PhoneConversation? {
         guard hasTranscript || hasDraft else { return nil }
         return PhoneConversation(id: activeID, title: title ?? suggestedTitle,
@@ -286,7 +311,9 @@ final class PhoneChats: ObservableObject {
             if result.count >= 86 { return String(result.prefix(86)) }
         }
         if !result.isEmpty { return result }
-        return hasTranscript ? "Сохранённый чат" : "Черновик"
+        if hasTranscript { return "Сохранённый чат" }
+        if let folder = chat.chatFolder { return "Черновик · " + folder.name }
+        return "Черновик"
     }
     var conversations: [PhoneConversation] {
         var list = history
@@ -320,9 +347,15 @@ final class PhoneChats: ObservableObject {
         } catch { problem = "Не удалось сохранить название. \(error.localizedDescription)" }
     }
 
+    private func forgetChat(_ id: UUID) {
+        ChatFolder.remove(id, in: defaults, documents: chat.hub.documents)
+        artifactStateStore.removeChat(id)
+    }
+
     func newChat() async {
         guard !changing, !chat.busy else { return }
         if activeRow == nil {
+            chat.updateFolder(nil)
             chat.selectedSkill = nil
             chat.selectedGroup = nil
             chat.selectDraftRole(chat.roles.defaultRole)
@@ -355,6 +388,8 @@ final class PhoneChats: ObservableObject {
                                                 skill: chat.selectedSkill, group: chat.selectedGroup,
                                                 role: chat.roles.selected, title: title)
                 }
+            } else {
+                chat.updateFolder(nil)
             }
             if let selected {
                 history.removeAll { $0.id == selected.id }
@@ -374,7 +409,9 @@ final class PhoneChats: ObservableObject {
         let next = ChatSession(catalog: chat.catalog, skills: chat.skills, hub: chat.hub, engine: chat.engine,
                                defaults: defaults, store: store, studioAdapterDirectory: adapters, deferHistory: true)
         activeID = selected?.id ?? UUID()
+        defaults.set(activeID.uuidString, forKey: activeIdentityKey)
         title = selected?.title
+        next.bindFolder(to: activeID, defaults: defaults)
         chat = next
         await next.restoreHistory()
         if let draft = drafts.removeValue(forKey: activeID) {
@@ -406,6 +443,9 @@ final class PhoneChats: ObservableObject {
             return result.archiveError == nil && result.failures[location.folder.path] == nil
         }
         let removedIDs = Set(removed.map(\.id))
+        for id in removedIDs { forgetChat(id) }
+        if result.failures[files.current.path] == nil { forgetChat(activeID) }
+        if result.archiveError == nil && result.failures.isEmpty { artifactStateStore.removeChats(keeping: []) }
         history.removeAll { removedIDs.contains($0.id) }
         for id in removedIDs {
             folders[id] = nil
@@ -448,6 +488,7 @@ final class PhoneChats: ObservableObject {
         if clearCurrent { paths[activeID] = files.current }
         let failed = await Self.delete(paths)
         let removed = ids.subtracting(failed)
+        for id in removed { forgetChat(id) }
         history.removeAll { removed.contains($0.id) }
         for id in removed {
             folders[id] = nil

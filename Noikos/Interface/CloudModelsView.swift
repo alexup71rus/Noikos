@@ -5,6 +5,30 @@ import VisionKit
 struct CloudModelsView: View {
     private enum Status {
         case idle, loading, loaded, failed(String)
+
+        var label: String {
+            switch self {
+            case .idle: "Список моделей не проверен"
+            case .loading: "Проверка списка моделей…"
+            case .loaded: "Список моделей получен"
+            case .failed: "Список моделей недоступен"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .idle: "circle.dotted"
+            case .loading: "arrow.clockwise"
+            case .loaded: "list.bullet"
+            case .failed: "exclamationmark.circle"
+            }
+        }
+    }
+
+    private struct Discovery {
+        let base: String
+        let token: UUID
+        var status: Status
     }
 
     private struct RefreshRequest: Equatable {
@@ -47,7 +71,7 @@ struct CloudModelsView: View {
     let onPick: () -> Void
     @State private var browsingID: UUID?
     @State private var query = ""
-    @State private var status = Status.idle
+    @State private var discoveries: [UUID: Discovery] = [:]
     @State private var attempts = 0
     @State private var editor: Editor?
     @State private var removing: SavedProvider?
@@ -93,6 +117,7 @@ struct CloudModelsView: View {
         .task(id: request) { await refresh(request) }
         .sheet(item: $editor) { editor in
             CloudProviderSettings(catalog: catalog, provider: editor.provider, connectsDesktop: editor.connectsDesktop) { id in
+                discoveries.removeValue(forKey: id)
                 browse(id)
                 attempts += 1
             }
@@ -118,23 +143,35 @@ struct CloudModelsView: View {
                 searching = false
                 editor = .desktop
             } label: {
-                Label("Подключить Mac", systemImage: "desktopcomputer")
+                Label("Использовать модель Mac", systemImage: "desktopcomputer")
             }
             .accessibilityIdentifier("connectDesktopProvider")
         }
     }
 
     private func providerRow(_ provider: SavedProvider, selected: Bool) -> some View {
-        HStack(spacing: 12) {
+        let discovery = status(for: provider)
+        let needsKey = selected && request?.canDiscover == false
+        let usedInChat = catalog.isRemote && catalog.activeProviderID == provider.id
+        return HStack(spacing: 12) {
             Button { browse(provider.id) } label: {
                 HStack(spacing: 12) {
                     Image(systemName: CloudDiscovery.isOpenAI(provider.profile.base) ? "cloud" : "server.rack")
                         .foregroundStyle(.tint)
                         .accessibilityHidden(true)
-                    Text(provider.name)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(provider.name)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Label(needsKey ? "Нужен ключ OpenAI" : discovery.label,
+                              systemImage: needsKey ? "key" : discovery.icon)
+                            .font(.caption).foregroundStyle(.secondary)
+                        if usedInChat {
+                            Text("Модель выбрана для чата")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
                     ModelSelectionMark(selected: selected)
                 }
@@ -181,10 +218,7 @@ struct CloudModelsView: View {
     }
 
     private func browse(_ id: UUID) {
-        if provider?.id != id {
-            query = ""
-            status = .idle
-        }
+        if provider?.id != id { query = "" }
         searching = false
         browsingID = id
     }
@@ -193,11 +227,9 @@ struct CloudModelsView: View {
         do {
             let removingBrowsedProvider = provider?.id == id
             try catalog.removeProvider(id)
+            discoveries.removeValue(forKey: id)
             if browsingID == id { browsingID = nil }
-            if removingBrowsedProvider {
-                query = ""
-                status = .idle
-            }
+            if removingBrowsedProvider { query = "" }
         } catch {
             catalog.error = error.localizedDescription
         }
@@ -237,8 +269,14 @@ struct CloudModelsView: View {
         }
     }
 
+    private func status(for provider: SavedProvider) -> Status {
+        guard let discovery = discoveries[provider.id], discovery.base == provider.profile.base else { return .idle }
+        return discovery.status
+    }
+
     private var isLoading: Bool {
-        if case .loading = status { return true }
+        guard let provider else { return false }
+        if case .loading = status(for: provider) { return true }
         return false
     }
 
@@ -252,7 +290,7 @@ struct CloudModelsView: View {
             Section("Модели") {
                 if let visibleSaved { modelRow(visibleSaved, providerID: provider.id) }
                 ForEach(visible, id: \.model) { profile in modelRow(profile, providerID: provider.id) }
-                switch status {
+                switch status(for: provider) {
                 case .idle, .loading:
                     if visibleSaved == nil && visible.isEmpty && isLoading {
                         Text("Загружаем модели…").foregroundStyle(.secondary)
@@ -305,18 +343,23 @@ struct CloudModelsView: View {
     }
 
     private func refresh(_ request: RefreshRequest?) async {
-        guard let request, request.canDiscover else {
-            status = .idle
-            return
+        guard let request, request.canDiscover else { return }
+        let token = UUID()
+        discoveries[request.id] = Discovery(base: request.base, token: token, status: .loading)
+        defer {
+            if let discovery = discoveries[request.id], discovery.token == token, case .loading = discovery.status {
+                discoveries.removeValue(forKey: request.id)
+            }
         }
-        status = .loading
         do {
             try await catalog.refreshCloudModels(for: request.id)
-            guard !Task.isCancelled, self.request == request else { return }
-            status = .loaded
+            guard !Task.isCancelled, self.request == request, discoveries[request.id]?.token == token else { return }
+            discoveries[request.id]?.status = .loaded
+        } catch is CancellationError {
+            return
         } catch {
-            guard !Task.isCancelled, self.request == request else { return }
-            status = .failed(error.localizedDescription)
+            guard !Task.isCancelled, self.request == request, discoveries[request.id]?.token == token else { return }
+            discoveries[request.id]?.status = .failed(error.localizedDescription)
         }
     }
 }
@@ -435,7 +478,7 @@ private struct CloudProviderSettings: View {
                     }
                 }
             }
-            .navigationTitle(provider == nil ? (connectsDesktop ? "Подключить Mac" : "Новый провайдер") : "Настройки провайдера")
+            .navigationTitle(provider == nil ? (connectsDesktop ? "Использовать модель Mac" : "Новый провайдер") : "Настройки провайдера")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -459,13 +502,13 @@ private struct CloudProviderSettings: View {
                     .ignoresSafeArea(edges: .bottom)
                     .safeAreaInset(edge: .top, spacing: 0) {
                         Text(unrecognizedCode
-                             ? "Этот QR-код не содержит подключения. Наведите камеру на код из «Локального сервера»."
-                             : "Наведите камеру на QR-код из настроек локального сервера Noikos Desktop.")
+                             ? "Этот QR-код не подключает модель. На Mac откройте «Локальный сервер» и покажите «QR для модели Mac»."
+                             : "Наведите камеру на «QR для модели Mac» в настройках локального сервера Noikos Desktop.")
                             .font(.subheadline)
                             .frame(maxWidth: .infinity).padding()
                             .background(.regularMaterial)
                     }
-                    .navigationTitle("QR-код с Mac")
+                    .navigationTitle("Код модели Mac")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -506,7 +549,7 @@ private struct CloudProviderSettings: View {
         Section {
             if DataScannerViewController.isSupported {
                 Button(action: scan) {
-                    Label("Сканировать QR-код", systemImage: "qrcode.viewfinder")
+                    Label("Сканировать код модели Mac", systemImage: "qrcode.viewfinder")
                 }
                 .disabled(cameraRequest != nil)
                 .accessibilityIdentifier("scanCloudProvider")
@@ -519,7 +562,7 @@ private struct CloudProviderSettings: View {
         } header: {
             Text("Noikos Desktop")
         } footer: {
-            Text("На Mac откройте «Настройки» → «Локальный сервер». Выберите локальную сеть, запустите сервер и нажмите «Показать QR-код» или «Скопировать подключение».")
+            Text("На Mac откройте «Настройки» → «Локальный сервер», включите доступ по локальной сети и запустите сервер. Затем нажмите «QR для модели Mac» или «Скопировать подключение».")
         }
     }
 
@@ -542,7 +585,8 @@ private struct CloudProviderSettings: View {
                     .accessibilityIdentifier("cloudProviderBase")
             }
             SecureField("API-ключ", text: $newKey,
-                        prompt: Text(retainsKey && !removeKey ? "•••••••• (сохранён)" : "API-ключ"))
+                        prompt: Text(retainsKey && !removeKey ? "•••••••• (сохранён)" :
+                            isOpenAI ? "API-ключ" : "Если требует сервер"))
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .disabled(removeKey)
                 .accessibilityIdentifier("cloudProviderKey")

@@ -64,12 +64,19 @@ struct QRCard: View {
     private enum ContactField { case phone, email }
 
     private let photo: Attachment?
-    @State private var mode: QRSeed.Kind
-    @State private var fields: [QRSeed.Kind: String]
+    @StateObject private var editing: QRCardEditingState
+    private var mode: QRSeed.Kind {
+        get { editing.mode }
+        nonmutating set { editing.mode = newValue }
+    }
+    private var fields: [QRSeed.Kind: String] {
+        get { editing.fields }
+        nonmutating set { editing.fields = newValue }
+    }
     @State private var password = ""
-    @State private var open = false
-    @State private var phone = ""
-    @State private var email = ""
+    private var open: Bool { editing.open }
+    private var phone: String { editing.phone }
+    private var email: String { editing.email }
     @State private var showsPhone = false
     @State private var showsEmail = false
     @FocusState private var contactFocus: ContactField?
@@ -82,10 +89,9 @@ struct QRCard: View {
     @State private var reading = false
     @Environment(\.colorScheme) private var scheme
 
-    init(seed: QRSeed, photo: Attachment?) {
+    init(seed: QRSeed, photo: Attachment?, stateKey: ArtifactStateStore.Key? = nil, stateStore: ArtifactStateStore = .shared) {
         self.photo = photo
-        _mode = State(initialValue: seed.kind)
-        _fields = State(initialValue: [seed.kind: seed.value])
+        _editing = StateObject(wrappedValue: QRCardEditingState(seed: seed, mode: seed.kind, key: stateKey, store: stateStore))
     }
 
     private var payload: String {
@@ -121,7 +127,7 @@ struct QRCard: View {
                 }
             }
             if mode != .scan {
-                Picker("Содержимое", selection: $mode) {
+                Picker("Содержимое", selection: $editing.mode) {
                     Text("Ссылка").tag(QRSeed.Kind.url)
                     Text("Текст").tag(QRSeed.Kind.text)
                     Text("Wi-Fi").tag(QRSeed.Kind.wifi)
@@ -184,7 +190,7 @@ struct QRCard: View {
                     TextField("Название сети", text: field(.wifi)).textInputAutocapitalization(.never)
                     HStack {
                         if !open { SecureField("Пароль", text: $password) }
-                        Toggle("Без пароля", isOn: $open).font(.caption).fixedSize()
+                        Toggle("Без пароля", isOn: $editing.open).font(.caption).fixedSize()
                     }
                 case .contact:
                     TextField("Имя", text: field(.contact))
@@ -218,12 +224,12 @@ struct QRCard: View {
         let phoneVisible = showsPhone || !phone.isEmpty
         let emailVisible = showsEmail || !email.isEmpty
         if phoneVisible {
-            TextField("Телефон", text: $phone)
+            TextField("Телефон", text: $editing.phone)
                 .keyboardType(.phonePad).textContentType(.telephoneNumber)
                 .focused($contactFocus, equals: .phone)
         }
         if emailVisible {
-            TextField("Почта", text: $email)
+            TextField("Почта", text: $editing.email)
                 .keyboardType(.emailAddress).textContentType(.emailAddress).textInputAutocapitalization(.never)
                 .focused($contactFocus, equals: .email)
         }

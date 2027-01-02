@@ -150,7 +150,7 @@ struct ConversationsView: View {
     private var searchField: some View {
         HStack(spacing: 9) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Поиск по чатам", text: $query)
+            TextField("Поиск по названию", text: $query)
                 .focused($searching).autocorrectionDisabled().submitLabel(.search)
                 .onSubmit { searching = false }
             if !query.isEmpty {

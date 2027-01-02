@@ -9,12 +9,14 @@ struct ArtifactView: View {
     let toggleExpansion: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.artifactPageStore) private var sharedPages
+    @Environment(\.artifactStateScope) private var stateScope
+    @Environment(\.artifactStateStore) private var stateStore
     @State private var localPages = ArtifactPageStore()
     @State private var unavailable = false
 
     var body: some View {
         if let seed = artifact.qr {
-            QRCard(seed: seed, photo: photo)
+            QRCard(seed: seed, photo: photo, stateKey: stateScope?.key(for: artifact.id), stateStore: stateStore)
                 .clipShape(.rect(cornerRadius: 22))
         } else {
             VStack(spacing: 0) {
@@ -40,7 +42,7 @@ struct ArtifactView: View {
                     if unavailable {
                         ContentUnavailableView("Карточка недоступна", systemImage: "doc.text")
                     } else {
-                        LocalArtifactPage(artifact: artifact, store: sharedPages ?? localPages,
+                        LocalArtifactPage(artifact: artifact, store: sharedPages ?? localPages, scope: stateScope, stateStore: stateStore,
                                           colorScheme: colorScheme, scrolls: expanded) {
                             unavailable = true
                             if expanded { toggleExpansion?() }
@@ -77,39 +79,17 @@ extension EnvironmentValues {
 
 @MainActor
 final class ArtifactPageStore {
-    fileprivate nonisolated static let inputLimit = 16_000
-
-    private struct SavedActions {
-        var actions: [[String: Any]] = []
-        var bytes = 0
-
-        mutating func record(_ action: [String: Any]) {
-            let input = action["type"] as? String == "input"
-            let limit = input ? ArtifactPageStore.inputLimit : 2_048
-            // Allow serialized chart and diagram input up to the field limit, including JSON escaping.
-            guard let value = action["value"] as? String, value.utf16.count <= limit,
-                  let data = try? JSONSerialization.data(withJSONObject: action),
-                  data.count <= (input ? 98_304 : 8_192) else { return }
-            if input, let previous = actions.last,
-               previous["type"] as? String == "input", previous["path"] as? [Int] == action["path"] as? [Int],
-               let old = try? JSONSerialization.data(withJSONObject: previous) {
-                guard bytes - old.count + data.count <= 131_072 else { return }
-                actions[actions.count - 1] = action
-                bytes += data.count - old.count
-            } else if actions.count < 512, bytes + data.count <= 131_072 {
-                actions.append(action)
-                bytes += data.count
-            }
-        }
-    }
-
     private let limit: Int
+    private let stateStore: ArtifactStateStore
     private var pages: [UUID: ArtifactPage] = [:]
     private var recent: [UUID] = []
-    private var saved: [UUID: SavedActions] = [:]
-    private var savedOrder: [UUID] = []
+    private var transientState: [UUID: String] = [:]
+    private var transientOrder: [UUID] = []
 
-    init(limit: Int = 4) { self.limit = max(1, limit) }
+    init(limit: Int = 4, stateStore: ArtifactStateStore = .shared) {
+        self.limit = max(1, limit)
+        self.stateStore = stateStore
+    }
 
     var activeCount: Int { pages.count }
 
@@ -120,23 +100,37 @@ final class ArtifactPageStore {
         recent.removeAll { pages[$0] == nil }
     }
 
-    func page(for artifact: Artifact, onError: @escaping () -> Void = {}) -> WKWebView {
+    func page(for artifact: Artifact, scope: ArtifactStateScope? = nil, disk: ArtifactStateStore? = nil,
+              onError: @escaping () -> Void = {}) -> WKWebView {
         let id = artifact.id
         recent.removeAll { $0 == id }
-        if let page = pages[id] {
+        if let page = pages[id], page.scope == scope {
             recent.append(id)
             page.onError = onError
             return page.view
         }
+        pages.removeValue(forKey: id)?.close()
         if pages.count == limit {
             let victim = recent.first { pages[$0]?.view.superview == nil } ?? recent[0]
             recent.removeAll { $0 == victim }
             pages.removeValue(forKey: victim)?.close()
         }
         let token = UUID()
-        let page = ArtifactPage(artifact: artifact, token: token, actions: saved[id]?.actions ?? [], onError: onError) { [weak self] action in
+        let stateStore = disk ?? stateStore
+        let html = artifact.presentationHTML
+        let revision = ArtifactStateAdapters.revision(of: html, in: scope)
+        let key = scope?.key(for: id)
+        let snapshot = key.map { stateStore.read($0, revision: revision) } ?? transientState[id]
+        let page = ArtifactPage(html: html, scope: scope, token: token, snapshot: snapshot, onError: onError) { [weak self] snapshot in
             guard let self, pages[id]?.token == token else { return }
-            record(action, for: id)
+            if let key {
+                stateStore.save(snapshot, for: key, revision: revision)
+            } else {
+                transientState[id] = snapshot
+                transientOrder.removeAll { $0 == id }
+                transientOrder.append(id)
+                if transientOrder.count > 16 { transientState.removeValue(forKey: transientOrder.removeFirst()) }
+            }
         }
         pages[id] = page
         recent.append(id)
@@ -147,22 +141,16 @@ final class ArtifactPageStore {
         for page in pages.values { page.close() }
         pages.removeAll()
         recent.removeAll()
-        saved.removeAll()
-        savedOrder.removeAll()
-    }
-
-    private func record(_ action: [String: Any], for id: UUID) {
-        guard pages[id] != nil else { return }
-        saved[id, default: SavedActions()].record(action)
-        savedOrder.removeAll { $0 == id }
-        savedOrder.append(id)
-        if savedOrder.count > 64 { saved.removeValue(forKey: savedOrder.removeFirst()) }
+        transientState.removeAll()
+        transientOrder.removeAll()
     }
 }
 
 private struct LocalArtifactPage: UIViewRepresentable {
     let artifact: Artifact
     let store: ArtifactPageStore
+    let scope: ArtifactStateScope?
+    let stateStore: ArtifactStateStore
     let colorScheme: ColorScheme
     let scrolls: Bool
     let onError: () -> Void
@@ -170,7 +158,7 @@ private struct LocalArtifactPage: UIViewRepresentable {
     func makeUIView(context: Context) -> ArtifactPageHost { ArtifactPageHost() }
 
     func updateUIView(_ host: ArtifactPageHost, context: Context) {
-        host.update(artifact, store: store, style: colorScheme == .dark ? .dark : .light, scrolls: scrolls, onError: onError)
+        host.update(artifact, store: store, scope: scope, stateStore: stateStore, style: colorScheme == .dark ? .dark : .light, scrolls: scrolls, onError: onError)
     }
 
     static func dismantleUIView(_ host: ArtifactPageHost, coordinator: ()) { host.disconnect() }
@@ -179,6 +167,7 @@ private struct LocalArtifactPage: UIViewRepresentable {
 @MainActor
 private final class ArtifactPageHost: UIView {
     private var id: UUID?
+    private var scope: ArtifactStateScope?
     private weak var store: ArtifactPageStore?
     private weak var page: WKWebView?
     private var connect: (() -> Void)?
@@ -196,18 +185,20 @@ private final class ArtifactPageHost: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ artifact: Artifact, store: ArtifactPageStore, style: UIUserInterfaceStyle,
+    func update(_ artifact: Artifact, store: ArtifactPageStore, scope: ArtifactStateScope?,
+                stateStore: ArtifactStateStore, style: UIUserInterfaceStyle,
                 scrolls: Bool, onError: @escaping () -> Void) {
-        let changed = id != artifact.id || self.store !== store
+        let changed = id != artifact.id || self.store !== store || self.scope != scope
         if changed { disconnect() }
         id = artifact.id
         self.store = store
+        self.scope = scope
         self.style = style
         self.scrolls = scrolls
         self.onError = onError
         connect = { [weak self, weak store] in
             guard let self, let store else { return }
-            let webView = store.page(for: artifact) { [weak self] in
+            let webView = store.page(for: artifact, scope: scope, disk: stateStore) { [weak self] in
                 if self?.id == artifact.id { self?.onError?() }
             }
             if let former = webView.superview as? ArtifactPageHost, former !== self {
@@ -258,18 +249,6 @@ private final class ArtifactPageHost: UIView {
 }
 
 @MainActor
-private final class ArtifactActionReceiver: NSObject, WKScriptMessageHandler {
-    let save: ([String: Any]) -> Void
-
-    init(_ save: @escaping ([String: Any]) -> Void) { self.save = save }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, let action = message.body as? [String: Any] else { return }
-        save(action)
-    }
-}
-
-@MainActor
 private final class ArtifactDiagramPinch: UIPinchGestureRecognizer {
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
         // The enclosing chat can scroll normally with one finger. Once both
@@ -290,16 +269,17 @@ private final class ArtifactDiagramPinch: UIPinchGestureRecognizer {
 private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecognizerDelegate {
     let view: WKWebView
     let token: UUID
+    let scope: ArtifactStateScope?
     var onError: () -> Void
     private var authorizedLoad: WKNavigation?
     private var expectsDocument = false
     private var loading: Task<Void, Never>?
-    private var actions: [[String: Any]]
+    private let snapshot: String?
+    private let state: ArtifactWebState
     private var diagramPinch: UIPinchGestureRecognizer?
     private var pendingZoom: (factor: CGFloat, anchor: CGPoint)?
     private var zoomTask: Task<Void, Never>?
     private static let diagramMarker = #"<meta name="noikos-diagram" content="1">"#
-    private static let stateWorld = WKContentWorld.world(name: "NoikosArtifactState")
 
     private static let resourceRule = """
     [
@@ -316,11 +296,14 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
         return list
     }
 
-    init(artifact: Artifact, token: UUID, actions: [[String: Any]], onError: @escaping () -> Void, save: @escaping ([String: Any]) -> Void) {
+    init(html source: String, scope: ArtifactStateScope?, token: UUID, snapshot: String?,
+         onError: @escaping () -> Void, save: @escaping (String) -> Void) {
         self.token = token
+        self.scope = scope
         self.onError = onError
-        self.actions = actions
-        let html = artifact.presentationHTML
+        self.snapshot = snapshot
+        state = ArtifactWebState(save: save)
+        let html = ArtifactStateAdapters.prepare(source)
         let isDiagram = html.contains(Self.diagramMarker)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -341,23 +324,7 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
         config.userContentController.addUserScript(WKUserScript(
             source: disablePeerConnections, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page
         ))
-        // Replay interactive cards from the same random starting state.
-        let seed = UInt32(artifact.id.uuidString.prefix(8), radix: 16) ?? 0
-        config.userContentController.addUserScript(WKUserScript(source: """
-            (() => {
-                let state = \(seed);
-                Math.random = () => {
-                    state = (state + 0x6D2B79F5) | 0;
-                    let value = Math.imul(state ^ state >>> 15, 1 | state);
-                    value ^= value + Math.imul(value ^ value >>> 7, 61 | value);
-                    return ((value ^ value >>> 14) >>> 0) / 4294967296;
-                };
-            })();
-            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
-        config.userContentController.add(ArtifactActionReceiver(save), contentWorld: Self.stateWorld, name: "actions")
-        config.userContentController.addUserScript(WKUserScript(
-            source: Self.actionScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.stateWorld
-        ))
+        state.install(in: config.userContentController)
 
         view = WKWebView(frame: .zero, configuration: config)
         super.init()
@@ -370,7 +337,8 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
         view.scrollView.keyboardDismissMode = .interactive
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.allowsLinkPreview = false
-        view.isUserInteractionEnabled = actions.isEmpty
+        view.isUserInteractionEnabled = false
+        if snapshot != nil { view.alpha = 0 }
         if isDiagram {
             let pinch = ArtifactDiagramPinch(target: self, action: #selector(diagramPinched(_:)))
             pinch.name = "NoikosDiagramPinch"
@@ -425,6 +393,7 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
             zoomTask = nil
             guard !Task.isCancelled else { return }
             if applied as? Bool == true {
+                if pendingZoom == nil { await ArtifactWebState.capture(in: view) }
                 sendPendingZoom()
             } else {
                 pendingZoom = nil
@@ -446,7 +415,7 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
         if let diagramPinch { view.removeGestureRecognizer(diagramPinch) }
         view.stopLoading()
         view.navigationDelegate = nil
-        view.configuration.userContentController.removeScriptMessageHandler(forName: "actions", contentWorld: Self.stateWorld)
+        ArtifactWebState.uninstall(from: view.configuration.userContentController)
         if let host = view.superview as? ArtifactPageHost { host.detach(view) }
     }
 
@@ -459,14 +428,12 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigation === authorizedLoad else { return }
-        guard !actions.isEmpty else { return }
-        let saved = actions
-        actions.removeAll()
         loading = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
-            _ = try? await view.callAsyncJavaScript("globalThis.restoreCardActions(actions)", arguments: ["actions": saved],
-                                                    in: nil, contentWorld: Self.stateWorld)
-            if !Task.isCancelled { view.isUserInteractionEnabled = true }
+            await state.restore(snapshot, in: view)
+            guard !Task.isCancelled else { return }
+            view.alpha = 1
+            view.isUserInteractionEnabled = true
         }
     }
 
@@ -480,59 +447,4 @@ private final class ArtifactPage: NSObject, WKNavigationDelegate, UIGestureRecog
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onError() }
 
-    private static let actionScript = """
-    (() => {
-        function path(element) {
-            const result = [];
-            while (element && element !== document.body && result.length < 48) {
-                const parent = element.parentElement;
-                if (!parent) return null;
-                result.unshift(Array.prototype.indexOf.call(parent.children, element));
-                element = parent;
-            }
-            return element === document.body ? result : null;
-        }
-        for (const type of ['click', 'input', 'change', 'keydown']) {
-            document.addEventListener(type, event => {
-                if (!event.isTrusted || !(event.target instanceof Element)) return;
-                const target = event.target;
-                if (target.matches('input[type=password],input[type=file]')) return;
-                const control = type === 'click' ? target.closest('label')?.control : null;
-                if (control && target !== control && !target.closest('button,a')) return;
-                if (type === 'input' || type === 'change') {
-                    if (!target.matches('input:not([type=file]):not([type=checkbox]):not([type=radio]),select,textarea')
-                        || (type === 'change') !== target.matches('select')) return;
-                }
-                if (type === 'keydown' && !['Enter', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-                const route = path(target);
-                if (!route) return;
-                const record = value => {
-                    if (value.length > (type === 'input' ? \(ArtifactPageStore.inputLimit) : 2048)) return;
-                    window.webkit.messageHandlers.actions.postMessage({type, path: route, value, key: event.key || ''});
-                };
-                // Capture paths before a click can replace the DOM. A draw button
-                // additionally supplies its outcome after its click handler runs.
-                if (type === 'click' && target.hasAttribute('data-card-result')) {
-                    target.addEventListener('click', () => record(target.dataset.cardResult || ''), {once: true});
-                } else record(type === 'input' || type === 'change' ? target.value : '');
-            }, true);
-        }
-        globalThis.restoreCardActions = actions => {
-            for (const action of actions) {
-                const target = action.path.reduce((element, index) => element?.children[index], document.body);
-                if (!target) continue;
-                if (action.type === 'click') {
-                    if (action.value) target.dataset.cardReplay = action.value;
-                    target.click?.();
-                    if (action.value) delete target.dataset.cardReplay;
-                }
-                else if (action.type === 'keydown') target.dispatchEvent(new KeyboardEvent('keydown', {bubbles: true, key: action.key}));
-                else {
-                    target.value = action.value;
-                    target.dispatchEvent(new Event(action.type, {bubbles: true}));
-                }
-            }
-        };
-    })();
-    """
 }

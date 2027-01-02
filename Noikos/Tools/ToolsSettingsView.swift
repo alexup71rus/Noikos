@@ -63,7 +63,7 @@ struct ToolsSettingsView: View {
                 }
             }
         }
-        .navigationTitle("Инструменты")
+        .navigationTitle("Серверы MCP")
         .navigationBarTitleDisplayMode(.inline)
         .tint(.indigo)
         .confirmationDialog("Разрешить подключение?", isPresented: Binding(

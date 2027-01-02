@@ -1,6 +1,8 @@
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum ReadOnlyLibrary {
     private static let textExtensions: Set<String> = [
@@ -17,10 +19,13 @@ enum ReadOnlyLibrary {
     private static let textLimit = 2_000_000
     private static let documentLimit = 32_000_000
 
+    typealias ExtractedText = (contents: String, omittedPDFPages: Int, truncated: Bool)
+
     struct Result: Sendable {
         let json: String
         var openedSources: Set<String> = []
         var unavailableSources: Set<String> = []
+        var photo: FileEvidence?
     }
 
     final class PDFCache: @unchecked Sendable {
@@ -45,19 +50,23 @@ enum ReadOnlyLibrary {
         }
 
         private let lock = NSLock()
-        private let extract: @Sendable (URL) throws -> String
-        private var entry: (revision: Revision, contents: String)?
+        private let extract: @Sendable (URL) throws -> ExtractedText
+        private var entry: (revision: Revision, text: ExtractedText)?
         private var generation = 0
 
-        init(extract: @escaping @Sendable (URL) throws -> String = { try Attachment.read($0).text }) {
-            self.extract = extract
+        init() {
+            extract = { try Attachment.libraryText($0, recognizeScannedPDF: true) }
+        }
+
+        init(extract: @escaping @Sendable (URL) throws -> String) {
+            self.extract = { (try extract($0), 0, false) }
         }
 
         // Called with active security-scoped access inside NSFileCoordinator.
-        func read(_ url: URL) throws -> String {
+        func read(_ url: URL) throws -> ExtractedText {
             let revision = Revision(url)
-            let (cached, ticket) = lock.withLock { () -> (String?, Int) in
-                if let entry, entry.revision == revision { return (entry.contents, generation) }
+            let (cached, ticket) = lock.withLock { () -> (ExtractedText?, Int) in
+                if let entry, entry.revision == revision { return (entry.text, generation) }
                 entry = nil
                 return (nil, generation)
             }
@@ -66,7 +75,7 @@ enum ReadOnlyLibrary {
             try Task.checkCancellation()
             // Hold only the most recent PDF's decoded text. Search results and
             // downloaded or rendered pages never enter the cache.
-            if let revision, revision == Revision(url), contents.utf8.count <= 400_000 {
+            if let revision, revision == Revision(url), contents.contents.utf8.count <= 400_000 {
                 lock.withLock {
                     if generation == ticket { entry = (revision, contents) }
                 }
@@ -95,7 +104,7 @@ enum ReadOnlyLibrary {
         let canonicalPath: [String]
     }
 
-    private struct Target {
+    struct Target: Sendable {
         let source: DocumentSource
         let components: [String]
 
@@ -135,8 +144,8 @@ enum ReadOnlyLibrary {
         guard info.isSymbolicLink != true, matches(kind, info: info) else {
             throw NoikosError("Выберите папку или обычный файл в приложении «Файлы».")
         }
-        guard kind != .file || canRead(url) else {
-            throw NoikosError("Выберите текстовый файл, PDF или XLSX.")
+        guard kind != .file || canRead(url) || canPreviewPhoto(url) else {
+            throw NoikosError("Выберите текстовый файл, PDF, XLSX или изображение.")
         }
         let data = try url.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
         let name = url.lastPathComponent.isEmpty ? "Выбранная папка" : url.lastPathComponent
@@ -162,9 +171,173 @@ enum ReadOnlyLibrary {
         return failed
     }
 
+    static func withFolder<T>(_ source: DocumentSource, localURL: URL, body: (URL) throws -> T) throws -> T {
+        guard source.enabled, source.kind == .folder else { throw NoikosError("Выберите доступную папку.") }
+        return try withSource(source, localURL: localURL) { try body($0.original) }
+    }
+
+    #if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+    static func indexDatabase(for localURL: URL) -> URL {
+        // iOS moves the sandbox during updates. A hash of its absolute path
+        // would create a new copy of the user's document index on every install.
+        let key = canonical(localURL) == canonical(defaultURL) ? "Library" :
+            SHA256.hash(data: Data(canonical(localURL).path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return URL.cachesDirectory.appendingPathComponent("DocumentIndex", isDirectory: true)
+            .appendingPathComponent(key + ".sqlite3")
+    }
+
+    static func indexTargets(path: String, sources: [DocumentSource]) throws -> [Target] {
+        try resolveTarget(path, sources: sources).map { [$0] }
+            ?? sources.map { Target(source: $0, components: []) }
+    }
+
+    struct IndexFile: Sendable {
+        let target: Target
+        let relativePath: String
+        let revision: String
+    }
+
+    struct IndexScan: Sendable {
+        var files: [IndexFile] = []
+        var cloud = 0
+        var unreadable = 0
+        var unsupported = 0
+    }
+
+    struct IndexExtraction: Sendable {
+        let text: String
+        let skippedScans: Int
+        let truncated: Bool
+    }
+
+    static func indexFiles(_ target: Target, localURL: URL) throws -> IndexScan {
+        try withSource(target.source, localURL: localURL) { root in
+            let url = try selection(root, target: target)
+            let kind: DocumentSource.Kind = try url.resourceValues(forKeys: itemKeys).isDirectory == true ? .folder : .file
+            let scope = SHA256.hash(data: Data(root.canonicalPath.joined(separator: "/").utf8) + (target.source.bookmark ?? Data()))
+                .map { String(format: "%02x", $0) }.joined()
+            var scan = IndexScan()
+            try visitIndex(url, kind: kind, root: root, target: target, scope: scope, scan: &scan, isTop: true)
+            return scan
+        }
+    }
+
+    private static func visitIndex(_ url: URL, kind: DocumentSource.Kind, root: Root, target: Target, scope: String,
+                                   scan: inout IndexScan, isTop: Bool = false) throws {
+        try Task.checkCancellation()
+        if kind == .folder {
+            do {
+                let directory = try children(url, root: root, target: target)
+                scan.unreadable += directory.unreadable
+                for entry in directory.entries {
+                    try visitIndex(entry.url, kind: entry.kind, root: root, target: target.child(entry.name),
+                                   scope: scope, scan: &scan)
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                if isTop { throw error }
+                scan.unreadable += 1
+            }
+            return
+        }
+        guard validComponent(url.lastPathComponent) else { return }
+        let image = !canRead(url)
+        guard !image || canPreviewPhoto(url) else { scan.unsupported += 1; return }
+        do {
+            let metadata = try url.resourceValues(forKeys: fileKeys)
+            guard try canSearchLocally(url, info: metadata) else { scan.cloud += 1; return }
+            let textSizes = 0...(documentExtensions.contains(url.pathExtension.lowercased()) ? documentLimit : textLimit)
+            let relative = target.components.isEmpty ? url.lastPathComponent : target.components.joined(separator: "/")
+            guard (image ? photoSizes : textSizes).contains(metadata.fileSize ?? 0), relative.utf8.count <= 4_096,
+                  let stat = indexFileRevision(url) else { scan.unreadable += 1; return }
+            scan.files.append(IndexFile(target: target, relativePath: relative, revision: "v2:\(scope):\(stat)"))
+        } catch { scan.unreadable += 1 }
+    }
+
+    static func extractForIndex(_ file: IndexFile, localURL: URL) throws -> IndexExtraction {
+        try withIndexFile(file, localURL: localURL) { url, root in
+            // The name and folder are indexed separately. Don't read the image
+            // or invent a description during a background scan.
+            if !canRead(url) { return IndexExtraction(text: "", skippedScans: 0, truncated: false) }
+            let extraction = try autoreleasepool { try text(url, root: root, target: file.target, isSearch: true) }
+            try Task.checkCancellation()
+            guard let revision = indexFileRevision(url), file.revision.hasSuffix(":" + revision) else {
+                throw NoikosError("Файл изменился во время чтения.")
+            }
+            let maximum = 2 * 1_024 * 1_024
+            let utf8 = extraction.contents.utf8
+            let truncated = utf8.count > maximum
+            var end = utf8.endIndex
+            if truncated {
+                end = utf8.index(utf8.startIndex, offsetBy: maximum)
+                while utf8[end] & 0b1100_0000 == 0b1000_0000 { utf8.formIndex(before: &end) }
+            }
+            let content = String(decoding: utf8[..<end], as: UTF8.self)
+            let searchable = content.replacingOccurrences(of: "\0", with: " ")
+            return IndexExtraction(text: searchable, skippedScans: extraction.omittedPDFPages, truncated: truncated || extraction.truncated)
+        }
+    }
+
+    static func indexFileIsCurrent(_ file: IndexFile, localURL: URL) throws -> Bool {
+        do { return try withIndexFile(file, localURL: localURL) { _, _ in true } }
+        catch is CancellationError { throw CancellationError() }
+        catch { return false }
+    }
+
+    private static func withIndexFile<T>(_ file: IndexFile, localURL: URL, body: (URL, Root) throws -> T) throws -> T {
+        try withSource(file.target.source, localURL: localURL) { root in
+            let url = try selection(root, target: file.target)
+            let metadata = try url.resourceValues(forKeys: fileKeys)
+            let scope = SHA256.hash(data: Data(root.canonicalPath.joined(separator: "/").utf8) + (file.target.source.bookmark ?? Data()))
+                .map { String(format: "%02x", $0) }.joined()
+            guard try canSearchLocally(url, info: metadata), let stat = indexFileRevision(url),
+                  file.revision == "v2:\(scope):\(stat)" else {
+                throw NoikosError("Файл изменился или больше недоступен.")
+            }
+            return try body(url, root)
+        }
+    }
+
+    private static func indexFileRevision(_ url: URL) -> String? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        let revision = "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+        return url.pathExtension.lowercased() == "xlsx" ? Attachment.workbookTextRevision + ":" + revision : revision
+    }
+    #endif
+
+
+    private static func readingOffset(_ contents: String, offset: Int, aroundLine: Int?, anchor: String) -> Int {
+        guard offset == 0, let aroundLine, aroundLine > 0 else { return min(contents.count, offset) }
+        var line = 1
+        var starts = [contents.startIndex]
+        var lineEnd = contents.endIndex
+        for index in contents.indices {
+            let character = contents[index]
+            guard character == "\n" || character == "\r" || character == "\r\n" else { continue }
+            if line == aroundLine {
+                lineEnd = index
+                break
+            }
+            line += 1
+            let next = contents.index(after: index)
+            if next != contents.endIndex { starts.append(next) }
+            if starts.count > 3 { starts.removeFirst() }
+        }
+        let target = starts.last ?? contents.startIndex
+        let targetOffset = contents.distance(from: contents.startIndex, to: target)
+        let contextOffset = contents.distance(from: contents.startIndex, to: starts[0])
+        let first = max(contextOffset, targetOffset - 240)
+        let needle = anchor.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "…")))
+        guard needle.count <= 360, let firstLine = needle.split(whereSeparator: \.isNewline).first,
+              let match = contents.range(of: firstLine, range: target..<lineEnd) else { return first }
+        return max(first, contents.distance(from: contents.startIndex, to: match.lowerBound) - 170)
+    }
+
     static func execute(name: String, path: String, query: String, offset: Int, cursor: String,
                         sources: [DocumentSource], localURL: URL, resultBytes: Int = 16_384,
-                        pdfCache: PDFCache? = nil) throws -> Result {
+                        pdfCache: PDFCache? = nil, aroundLine: Int? = nil) throws -> Result {
         try Task.checkCancellation()
         guard offset >= 0 else { throw NoikosError("offset должен быть неотрицательным.") }
         guard name == "library_list" || name == "library_read" || name == "library_search" else {
@@ -184,30 +357,154 @@ enum ReadOnlyLibrary {
         var completed = false
         defer { if name == "library_read" && !completed { pdfCache?.invalidate() } }
         do {
-            let json = try withSource(target.source, localURL: localURL) { root in
+            let result = try withSource(target.source, localURL: localURL) { root -> Result in
                 let url = try selection(root, target: target)
                 if name == "library_read" {
-                    let contents = try text(url, root: root, target: target, isSearch: false, pdfCache: pdfCache).contents
-                    let start = min(contents.count, offset)
-                    return try LibraryResult.readPage(contents.dropFirst(start), path: target.path, source: target.source.name,
-                                                      offset: start, resultBytes: resultBytes, question: query)
+                    if canPreviewPhoto(url) { return try photoResult(url, root: root, target: target) }
+                    let extraction = try text(url, root: root, target: target, isSearch: aroundLine != nil, pdfCache: pdfCache)
+                    let contents = extraction.contents
+                    let start = readingOffset(contents, offset: offset, aroundLine: aroundLine, anchor: query)
+                    let includesMetadata = aroundLine != nil || extraction.truncated || extraction.omittedPDFPages > 0
+                    let json = try LibraryResult.readPage(contents.dropFirst(start), path: target.path, source: target.source.name,
+                                                          offset: start, resultBytes: includesMetadata ? max(96, resultBytes) - 96 : resultBytes,
+                                                          question: aroundLine == nil ? query : "")
+                    guard includesMetadata, var result = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+                    else { return Result(json: json, openedSources: [target.source.id]) }
+                    if aroundLine != nil { result["offset"] = start }
+                    if extraction.truncated { result["document_truncated"] = true }
+                    if extraction.omittedPDFPages > 0 { result["skipped_pdf_scan_pages"] = extraction.omittedPDFPages }
+                    return try Result(json: toolJSON(result), openedSources: [target.source.id])
                 }
                 if try url.resourceValues(forKeys: itemKeys).isRegularFile == true {
                     let displayName = target.components.last ?? target.source.name
-                    return try listPage([target.item(name: displayName, kind: .file)], offset: offset, resultBytes: resultBytes)
+                    return try Result(json: listPage([target.item(name: displayName, kind: .file)], offset: offset, resultBytes: resultBytes), openedSources: [target.source.id])
                 }
                 let directory = try children(url, root: root, target: target)
                 let entries = directory.entries.map { target.child($0.name).item(name: $0.name, kind: $0.kind) }
-                return try listPage(entries, offset: offset, unreadable: directory.unreadable, resultBytes: resultBytes)
+                return try Result(json: listPage(entries, offset: offset, unreadable: directory.unreadable, resultBytes: resultBytes), openedSources: [target.source.id])
             }
             completed = true
-            return Result(json: json, openedSources: [target.source.id])
+            return result
         } catch let error as UnavailableSource { throw error }
         catch is CancellationError { throw CancellationError() }
         catch let error as NoikosError { throw error }
         catch {
             if target.components.isEmpty { throw target.unavailable }
             throw NoikosError("Не удалось открыть выбранный путь. Проверьте, что он доступен в приложении «Файлы».")
+        }
+    }
+
+    #if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+    static let photoHint = " Фото увидит только пользователь."
+    private static let photoFormats = Set(CGImageSourceCopyTypeIdentifiers() as? [String] ?? [])
+    #else
+    static let photoHint = ""
+    private static let photoFormats: Set<String> = []
+    #endif
+    // Reject files too short even for an image header without opening their contents.
+    private static let photoSizes = 8...32_000_000
+
+    static func isPhotoName(_ path: String, source: String) -> Bool {
+        canPreviewPhoto(URL(fileURLWithPath: path.contains("/") ? path : source))
+    }
+
+    private static func canPreviewPhoto(_ url: URL) -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension.lowercased()), type.conforms(to: .image) else { return false }
+        return !type.conforms(to: .svg) && photoFormats.contains(type.identifier)
+    }
+
+    private static func photoResult(_ url: URL, root: Root, target: Target) throws -> Result {
+        let version = try withPhotoFile(url, root: root, target: target) { _, version in version }
+        let text = "Изображение можно открыть в чате. Его содержимое модели недоступно."
+        let evidence = FileEvidence(source: target.source.name, path: target.path, line: nil, text: text,
+                                    read: true, photo: LibraryPhoto(version: version))
+        return Result(json: try toolJSON(["kind": "image", "text": text]),
+                      openedSources: [target.source.id], photo: evidence)
+    }
+
+    static func loadPhoto(for evidence: FileEvidence, source: DocumentSource, localURL: URL) async throws -> Data {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) {
+            try photoData(for: evidence, source: source, localURL: localURL)
+        }
+        let bytes = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        return bytes
+    }
+
+    static func photoData(for evidence: FileEvidence, source: DocumentSource, localURL: URL) throws -> Data {
+        guard source.enabled, let photo = evidence.photo,
+              let target = try resolveTarget(evidence.path, sources: [source]), target.path == evidence.path else {
+            throw NoikosError("Изображение больше недоступно.")
+        }
+        let bytes = try withSource(source, localURL: localURL) { root in
+            let url = try selection(root, target: target)
+            guard canPreviewPhoto(url) else { throw NoikosError("Не удалось открыть изображение.") }
+            return try withPhotoFile(url, root: root, target: target) { descriptor, version in
+                guard photo.version == version else { throw NoikosError("Изображение изменилось после просмотра.") }
+                let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+                var bytes = Data()
+                while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+                    try Task.checkCancellation()
+                    guard bytes.count + chunk.count <= photoSizes.upperBound else { throw photoUnavailable }
+                    bytes.append(chunk)
+                }
+                return bytes
+            }
+        }
+        try Task.checkCancellation()
+        // The gallery downsamples once at the size it needs. Re-encoding a
+        // full-size preview as PNG here doubles the work for every thumbnail.
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let identifier = CGImageSourceGetType(source), let format = UTType(identifier as String),
+              format.conforms(to: .image), !format.conforms(to: .svg) else { throw photoUnavailable }
+        return bytes
+    }
+
+    private static var photoUnavailable: NoikosError {
+        NoikosError("Не удалось открыть локальное изображение размером до 32 МБ.")
+    }
+
+    private static func withPhotoFile<T>(_ url: URL, root: Root, target: Target,
+                                         body: (Int32, Data) throws -> T) throws -> T {
+        try coordinated(url, options: [.withoutChanges, .immediatelyAvailableMetadataOnly]) { file in
+            try checkPhysicalPath(file, root: root, target: target)
+            guard try canSearchLocally(file, info: file.resourceValues(forKeys: fileKeys)) else { throw photoUnavailable }
+            // Pin the allowed root and traverse without following links, including
+            // when a parent is replaced after the path check.
+            let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+            var descriptor = open(root.original.path, flags | (target.components.isEmpty ? 0 : O_DIRECTORY))
+            guard descriptor >= 0 else { throw photoUnavailable }
+            defer { close(descriptor) }
+            for (index, component) in target.components.enumerated() {
+                let isDirectory = index < target.components.count - 1
+                let child = openat(descriptor, component, flags | (isDirectory ? O_DIRECTORY : 0))
+                guard child >= 0 else { throw photoUnavailable }
+                close(descriptor)
+                descriptor = child
+            }
+            // Container paths and ctime can change during an iOS update without
+            // changing the photo. Persist the scoped file identity, and also
+            // check the volume and metadata clock during each actual read.
+            func fileIdentity(_ info: stat) -> String {
+                "\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+            }
+            func stamp(_ info: stat) -> String {
+                "\(fileIdentity(info)):\(info.st_dev):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+            }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_flags & UInt32(UF_HIDDEN | SF_DATALESS) == 0,
+                  photoSizes.contains(Int(info.st_size)) else { throw photoUnavailable }
+            let original = stamp(info)
+            let identity = target.path + "\u{0000}" + fileIdentity(info)
+            let version = Data(SHA256.hash(data: Data(identity.utf8) + (target.source.bookmark ?? Data())))
+            let result = try body(descriptor, version)
+            guard fstat(descriptor, &info) == 0, stamp(info) == original,
+                  lstat(file.path, &info) == 0, stamp(info) == original else { throw photoUnavailable }
+            try checkPhysicalPath(file, root: root, target: target)
+            try Task.checkCancellation()
+            return result
         }
     }
 
@@ -351,14 +648,25 @@ enum ReadOnlyLibrary {
     }
 
     private static func text(_ url: URL, root: Root, target: Target, isSearch: Bool,
-                             pdfCache: PDFCache? = nil) throws -> (contents: String, omittedPDFPages: Int) {
+                             pdfCache: PDFCache? = nil) throws -> ExtractedText {
         guard canRead(url) else { throw NoikosError("Поддерживаются текстовые файлы, PDF и XLSX.") }
         let extensionType = url.pathExtension.lowercased()
         let isDocument = documentExtensions.contains(extensionType)
         let limit = isDocument ? documentLimit : textLimit
+        if isSearch {
+            let metadata = try url.resourceValues(forKeys: fileKeys)
+            guard try canSearchLocally(url, info: metadata) else {
+                throw NoikosError("Файл ещё не доступен офлайн.")
+            }
+        }
         return try coordinated(url, options: [.withoutChanges]) { file in
             try checkPhysicalPath(file, root: root, target: target)
             let info = try file.resourceValues(forKeys: fileKeys)
+            if isSearch {
+                guard try canSearchLocally(file, info: info) else {
+                    throw NoikosError("Файл ещё не доступен офлайн.")
+                }
+            }
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw NoikosError("Укажите обычный файл.")
             }
@@ -366,9 +674,8 @@ enum ReadOnlyLibrary {
                 throw NoikosError(isDocument ? "Файл больше 32 МБ." : "Текстовый файл больше 2 МБ.")
             }
             if isDocument {
-                if extensionType == "pdf", !isSearch, let pdfCache { return (try pdfCache.read(file), 0) }
-                let attachment = try Attachment.read(file, recognizeScannedPDF: !isSearch)
-                return (attachment.text, attachment.omittedPDFPages)
+                if extensionType == "pdf", !isSearch, let pdfCache { return try pdfCache.read(file) }
+                return try Attachment.libraryText(file, recognizeScannedPDF: !isSearch)
             }
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
@@ -378,7 +685,7 @@ enum ReadOnlyLibrary {
             guard let text = String(data: data, encoding: encoding), !text.contains("\0") else {
                 throw NoikosError("Поддерживается текст в UTF-8 или UTF-16 с BOM.")
             }
-            return (text, 0)
+            return (text, 0, false)
         }
     }
 

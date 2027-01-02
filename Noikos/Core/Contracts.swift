@@ -129,7 +129,7 @@ struct Reply {
 }
 
 enum ChatRole: String, CaseIterable, Sendable {
-    case assistant = "default", translator, analyst, companion
+    case assistant = "default", femaleAssistant = "assistant", translator, analyst, companion
 
     var prompt: String {
         ChatGuidance.PromptDefaults.current?.roles[rawValue] ?? ""
@@ -235,7 +235,12 @@ struct ChatGuidance: Codable, Equatable, Sendable {
                 if (rolePromptVersion ?? 0) < 3, !groups.isEmpty {
                     instructions.append(config.actions.replacingOccurrences(of: "{{groups}}", with: groups.joined(separator: ", ")))
                 }
-                if roleID != nil && rolePromptVersion != nil && groups.contains(ToolGroup.files.rawValue) {
+                if roleID != nil, let rolePromptVersion, rolePromptVersion >= 4 {
+                    if tools.contains(where: { $0.name == "library_list" }) {
+                        instructions.append("Проект может быть в подключённой папке. Для поиска проекта там начни с library_list без path.")
+                    }
+                } else if roleID != nil && rolePromptVersion != nil && groups.contains(ToolGroup.files.rawValue) {
+                    // Preserve the prompt fingerprint when replaying earlier Studio examples.
                     instructions.append("Проект может быть в подключённой папке. Для поиска проекта там проверь список источников в группе «Документы».")
                 }
                 if (rolePromptVersion ?? 0) < 3, tools.contains(where: { $0.name == ToolSpec.loaderName }) {
@@ -290,6 +295,13 @@ struct ChatGuidance: Codable, Equatable, Sendable {
         if tools.isEmpty && !hasSkill && !atLimit && reader != .finished {
             instructions.append("Ответь только текстом без вызовов инструментов.")
         }
+        if (rolePromptVersion ?? 0) >= 4, tools.contains(where: { $0.name == "write_files" }) {
+            instructions.append("На просьбу что-то изменить сначала вызови подходящий инструмент. Прочитай содержимое перед правкой. Не выдумывай результаты.")
+        }
+        if (rolePromptVersion ?? 0) >= 4, tools.contains(where: { $0.name == "read_chat_creation" }),
+           !tools.contains(where: { $0.name == "edit_chat_creation" }) {
+            instructions.append("Чтобы продолжить работу над карточкой или документом, сначала вызови read_chat_creation. Сохрани функциональность при правке.")
+        }
         if atLimit {
             instructions.append("Лимит вызовов исчерпан. Дай результат по имеющимся данным и укажи, что осталось сделать.")
         }
@@ -332,6 +344,11 @@ enum ToolGroup: String, CaseIterable, Codable, Sendable {
 struct ToolSpec {
     static let localSearchSummary = "Поиск по локальным копиям сайтов. Сведения могут устареть."
     static let activationName = "activate_skill"
+    // A folder or a draft can appear midway through a conversation. Reserve
+    // these names even while the corresponding capabilities are unavailable.
+    static let workspaceActions: Set<String> = [
+        "write_files", "edit_file", "create_chat_creation", "read_chat_creation", "edit_chat_creation"
+    ]
     static let loaderName = "load_tools"
     static let loaderCategoryArgument = "category"
 
@@ -355,21 +372,36 @@ struct ToolCallBudget {
         usesByName[name] = uses
         unattendedCalls += 1
         if uses > Self.automaticUsesPerTool {
-            return "Вызов инструмента «\(name)» в этом ответе: \(uses). Продолжить?"
+            return "Уже было четыре таких действия. Продолжить?"
         }
         if unattendedCalls > Self.automaticCallsBeforeCheck {
-            return "В этом ответе уже было \(unattendedCalls - 1) вызовов инструментов без подтверждения. Продолжить?"
+            return "Уже выполнено \(unattendedCalls - 1) действий. Продолжить?"
         }
         return nil
     }
 
-    mutating func recordApproval() { unattendedCalls = 0 }
+    mutating func recordApproval(for name: String) {
+        unattendedCalls = 0
+        // Resume this lookup in batches. Other tools keep their own counters.
+        usesByName[name] = 0
+    }
 }
 
 struct ToolCall {
     var id: String = UUID().uuidString
     let name: String
     let arguments: [String: Any]
+
+    /// Use the actual search terms for repeat checks. Unknown or sensitive
+    /// actions still show all the arguments, including their destination.
+    func approvalDetail(fallback: String) -> String {
+        switch name {
+        case "fact_search", "kiwix_search", "library_search", "library_read", "library_list", "web_search":
+            let terms = ["query", "path", "url"].compactMap { arguments[$0] as? String }.filter { !$0.isEmpty }
+            return terms.isEmpty ? fallback : terms.joined(separator: "\n")
+        default: return fallback
+        }
+    }
 }
 
 extension ToolCall: Codable {

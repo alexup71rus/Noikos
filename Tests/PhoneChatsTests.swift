@@ -32,14 +32,14 @@ private final class ChatLibraryFixture {
         try? FileManager.default.removeItem(at: root)
     }
 
-    func prepare() -> PhoneChats {
+    func prepare(engine: any ChatInference = OnDeviceEngine()) -> PhoneChats {
         let catalog = ModelCatalog(defaults: defaults, directory: root.appending(path: "Models"),
                                    temporaryDirectory: root, cachesDirectory: root,
                                    credential: .init(read: { _ in nil }, write: { _, _ in XCTFail("Unexpected key write") }))
         let skills = SkillLibrary(directory: root.appending(path: "Skills"), bundledDirectory: nil, defaults: defaults)
         let archives = KiwixStore(directory: root.appending(path: "Kiwix"), defaults: defaults)
         let hub = ToolHub(defaults: defaults, kiwix: archives, hasSecret: { _ in false })
-        return PhoneChats(catalog: catalog, skills: skills, hub: hub, directory: root,
+        return PhoneChats(catalog: catalog, skills: skills, hub: hub, engine: engine, directory: root,
                           defaults: defaults, adapters: root.appending(path: "Adapters"))
     }
 
@@ -128,6 +128,24 @@ private actor ScrollReply: ChatInference {
     }
 }
 
+private actor PausedChatSwitch: ChatInference {
+    let resetting = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let resumeReset = AsyncStream<Void>.makeStream()
+
+    func resetConversation() async {
+        resetting.continuation.yield()
+        for await _ in resumeReset.stream { break }
+    }
+
+    func unload() {}
+
+    func generate(file: URL, family: ModelFamily, messages: [Turn], tools: [ToolSpec], thinking: Bool,
+                  forceTool: Bool, options: LocalOptions, onText: @escaping @Sendable (String) -> Void) async throws -> Reply {
+        XCTFail("Opening and restoring a chat must not generate a reply")
+        return Reply(text: "")
+    }
+}
+
 @MainActor
 private final class StreamedTable: ObservableObject {
     @Published var text: String
@@ -196,8 +214,22 @@ final class PhoneChatsTests: XCTestCase {
               "main actor sample interval p95 \(p95), max \(longest), \(intervals.count) samples")
 
         XCTAssertEqual(MarkdownBlock.parse(table.text), [.table(headings, headings.map { _ in .leading }, tableRows)])
-        let reference = UIHostingController(rootView: RichMessage(source: table.text))
-        let expectedHeight = reference.sizeThatFits(in: CGSize(width: scroll.bounds.width, height: .greatestFiniteMagnitude)).height
+        // Measure the completed table in the same viewport and Dynamic Type as
+        // the streaming one. A detached view has different fonts and row sizing.
+        let completed = StreamedTable(table.text)
+        completed.streaming = false
+        let reference = UIHostingController(rootView: MountedTable(table: completed))
+        let referenceWindow = UIWindow(windowScene: scene)
+        referenceWindow.rootViewController = reference
+        referenceWindow.isHidden = false
+        defer { referenceWindow.isHidden = true; referenceWindow.rootViewController = nil }
+        let readyAt = ContinuousClock.now + .seconds(4)
+        while transcript(in: reference.view) == nil && ContinuousClock.now < readyAt {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let referenceScroll = try XCTUnwrap(transcript(in: reference.view))
+        XCTAssertEqual(scroll.bounds.width, referenceScroll.bounds.width, accuracy: 1)
+        let expectedHeight = referenceScroll.contentSize.height
         XCTAssertGreaterThan(expectedHeight, initialHeight)
         func waitForFullTable() async throws {
             let deadline = ContinuousClock.now + .seconds(5)
@@ -292,8 +324,8 @@ final class PhoneChatsTests: XCTestCase {
 
     @MainActor private func waitForReplyStart(in view: UIView, text: String?) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
-        // The lazy stack revises its estimate of older rows as the new reply grows.
-        // Measure the last Markdown block separately and compare from the bottom.
+        // Compare from the bottom so this check is independent of the number
+        // of older pages currently materialized by the transcript.
         let measured = text.map { source in
             UIHostingController(rootView: RichMessage(source: source).padding(.horizontal, 16))
                 .sizeThatFits(in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)).height
@@ -356,6 +388,16 @@ final class PhoneChatsTests: XCTestCase {
         defer { window.isHidden = true; window.rootViewController = nil }
         window.isHidden = false
         try await waitForLatestMessage(in: host.view)
+        // Simulate the smaller reading viewport above the keyboard. There
+        // used to be a layout loop on mixed-height messages on the SE.
+        let originalHeight = try XCTUnwrap(transcript(in: host.view)).bounds.height
+        for inset: CGFloat in [240, 0, 265, 0] {
+            host.additionalSafeAreaInsets.bottom = inset
+            window.layoutIfNeeded()
+            try await waitForLatestMessage(in: host.view)
+            let current = try XCTUnwrap(transcript(in: host.view))
+            XCTAssertEqual(originalHeight - current.bounds.height, inset, accuracy: 3)
+        }
         for _ in 0..<2 {
             await chats.newChat()
             XCTAssertTrue(chats.chat.items.isEmpty)
@@ -384,7 +426,8 @@ final class PhoneChatsTests: XCTestCase {
             atBottom = abs(bottom - scroll.contentSize.height) <= 3 ? atBottom + 1 : 0
             if atBottom == 3 { return }
         }
-        XCTFail("The reopened transcript did not settle on the most recent reply.")
+        let metrics = transcript(in: view).map { "offset=\($0.contentOffset.y), viewport=\($0.bounds.height), height=\($0.contentSize.height)" }
+        XCTFail("The reopened transcript did not settle on the most recent reply. \(metrics ?? "No tall transcript found")")
     }
 
     @MainActor private func transcript(in view: UIView) -> UIScrollView? {
@@ -407,6 +450,31 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertEqual(label(8192), "100%")
         XCTAssertEqual(label(8193), "100%")
         XCTAssertEqual(ContextUsage(tokens: 1, limit: 0).fraction, 0)
+    }
+
+    func testContextDetailsUseTheActiveWindowAndDoNotShowNegativeFreeSpace() {
+        let usage = ContextUsage(tokens: 1332, limit: 8192)
+        XCTAssertEqual(usage.percentage, "16%")
+        XCTAssertEqual(usage.remaining, 6860)
+        XCTAssertEqual(usage.compressionThreshold, "80%")
+        XCTAssertEqual(ContextUsage(tokens: 6710, limit: 4096).remaining, 0)
+        XCTAssertEqual(ContextUsage(tokens: 0, limit: 65536).remaining, 65536)
+    }
+
+    @MainActor func testFolderAloneSurvivesNavigationAsADraft() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let chats = await files.load()
+        let id = chats.activeID
+        chats.chat.selectFolder(.local)
+        await chats.newChat()
+        XCTAssertNil(chats.chat.chatFolder)
+        XCTAssertTrue(chats.conversations.contains { $0.id == id && $0.title.contains(DocumentSource.local.displayName) })
+        await chats.select(id)
+        XCTAssertEqual(chats.chat.chatFolder?.id, DocumentSource.localID)
+        chats.chat.updateFolder(nil)
+        await chats.newChat()
+        XCTAssertFalse(chats.conversations.contains { $0.id == id })
     }
 
     @MainActor func testContextUsageFollowsWindowAndConversation() async throws {
@@ -568,6 +636,29 @@ final class PhoneChatsTests: XCTestCase {
             XCTAssertEqual(chats.chat.roles, saved)
             XCTAssertEqual(ChatRoles(defaults: files.defaults), saved)
         }
+    }
+
+    @MainActor func testFemaleAssistantIsEditableAndOnlyAppliesToNewChats() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        try await files.seed("Начатый разговор")
+        let chats = await files.load()
+        let previous = chats.activeID
+        let prompt = "Отвечай кратко и тепло."
+        var roles = chats.chat.roles
+        XCTAssertEqual(roles.defaultRole, .assistant)
+        roles.defaultRole = .femaleAssistant
+        roles[.femaleAssistant] = prompt
+        try chats.chat.applyRoles(roles)
+        XCTAssertEqual(chats.chat.roles.selected, .assistant)
+        let reopened = await files.load()
+        XCTAssertEqual(reopened.chat.roles.defaultRole, .femaleAssistant)
+        XCTAssertEqual(reopened.chat.roles.selected, .assistant)
+        await reopened.newChat()
+        XCTAssertEqual(reopened.chat.roles.selected.title, "Помощница")
+        XCTAssertEqual(reopened.chat.rolePrompt, prompt)
+        await reopened.select(previous)
+        XCTAssertEqual(reopened.chat.rolePrompt, ChatRole.assistant.prompt)
     }
 
     @MainActor func testChatRolesSurviveSwitchesAndRestartAndNewChatsUseDefault() async throws {
@@ -733,6 +824,41 @@ final class PhoneChatsTests: XCTestCase {
         XCTAssertNil(chats.problem)
         await chats.select(active)
         XCTAssertEqual(chats.chat.items.first?.text, "Несохранённая копия")
+    }
+
+    @MainActor func testUntitledArchiveKeepsItsIdentityIfSwitchStopsBeforeActivation() async throws {
+        let files = try ChatLibraryFixture()
+        defer { files.close() }
+        let archivedID = UUID()
+        try await files.seed("Архивная переписка без заголовка")
+        let slot = try files.archiveActive(slot: archivedID)
+        let archivePayload = try files.historyPayload(in: slot)
+        try await files.seed("Исходная переписка")
+        let activePayload = try files.historyPayload(in: files.active)
+        let engine = PausedChatSwitch()
+        let chats = files.prepare(engine: engine)
+        await chats.loadInitialHistory()
+        let outgoingID = chats.activeID
+
+        let switching = Task {
+            await chats.select(archivedID)
+            engine.resetting.continuation.finish()
+        }
+        var resets = engine.resetting.stream.makeAsyncIterator()
+        let reachedReset: Void? = await resets.next()
+        XCTAssertNotNil(reachedReset)
+        if reachedReset != nil {
+            // The folders have moved, but the outgoing ID is still the active selection.
+            XCTAssertEqual(chats.activeID, outgoingID)
+            let reopened = await files.load()
+            XCTAssertEqual(reopened.activeID, archivedID)
+            XCTAssertEqual(Set(reopened.conversations.map(\.id)), [archivedID, outgoingID])
+            XCTAssertEqual(reopened.chat.items.first?.text, "Архивная переписка без заголовка")
+            XCTAssertEqual(try files.historyPayload(in: files.active), archivePayload)
+            XCTAssertEqual(try files.historyPayload(in: slot), activePayload)
+        }
+        engine.resumeReset.continuation.finish()
+        await switching.value
     }
 
     @MainActor func testTitleOnlyCurrentDirectoryDoesNotBlockOpeningArchive() async throws {
@@ -1035,7 +1161,12 @@ final class PhoneChatsTests: XCTestCase {
         await chats.select(untitled)
         XCTAssertEqual(chats.chat.items.first?.text, "Чат с повреждённым названием")
         XCTAssertEqual(chats.chat.items.first?.attachments.first?.jpeg, files.jpeg)
-        XCTAssertEqual(try Data(contentsOf: files.active.appending(path: "Title.plist")), damagedTitle)
+        let repaired = try PropertyListDecoder().decode(PhoneConversation.self, from: Data(contentsOf: files.active.appending(path: "Title.plist")))
+        XCTAssertEqual(repaired.id, untitled)
+        let backups = try FileManager.default.contentsOfDirectory(at: files.active, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("Title.backup-") }
+        XCTAssertEqual(backups.count, 1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(backups.first)), damagedTitle)
         XCTAssertEqual(try Data(contentsOf: damagedSlot), Data([4, 5, 6]))
     }
 

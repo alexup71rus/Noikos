@@ -141,6 +141,9 @@ struct MessageView: View {
     var artifactViewportHeight: CGFloat = 0
     var expandedArtifact: UUID? = nil
     var toggleArtifact: (UUID) -> Void = { _ in }
+    var dismissKeyboard: () -> Void = {}
+    var savedCards: ChatCreationLibrary?
+    var chat: ChatSession?
 
     var body: some View {
         if item.user {
@@ -210,9 +213,18 @@ struct MessageView: View {
                             .foregroundStyle(.secondary)
                             .padding(.bottom, 5)
                     }
-                    ForEach(Array(item.activities.enumerated()), id: \.element.id) { index, activity in
+                    let corrected = item.correctedChecks(before: item.activities.count)
+                    let shown = item.activities.filter { !corrected.contains($0.id) }
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, activity in
                         ActivityPanel(activity: activity, generating: generating, index: index,
-                                      count: item.activities.count)
+                                      count: shown.count)
+                    }
+                    if !corrected.isEmpty {
+                        DisclosureGroup("Исправленные вызовы") {
+                            ForEach(item.activities.filter { corrected.contains($0.id) }) {
+                                Text(verbatim: $0.result).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }.font(.caption).foregroundStyle(.secondary).tint(.secondary)
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
@@ -222,39 +234,32 @@ struct MessageView: View {
                 let pending = item.activities.contains { !$0.failed && $0.result.isEmpty && $0.writeState != .completed }
                 if let status = item.status, !status.isEmpty, !pending {
                     runningStatus(status)
-                } else if item.text.isEmpty && !pending && item.artifacts.isEmpty {
+                } else if item.text.isEmpty && !pending && !item.hasOutput {
                     runningStatus("Готовлю ответ")
                 }
             }
             if !item.text.isEmpty {
                 RichMessage(source: item.text, streaming: generating)
                     .padding(.vertical, 2)
+                    .simultaneousGesture(TapGesture().onEnded(dismissKeyboard))
             }
-            if !item.sources.isEmpty { sources }
-            if !item.references.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
-                    Label("Kiwix · Источники", systemImage: "books.vertical").font(.caption.weight(.semibold))
-                    ForEach(item.references) { reference in
-                        DisclosureGroup {
-                            Text(reference.text.isEmpty ? "Текст недоступен" : reference.text)
-                                .font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(reference.title).font(.footnote.weight(.medium)).foregroundStyle(.primary)
-                                Text(reference.archive).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+#if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+            ChatFileGallery(chat: chat, item: item)
+#endif
+            FileSources(item: item)
+            sources
+            if let savedCards, let outputs = item.creations {
+                ForEach(outputs, id: \.revision) { value in
+                    CreationView(value: value, saved: savedCards, height: artifactViewportHeight,
+                                 expanded: expandedArtifact == value.revision, toggle: { toggleArtifact(value.revision) })
                 }
-                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 14))
             }
             ForEach(item.artifacts) { artifact in
                 ArtifactView(artifact: artifact, photo: qrPhoto, viewportHeight: artifactViewportHeight,
                              expanded: expandedArtifact == artifact.id) { toggleArtifact(artifact.id) }
                     .id(artifact.id)
             }
-            if let problem = item.problem {
+            if let problem = item.displayedProblem {
                 Label(problem, systemImage: "info.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -266,27 +271,63 @@ struct MessageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var sources: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(item.sources) { source in
-                    Link(destination: source.url) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(source.title)
-                                .lineLimit(2)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Label(source.url.host ?? "", systemImage: "arrow.up.right")
-                                .lineLimit(1)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            if let date = source.savedDateLabel {
-                                Text(date).font(.caption2).foregroundStyle(.secondary)
-                            }
+    @ViewBuilder private var sources: some View {
+        let pages = ChatPageSections(sources: item.sources, activities: item.activities)
+#if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+        pages.gallery
+#endif
+        if !pages.read.isEmpty { sourceCards("Прочитанные страницы", pages: pages.read) }
+        if pages.articlesFirst { archiveSources }
+        if !pages.found.isEmpty { sourceCards("Найденные страницы", pages: pages.found) }
+        if !pages.articlesFirst { archiveSources }
+    }
+
+    @ViewBuilder private var archiveSources: some View {
+        if !item.references.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Kiwix · Источники", systemImage: "books.vertical").font(.caption.weight(.semibold))
+                ForEach(item.references) { reference in
+                    DisclosureGroup {
+                        Text(reference.text.isEmpty ? "Текст недоступен" : reference.text)
+                            .font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(reference.title).font(.footnote.weight(.medium)).foregroundStyle(.primary)
+                            Text(reference.archive).font(.caption).foregroundStyle(.secondary)
                         }
-                        .frame(width: 145, alignment: .leading)
-                        .padding(10)
-                        .background(.indigo.opacity(0.08), in: .rect(cornerRadius: 13))
+                    }
+                }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 14))
+        }
+    }
+
+    private func sourceCards(_ title: String, pages: [SearchPage]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(pages.indices, id: \.self) { index in
+                        let source = pages[index]
+                        ChatPageLink(page: source, database: PublicTools.indexURL) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(verbatim: source.title)
+                                    .lineLimit(2)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Label(source.url.host ?? "", systemImage: source.savedDate == nil ? "arrow.up.right" : "doc.text")
+                                    .lineLimit(1)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let date = source.savedDateLabel {
+                                    Text(date).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(width: 145, alignment: .leading)
+                            .padding(10)
+                            .background(.indigo.opacity(0.08), in: .rect(cornerRadius: 13))
+                        }
                     }
                 }
             }
@@ -382,6 +423,8 @@ private struct ActivityPanel: View {
     private var pending: Bool { generating && activity.result.isEmpty && !activity.failed && activity.writeState != .completed }
     private var finished: Bool { (activity.writeState == .completed || !activity.result.isEmpty) && !activity.failed }
 
+    private var warning: Bool { activity.failed && activity.writeState != .declined }
+
     private var symbol: String {
         if activity.writeState == .unknown { return "questionmark.circle" }
         if activity.writeState == .declined { return "xmark.circle" }
@@ -400,9 +443,9 @@ private struct ActivityPanel: View {
                 VStack(spacing: 3) {
                     Text("\(index + 1)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(activity.failed ? Color.orange : Color.indigo)
+                        .foregroundStyle(warning ? Color.orange : Color.indigo)
                         .frame(width: 23, height: 23)
-                        .background((activity.failed ? Color.orange : Color.indigo).opacity(0.12), in: Circle())
+                        .background((warning ? Color.orange : Color.indigo).opacity(0.12), in: Circle())
                         .accessibilityLabel("Шаг \(index + 1) из \(count)")
                     if index + 1 < count {
                         Rectangle().fill(.quaternary).frame(width: 1).frame(minHeight: 10)
@@ -412,7 +455,7 @@ private struct ActivityPanel: View {
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 7) {
                     if let search = activity.search {
-                        SearchExcerpts(search: search)
+                        SearchExcerpts(search: search, readingPage: ChatPageSections.isRead(activity))
                     } else {
                         if !activity.detail.isEmpty { detail(activity.detail) }
                         if !activity.result.isEmpty {
@@ -440,7 +483,7 @@ private struct ActivityPanel: View {
                         ProgressView().controlSize(.small).accessibilityLabel(resultStatus)
                     } else {
                         Image(systemName: symbol)
-                            .foregroundStyle(activity.failed ? Color.orange : finished ? Color.indigo : Color.secondary)
+                            .foregroundStyle(warning ? Color.orange : finished ? Color.indigo : Color.secondary)
                             .accessibilityLabel(resultStatus)
                         if activity.failed {
                             Text(resultStatus).font(.caption2).foregroundStyle(.secondary)
@@ -466,37 +509,48 @@ private struct ActivityPanel: View {
 
 private struct SearchExcerpts: View {
     let search: SearchEvidence
+    let readingPage: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            if readingPage {
+                Text("Прочитанная страница").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
             Text(search.provider).font(.caption.weight(.medium)).foregroundStyle(.secondary)
             if search.pages.isEmpty && search.articles.isEmpty {
                 Text("Совпадений нет").foregroundStyle(.secondary)
             }
+            if search.articlesFirst == true { archiveExcerpts }
             ForEach(Array(search.pages.enumerated()), id: \.element.id) { index, page in
                 Divider()
-                Link(destination: page.url) {
+                ChatPageLink(page: page, database: PublicTools.indexURL) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("[\(index + 1)] \(page.title)").fontWeight(.semibold).foregroundStyle(.primary)
+                        Text(verbatim: readingPage ? page.title : "[\(index + 1)] \(page.title)")
+                            .fontWeight(.semibold).foregroundStyle(.primary)
                         Label([page.url.host, page.savedDateLabel ?? page.published].compactMap { $0 }.joined(separator: " · "),
-                              systemImage: "arrow.up.right").font(.caption).foregroundStyle(.indigo)
+                              systemImage: page.savedDate == nil ? "arrow.up.right" : "doc.text")
+                            .font(.caption).foregroundStyle(.indigo)
                     }
                 }
-                if let snippet = page.snippet, !snippet.isEmpty { Text(snippet).textSelection(.enabled) }
+                if let snippet = page.snippet, !snippet.isEmpty { Text(verbatim: snippet).textSelection(.enabled) }
             }
-            ForEach(search.articles) { article in
-                Divider()
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(article.title).fontWeight(.semibold)
-                    Text(article.archive).font(.caption).foregroundStyle(.secondary)
-                }
-                Text(article.text.isEmpty ? "Текст недоступен" : article.text).textSelection(.enabled)
-            }
+            if search.articlesFirst != true { archiveExcerpts }
             if !search.unavailable.isEmpty {
                 Text("Недоступны архивы " + search.unavailable.joined(separator: ", ")).foregroundStyle(.secondary)
             }
         }
         .font(.footnote)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var archiveExcerpts: some View {
+        ForEach(search.articles) { article in
+            Divider()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(article.title).fontWeight(.semibold)
+                Text(article.archive).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(article.text.isEmpty ? "Текст недоступен" : article.text).textSelection(.enabled)
+        }
     }
 }

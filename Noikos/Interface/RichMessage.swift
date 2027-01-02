@@ -5,7 +5,7 @@ import UIKit
 #endif
 
 enum MarkdownBlock: Equatable {
-    enum Alignment: Equatable { case leading, center, trailing }
+    typealias Alignment = MarkdownTableHeader.ColumnAlignment
     struct ListLine: Equatable {
         let marker: String
         let text: String
@@ -41,15 +41,15 @@ enum MarkdownBlock: Equatable {
             } else if isRule(trimmed) {
                 blocks.append(.rule)
                 index += 1
-            } else if let (headers, alignments) = tableStart(at: index, lines: lines) {
+            } else if let header = MarkdownTableHeader.header(at: index, lines: lines) {
                 index += 2
                 var rows: [[String]] = []
                 while index < lines.count, !startsBlock(lines[index]),
-                      let row = tableCells(lines[index]) {
-                    rows.append(Array(row.prefix(headers.count)) + Array(repeating: "", count: max(0, headers.count - row.count)))
+                      let row = header.row(lines[index]) {
+                    rows.append(row)
                     index += 1
                 }
-                blocks.append(.table(headers, alignments, rows))
+                blocks.append(.table(header.values, header.alignments, rows))
             } else if trimmed.hasPrefix(">") {
                 var quote: [String] = []
                 while index < lines.count {
@@ -78,7 +78,7 @@ enum MarkdownBlock: Equatable {
             } else {
                 let start = index
                 index += 1
-                while index < lines.count && !startsBlock(lines[index]) && tableStart(at: index, lines: lines) == nil {
+                while index < lines.count && !startsBlock(lines[index]) && MarkdownTableHeader.header(at: index, lines: lines) == nil {
                     index += 1
                 }
                 blocks.append(.paragraph(lines[start..<index].joined(separator: "\n")))
@@ -144,12 +144,19 @@ enum MarkdownBlock: Equatable {
               tail.dropFirst().first?.isWhitespace == true else { return nil }
         return ListLine(marker: String(numbers) + ".", text: tail.dropFirst().trimmingCharacters(in: .whitespaces), depth: depth)
     }
+}
 
-    private static func tableStart(at index: Int, lines: [String]) -> ([String], [Alignment])? {
+struct MarkdownTableHeader: Equatable {
+    enum ColumnAlignment: Equatable { case leading, center, trailing }
+
+    let values: [String]
+    let alignments: [ColumnAlignment]
+
+    static func header(at index: Int, lines: [String]) -> MarkdownTableHeader? {
         guard index + 1 < lines.count, lines[index + 1].contains("-"),
               let headers = tableCells(lines[index]), let separators = tableCells(lines[index + 1]),
               !headers.isEmpty, headers.count == separators.count else { return nil }
-        var alignments: [Alignment] = []
+        var alignments: [ColumnAlignment] = []
         for rule in separators {
             let left = rule.hasPrefix(":")
             let right = rule.hasSuffix(":")
@@ -157,11 +164,11 @@ enum MarkdownBlock: Equatable {
             guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
             alignments.append(left && right ? .center : right ? .trailing : .leading)
         }
-        return (headers, alignments)
+        return MarkdownTableHeader(values: headers, alignments: alignments)
     }
 
     private static func tableCells(_ line: String) -> [String]? {
-        guard line.contains("|") else { return nil }
+        guard line.contains("|"), !line.hasPrefix("    "), !line.hasPrefix("\t") else { return nil }
         let line = line.trimmingCharacters(in: .whitespaces)
         var cells: [String] = []
         var cell = ""
@@ -174,6 +181,11 @@ enum MarkdownBlock: Equatable {
             let nextIndex = line.index(after: index)
             if character == "\\", nextIndex < line.endIndex, line[nextIndex] == "|" {
                 cell.append("|")
+                delimiterAtEnd = false
+                index = line.index(after: nextIndex)
+            } else if activeCodeFence == 0, character == "\\", nextIndex < line.endIndex,
+                      line[nextIndex] == "\\" || line[nextIndex] == "`" {
+                cell += String(line[index...nextIndex])
                 delimiterAtEnd = false
                 index = line.index(after: nextIndex)
             } else if character == "`" {
@@ -217,6 +229,28 @@ enum MarkdownBlock: Equatable {
             }
         }
         return ticks == count
+    }
+    func row(_ line: String) -> [String]? {
+        guard let cells = Self.tableCells(line) else { return nil }
+        return Array(cells.prefix(values.count)) + Array(repeating: "", count: max(0, values.count - cells.count))
+    }
+
+    func columnWidths(rows: [[String]], viewport: CGFloat, unit: CGFloat) -> [CGFloat] {
+        let minimum = 10 * unit
+        let preferred = values.indices.map { column in
+            let length = rows.prefix(32).reduce(values[column].count) { max($0, $1[column].count) }
+            return min(32 * unit, max(minimum, CGFloat(length + 3) * unit))
+        }
+        let preferredWidth = preferred.reduce(0, +)
+        guard viewport > 0 else { return preferred }
+        if viewport >= preferredWidth {
+            let extra = (viewport - preferredWidth) / CGFloat(values.count)
+            return preferred.map { $0 + extra }
+        }
+        let compactWidth = CGFloat(values.count) * minimum
+        guard viewport >= compactWidth else { return preferred }
+        let scale = (viewport - compactWidth) / (preferredWidth - compactWidth)
+        return preferred.map { minimum + ($0 - minimum) * scale }
     }
 }
 
@@ -338,7 +372,7 @@ private struct MarkdownBlockView: View, Equatable {
                 }
             }
         case .table(let headers, let alignments, let rows):
-            MarkdownTable(headers: headers, alignments: alignments, rows: rows)
+            MarkdownTableView(header: MarkdownTableHeader(values: headers, alignments: alignments), rows: rows)
         case .rule:
             Divider()
         }
@@ -404,32 +438,23 @@ private struct MarkdownListRow: View, Equatable {
     }
 }
 
-private struct MarkdownTable: View {
-    let headers: [String]
-    let alignments: [MarkdownBlock.Alignment]
+struct MarkdownTableView: View {
+    let header: MarkdownTableHeader
     let rows: [[String]]
 
     @State private var visibleWidth: CGFloat = 0
-
-    private var widths: [CGFloat] {
-        let minimums = headers.indices.map { column in
-            let longest = rows.prefix(40).reduce(headers[column].count) { max($0, $1[column].count) }
-            return min(240, max(98, CGFloat(longest) * 6.7 + 25))
-        }
-        let extra = max(0, visibleWidth - minimums.reduce(0, +)) / CGFloat(max(1, headers.count))
-        return minimums.map { $0 + extra }
-    }
+    @ScaledMetric(relativeTo: .footnote) private var characterWidth: CGFloat = 7
 
     var body: some View {
-        let widths = widths
+        let widths = header.columnWidths(rows: rows, viewport: visibleWidth, unit: characterWidth)
         ScrollView(.horizontal) {
-            VStack(alignment: .leading, spacing: 0) {
-                MarkdownTableRow(values: headers, widths: widths, alignments: alignments, header: true)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                MarkdownTableRow(values: header.values, widths: widths, alignments: header.alignments, header: true)
                     .equatable()
                     .background(.indigo.opacity(0.10))
                 ForEach(rows.indices, id: \.self) { index in
                     Divider()
-                    MarkdownTableRow(values: rows[index], widths: widths, alignments: alignments, header: false)
+                    MarkdownTableRow(values: rows[index], widths: widths, alignments: header.alignments, header: false)
                         .equatable()
                         .background(index.isMultiple(of: 2) ? Color.clear : Color.secondary.opacity(0.045))
                 }
@@ -441,6 +466,7 @@ private struct MarkdownTable: View {
             RoundedRectangle(cornerRadius: 13).strokeBorder(.secondary.opacity(0.16))
         }
         .clipShape(.rect(cornerRadius: 13))
+        .defaultScrollAnchor(.leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { visibleWidth = $0 }
         .accessibilityLabel("Таблица")
     }
@@ -450,7 +476,7 @@ private struct MarkdownTable: View {
 private struct MarkdownTableRow: View, Equatable {
     let values: [String]
     let widths: [CGFloat]
-    let alignments: [MarkdownBlock.Alignment]
+    let alignments: [MarkdownTableHeader.ColumnAlignment]
     let header: Bool
 
     var body: some View {
@@ -458,6 +484,7 @@ private struct MarkdownTableRow: View, Equatable {
             ForEach(values.indices, id: \.self) { column in
                 inline(values[column])
                     .font(header ? .footnote.weight(.semibold) : .footnote)
+                    .monospacedDigit()
                     .multilineTextAlignment(textAlignment(alignments[column]))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 9)
@@ -469,7 +496,7 @@ private struct MarkdownTableRow: View, Equatable {
         .accessibilityElement(children: .contain)
     }
 
-    private func textAlignment(_ alignment: MarkdownBlock.Alignment) -> TextAlignment {
+    private func textAlignment(_ alignment: MarkdownTableHeader.ColumnAlignment) -> TextAlignment {
         switch alignment {
         case .leading: .leading
         case .center: .center
@@ -477,7 +504,7 @@ private struct MarkdownTableRow: View, Equatable {
         }
     }
 
-    private func frameAlignment(_ alignment: MarkdownBlock.Alignment) -> Alignment {
+    private func frameAlignment(_ alignment: MarkdownTableHeader.ColumnAlignment) -> Alignment {
         switch alignment {
         case .leading: .leading
         case .center: .center

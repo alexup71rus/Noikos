@@ -14,6 +14,64 @@ extension ContextUsage {
         else { value = "100" }
         return value + "%"
     }
+
+    var remaining: Int { max(0, limit - max(0, tokens)) }
+
+    var compressionThreshold: String {
+        guard limit > 0 else { return "—" }
+        return "\(Int((Double(softInputLimit) / Double(limit) * 100).rounded()))%"
+    }
+}
+
+struct ContextDetails: View {
+    let usage: ContextUsage
+    let compactions: Int
+    let autoCompact: Bool?
+    let estimated: Bool
+
+    private var tint: Color { usage.tokens >= usage.softInputLimit ? .orange : Color.indigo }
+
+    private func count(_ n: Int) -> String {
+        n.formatted(.number.locale(Locale(identifier: "ru_RU")))
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(value)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("Контекст").font(.headline)
+                if estimated { Text("Оценка").font(.caption).foregroundStyle(.secondary) }
+                Spacer(minLength: 4)
+                Text(usage.percentage).font(.headline).foregroundStyle(tint)
+            }
+            Capsule().fill(.secondary.opacity(0.18))
+                .overlay(alignment: .leading) {
+                    GeometryReader { proxy in
+                        Capsule().fill(tint).frame(width: proxy.size.width * usage.fraction)
+                    }
+                }
+                .frame(height: 5)
+                .accessibilityHidden(true)
+            Text("\(count(usage.tokens)) из \(count(usage.limit)) токенов").font(.subheadline)
+            Divider()
+            row("Свободно", count(usage.remaining))
+            if let autoCompact {
+                row("Автосжатие", autoCompact ? "От " + usage.compressionThreshold : "Выкл.")
+            }
+            if compactions > 0 { row("Сжатий", count(compactions)) }
+        }
+        .font(.callout)
+        .monospacedDigit()
+        .accessibilityIdentifier("contextDetails")
+    }
 }
 
 struct ContextGauge: View {
@@ -38,14 +96,22 @@ struct ContextGauge: View {
 struct ConversationDetails: View {
     @ObservedObject var chat: ChatSession
     let modelName: String
+    let chats: PhoneChats?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Label(modelName, systemImage: chat.usesRemote ? "cloud" : "iphone")
-                        .font(.headline)
+                    if let chats { CurrentChatTitle(chats: chats) }
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: modelName).font(.headline)
+                            Text(chat.usesRemote ? (chat.selectedRemote?.endpoint?.host ?? "Подключение недоступно") : "На iPhone")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: chat.usesRemote ? "cloud" : "iphone") }
+                    LabeledContent("Инструменты", value: chat.chatToolStatus)
                     if !chat.isCaptioning {
                         NavigationLink {
                             ChatRoleDetails(role: chat.roles.selected, prompt: chat.rolePrompt)
@@ -53,9 +119,13 @@ struct ConversationDetails: View {
                             LabeledContent("Роль", value: chat.roles.selected.title)
                         }
                     }
-                    LabeledContent("Окно контекста", value: "\(chat.contextLimit) токенов")
+                    if chat.contextUsage == nil {
+                        LabeledContent("Окно контекста", value: "\(chat.contextLimit.formatted()) токенов")
+                        if !chat.isCaptioning {
+                            LabeledContent("Автосжатие", value: chat.conversationSettings.autoCompact ? "Вкл." : "Выкл.")
+                        }
+                    }
                     if let options = chat.configuration?.settings, !chat.isCaptioning {
-                        LabeledContent("Автосжатие", value: options.autoCompact ? "Вкл." : "Выкл.")
                         switch chat.capabilities.thinking {
                         case .toggle: LabeledContent("Рассуждения", value: options.thinking ? "Вкл." : "Выкл.")
                         case .always: LabeledContent("Рассуждения", value: "Всегда")
@@ -65,17 +135,12 @@ struct ConversationDetails: View {
                     }
                 }
                 if chat.contextUsage != nil || !chat.memory.summary.isEmpty {
-                    Section("Контекст") {
+                    Section {
                         if let usage = chat.contextUsage {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(chat.usageIsEstimate ? "Оценка запроса" : "Запрос и ответ")
-                                    Spacer()
-                                    Text("\(usage.tokens) / \(usage.limit) · \(usage.percentage)")
-                                        .monospacedDigit()
-                                }.font(.footnote).foregroundStyle(.secondary)
-                                ProgressView(value: usage.fraction)
-                            }.padding(.vertical, 4)
+                            ContextDetails(usage: usage, compactions: chat.memory.compressions,
+                                           autoCompact: chat.isCaptioning ? nil : chat.conversationSettings.autoCompact,
+                                           estimated: chat.usageIsEstimate)
+                                .padding(.vertical, 4)
                         }
                         if !chat.memory.summary.isEmpty {
                             DisclosureGroup("Резюме диалога") {
@@ -93,6 +158,35 @@ struct ConversationDetails: View {
             }
             .navigationTitle("Этот чат").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}
+
+private struct CurrentChatTitle: View {
+    @ObservedObject var chats: PhoneChats
+    @State private var editing = false
+    @State private var draft = ""
+
+    var body: some View {
+        if let row = chats.conversations.first(where: { $0.id == chats.activeID }) {
+            Button {
+                draft = row.title
+                editing = true
+            } label: {
+                HStack {
+                    Text(verbatim: row.title).foregroundStyle(.primary).lineLimit(2)
+                    Spacer()
+                    Image(systemName: "pencil")
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Переименовать чат, " + row.title)
+            .alert("Название чата", isPresented: $editing) {
+                TextField("Название", text: $draft)
+                Button("Сохранить") { chats.rename(row.id, to: draft) }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Отмена", role: .cancel) {}
+            }
         }
     }
 }
@@ -253,6 +347,7 @@ private struct AdapterRemoval: ViewModifier {
 struct StandaloneCard: View {
     let chat: ChatSession
     let skillID: String
+    @Environment(\.artifactStateStore) private var stateStore
     @State private var artifact: Artifact?
     @State private var failure: String?
 
@@ -260,7 +355,9 @@ struct StandaloneCard: View {
         Group {
             if let artifact {
                 if let seed = artifact.qr {
-                    ScrollView { QRCard(seed: seed, photo: nil) }
+                    ScrollView {
+                        QRCard(seed: seed, photo: nil, stateKey: .standalone(skillID), stateStore: stateStore)
+                    }
                 } else {
                     GeometryReader { area in
                         ArtifactView(artifact: artifact, viewportHeight: area.size.height,
@@ -274,6 +371,7 @@ struct StandaloneCard: View {
                 ProgressView()
             }
         }
+        .environment(\.artifactStateScope, .standalone(skillID))
         .padding(.horizontal, 12).padding(.bottom, 8)
         .navigationTitle(artifact?.title ?? "").navigationBarTitleDisplayMode(.inline)
         .task(id: skillID) {

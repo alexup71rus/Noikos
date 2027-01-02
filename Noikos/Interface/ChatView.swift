@@ -8,24 +8,32 @@ struct ChatView: View {
     @ObservedObject var catalog: ModelCatalog
     @Binding var showingChats: Bool
     @Binding var reading: Bool
+    var chats: PhoneChats? = nil
     @StateObject private var voice = PhoneVoice()
-    @State private var models = false
+    @State private var models: ModelsView.Source?
     private enum ModelSheet: Int, Identifiable {
         case defaults, conversation
         var id: Int { rawValue }
     }
     @State private var tuning: ModelSheet?
+    @State private var showingContext = false
     @State private var approval: ToolApproval?
     @State private var editingRole = false
     @State private var following = true
     @State private var dragging = false
+    private static let historyPage = 20
+    @State private var visibleHistory = Self.historyPage
+    @State private var transcriptPosition = ScrollPosition()
+    @State private var pendingPage: PageAnchor?
     @State private var newReply: NewReply?
     @State private var replyStart: UUID?
     @State private var expandedArtifact: UUID?
     @State private var artifactViewportHeight: CGFloat = 0
     @State private var artifactPages = ArtifactPageStore()
     @State private var settings = false
+    @State private var showingCards = false
     @State private var importing = false
+    @State private var choosingFolder = false
     @State private var adapterNotice: String?
     @State private var choosingPhoto = false
     @State private var choosingQRPhoto = false
@@ -81,7 +89,7 @@ struct ChatView: View {
                 else { welcome.disabled(voice.live) }
                 if expandedArtifact == nil && !chat.loadingHistory {
                     if voice.live { VoiceBar(voice: voice) }
-                    else { composer }
+                    else { composer.layoutPriority(1) }
                 }
             }
         }
@@ -91,7 +99,7 @@ struct ChatView: View {
         .onDisappear { voice.stop() }
         .onChange(of: expandedArtifact) { _, value in if value != nil { voice.stop() } }
         .onChange(of: settings) { _, visible in if visible { voice.stop() } }
-        .onChange(of: models) { _, visible in if visible { voice.stop() } }
+        .onChange(of: models) { _, source in if source != nil { voice.stop() } }
         .onChange(of: voice.error) { _, error in
             if !settings, let error { chat.error = error; voice.error = nil }
         }
@@ -99,10 +107,10 @@ struct ChatView: View {
         .onChange(of: chat.items.isEmpty) { _, empty in
             if empty { expandedArtifact = nil; artifactPages.reset() }
         }
-        .sheet(isPresented: $models, onDismiss: { chat.syncModel() }) { ModelsView(catalog: catalog) }
+        .sheet(item: $models, onDismiss: { chat.syncModel() }) { ModelsView(catalog: catalog, source: $0) }
         .sheet(item: $tuning, onDismiss: { approval = chat.approval }) { sheet in
             switch sheet {
-            case .conversation: ConversationDetails(chat: chat, modelName: modelName)
+            case .conversation: ConversationDetails(chat: chat, modelName: modelName, chats: chats)
             case .defaults: ModelTuning(chat: chat, catalog: catalog)
             }
         }
@@ -121,8 +129,11 @@ struct ChatView: View {
             }
         }
         .sheet(isPresented: $settings, onDismiss: { chat.refreshServers() }) {
-            LibrarySettings(chat: chat, showModel: { settings = false; models = true },
+            LibrarySettings(chat: chat, showModel: { settings = false; models = ModelsView.startingSection(catalog) },
                             tune: { settings = false; tuning = .defaults })
+        }
+        .sheet(isPresented: $showingCards, onDismiss: { approval = chat.approval }) {
+            CardGallery(chat: chat, library: chat.skills, saved: chat.skills.savedCards)
         }
         .sheet(item: $chat.skillDraft) { draft in
             SkillEditorView(library: chat.skills, draft: draft, improve: chat.skillImprover,
@@ -140,17 +151,10 @@ struct ChatView: View {
             }
         }
         .sheet(item: $approval) { request in
-            VStack(alignment: .leading, spacing: 16) {
-                Text(request.title).font(.title2.bold())
-                ScrollView {
-                    Text(request.detail).font(.body.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack {
-                    Button("Отмена", role: .cancel) { chat.answer(false) }.buttonStyle(.bordered)
-                    Spacer()
-                    Button("Разрешить один раз") { chat.answer(true) }.buttonStyle(.borderedProminent)
-                }
-            }.padding(24).presentationDetents([.medium, .large]).interactiveDismissDisabled()
+            ActionReview(approval: request, answer: chat.answer)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .interactiveDismissDisabled()
         }
         .alert("Noikos", isPresented: .constant(chat.error != nil)) {
             Button("Понятно") { chat.error = nil }
@@ -161,11 +165,19 @@ struct ChatView: View {
         .alert("LoRA добавлена", isPresented: .constant(adapterNotice != nil)) {
             Button("Готово") { adapterNotice = nil }
         } message: { Text(adapterNotice ?? "") }
-        .fileImporter(isPresented: $importing, allowedContentTypes: chat.isCaptioning ? [.image] : [.data],
-                      allowsMultipleSelection: !chat.isCaptioning) { response in
+        .fileImporter(isPresented: $importing, allowedContentTypes: choosingFolder ? [.folder] : (chat.isCaptioning ? [.image] : [.data]),
+                      allowsMultipleSelection: !choosingFolder && !chat.isCaptioning) { response in
             switch response {
             case .success(let urls):
-                if urls.contains(where: isAdapterFile) { importAdapter(urls) }
+                if choosingFolder, let folder = urls.first {
+                    reading = true
+                    Task {
+                        defer { reading = false }
+                        do { try await chat.attachFolder(folder) }
+                        catch is CancellationError {}
+                        catch { chat.error = error.localizedDescription }
+                    }
+                } else if urls.contains(where: isAdapterFile) { importAdapter(urls) }
                 else if urls.count + chat.attachments.count > 5 { chat.error = "До пяти файлов в одном сообщении." }
                 else { read { try urls.map(Attachment.read) } }
             case .failure(let error): chat.error = error.localizedDescription
@@ -190,7 +202,7 @@ struct ChatView: View {
             }
         }
         .onChange(of: catalog.error) { _, problem in
-            if !models, let problem { chat.error = problem; catalog.error = nil }
+            if models == nil, let problem { chat.error = problem; catalog.error = nil }
         }
         .onChange(of: catalog.selectionID) { _, _ in
             chat.syncModel()
@@ -275,7 +287,10 @@ struct ChatView: View {
                 .disabled(chat.busy)
             Spacer(minLength: 4)
             HStack(spacing: 0) {
-                Button { models = true } label: {
+                Button {
+                    if chat.hasStarted { tuning = .conversation }
+                    else { models = ModelsView.startingSection(catalog) }
+                } label: {
                     HStack(spacing: 5) {
                         if chat.usesRemote || chat.hasStarted || chat.studioAdapters.isEmpty {
                             Image(systemName: chat.usesRemote ? "cloud" : "iphone")
@@ -289,7 +304,8 @@ struct ChatView: View {
                     .frame(height: 44).contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("modelPicker")
-                .disabled(chat.busy || chat.hasStarted)
+                .accessibilityHint(chat.hasStarted ? "Сведения о чате" : "Выбрать модель")
+                .disabled(chat.busy && !chat.hasStarted)
                 if ready {
                     Divider().frame(height: 18)
                     contextButton
@@ -317,7 +333,10 @@ struct ChatView: View {
         let value = usage.map {
             "Контекст заполнен на \($0.percentage), \($0.tokens) из \($0.limit) токенов"
         } ?? "\(chat.contextLimit) токенов"
-        return Button { tuning = chat.hasStarted ? .conversation : .defaults } label: {
+        return Button {
+            guard !showingContext else { return }
+            tuning = chat.hasStarted ? .conversation : .defaults
+        } label: {
             HStack(spacing: 5) {
                 if let usage { ContextGauge(usage: usage) }
                 Text("\(chat.contextLimit / 1024)K").font(.caption.weight(.semibold))
@@ -327,6 +346,20 @@ struct ChatView: View {
             .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
         .fixedSize(horizontal: true, vertical: false)
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.38).onEnded { _ in
+            guard usage != nil else { return }
+            showingContext = true
+        })
+        .sensoryFeedback(.selection, trigger: showingContext) { _, visible in visible }
+        .popover(isPresented: $showingContext, arrowEdge: .top) {
+            if let usage = chat.contextUsage {
+                ContextDetails(usage: usage, compactions: chat.memory.compressions,
+                               autoCompact: chat.isCaptioning ? nil : chat.conversationSettings.autoCompact,
+                               estimated: chat.usageIsEstimate)
+                    .padding(17).frame(width: 258)
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
         .accessibilityLabel(chat.hasStarted ? "Параметры чата" : "Параметры модели")
         .accessibilityValue(value)
         .accessibilityIdentifier("modelTuning")
@@ -367,15 +400,17 @@ struct ChatView: View {
                         .accessibilityHidden(true)
                     Text("Noikos").font(.system(size: 35, weight: .bold, design: .rounded)).tracking(-1).padding(.top, 8)
                     if !ready {
-                        Button { models = true } label: {
-                            Label(catalog.downloading == nil ? "Скачать модель" : "Загрузка " + catalog.formattedProgress,
+                        Button { models = .download } label: {
+                            Label(catalog.downloading == nil ? "Скачать модель" : "Открыть загрузку",
                                   systemImage: "arrow.down.circle")
                                 .font(.subheadline.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(.top, compact ? 10 : 18)
+                        Button("Подключить Mac или API") { models = .cloud }
+                            .font(.subheadline.weight(.medium)).frame(minHeight: 44)
                     }
                     Spacer(minLength: compact ? 16 : 28)
-                    if supportsTools && chat.toolsEnabled && (proxy.size.height >= 380 || !focused) {
+                    if ready && supportsTools && chat.toolsEnabled && (proxy.size.height >= 380 || !focused) {
                         examples
                     }
                     Spacer(minLength: 12)
@@ -457,6 +492,11 @@ struct ChatView: View {
 
     private enum TranscriptAnchor { case end }
 
+    private struct PageAnchor: Equatable {
+        let height: CGFloat
+        let top: CGFloat
+    }
+
     private struct NewReply {
         let id: UUID
         var textBytes = 0
@@ -492,9 +532,9 @@ struct ChatView: View {
         following = false
     }
 
-    private var conversation: some View {
-        let messages = ForEach(chat.items) { item in
-            let outsideExpandedCard = expandedArtifact.map { id in !item.artifacts.contains(where: { $0.id == id }) } ?? false
+    private func messages(_ items: ArraySlice<ChatItem>) -> some View {
+        ForEach(items) { item in
+            let outsideExpandedCard = expandedArtifact.map { id in !item.artifactIDs.contains(id) } ?? false
             let entering = !reduceMotion && arriving.contains(item.id)
             let pop = Animation.spring(duration: 0.46, bounce: 0.32).delay(item.user ? 0 : 0.09)
             VStack(alignment: .leading, spacing: 0) {
@@ -520,15 +560,21 @@ struct ChatView: View {
                         MessageView(item: item, generating: chat.busy && item.id == chat.items.last?.id,
                                     preview: openAttachment, qrPhoto: qrPhoto(for: item),
                                     artifactViewportHeight: artifactViewportHeight, expandedArtifact: expandedArtifact,
-                                    toggleArtifact: toggleArtifact)
+                                    toggleArtifact: toggleArtifact, dismissKeyboard: { focused = false },
+                                    savedCards: chat.skills.savedCards, chat: chat)
                             .contextMenu {
                                 if !item.text.isEmpty {
                                     Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
                                     if !chat.busy || item.id != chat.items.last?.id { speechAction(item) }
                                 }
                             }
-                            .simultaneousGesture(dismissKeyboardTap)
-                        if item.unavailable != true, item.id == chat.items.last?.id, chat.canContinueReply, !voice.live {
+                        if item.id == chat.items.last?.id, chat.canRetryWithoutThinking, !voice.live, !reading {
+                            Button("Повторить без рассуждений", systemImage: "arrow.clockwise") {
+                                let previous = item.id
+                                chat.retryWithoutThinking()
+                                if let reply = chat.items.last, reply.id != previous { voice.sent(reply.id, in: chat) }
+                            }.font(.subheadline).accessibilityIdentifier("retryWithoutThinking")
+                        } else if item.unavailable != true, item.id == chat.items.last?.id, chat.canContinueReply, !voice.live {
                             Button("Продолжить", systemImage: "play.fill") {
                                 send(chat.continueReply)
                             }.font(.subheadline).accessibilityIdentifier("continueReply")
@@ -566,18 +612,29 @@ struct ChatView: View {
                 if entering { arriving.remove(item.id) }
             }
         }
+    }
+
+    private var conversation: some View {
+        // Lazy height estimates can oscillate indefinitely as the keyboard moves
+        // over very uneven rows. Measure a page at a time, keeping the visible
+        // message anchored when another page is prepended.
+        let recent = chat.items.suffix(visibleHistory)
         return ScrollViewReader { reader in
             ScrollView {
-                VStack(spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 22) { messages }
-                        .padding(.horizontal, 16).padding(.vertical, 18)
-                        .frame(minHeight: artifactViewportHeight, alignment: .topLeading)
-                        .background { keyboardDismissBackground }
-                    Color.clear.frame(height: 0).id(TranscriptAnchor.end)
+                VStack(alignment: .leading, spacing: 22) {
+                    messages(recent)
                 }
+                .padding(.horizontal, 16).padding(.vertical, 18)
+                .background { keyboardDismissBackground }
+                Color.clear.frame(height: 0).id(TranscriptAnchor.end)
             }
-            // Lazy rows refine their height as the history is restored. Scrolling
-            // inside a content-size callback feeds that estimate back into layout.
+            .background { keyboardDismissBackground }
+            .scrollPosition($transcriptPosition)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+                guard let before = pendingPage, height > before.height else { return }
+                pendingPage = nil
+                transcriptPosition.scrollTo(y: max(0, before.top + height - before.height))
+            }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(following && !dragging && expandedArtifact == nil ? .bottom : nil, for: .sizeChanges)
             .defaultScrollAnchor(.top, for: .alignment)
@@ -604,14 +661,25 @@ struct ChatView: View {
             .onChange(of: expandedArtifact) { _, artifact in
                 if let artifact { reader.scrollTo(artifact, anchor: .top) }
             }
+            .task(id: chat.loadingHistory) {
+                // The composer replaces the progress line once restoration ends.
+                // Its height changes the viewport even when the last ID is unchanged.
+                guard !chat.loadingHistory else { return }
+                await Task.yield()
+                guard !Task.isCancelled, following, !dragging, replyStart == nil,
+                      expandedArtifact == nil else { return }
+                reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
+            }
             // A restored preview and the complete transcript share their last ID.
             .onChange(of: chat.items.last?.id) { _, id in
                 if let expandedArtifact,
-                   chat.items.contains(where: { $0.artifacts.contains(where: { $0.id == expandedArtifact }) }) { return }
+                   chat.items.contains(where: { $0.artifactIDs.contains(expandedArtifact) }) { return }
                 expandedArtifact = nil
                 if let id, replyStart == id { return }
                 replyStart = nil
                 following = true
+                pendingPage = nil
+                visibleHistory = Self.historyPage
                 reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
             }
             .onScrollPhaseChange { _, phase, context in
@@ -620,30 +688,52 @@ struct ChatView: View {
                     newReply = nil
                     replyStart = nil
                 } else if phase == .idle || phase == .animating {
-                    if dragging && phase == .idle { following = nearBottom(context.geometry) }
+                    if dragging && phase == .idle {
+                        let geometry = context.geometry
+                        following = nearBottom(geometry)
+                        // Prepend between gestures. During deceleration UIKit
+                        // would immediately undo the offset correction.
+                        if !following, recent.startIndex > 0, pendingPage == nil, !chat.loadingHistory,
+                           geometry.visibleRect.minY < geometry.containerSize.height * 2.5 {
+                            pendingPage = PageAnchor(height: geometry.contentSize.height, top: geometry.visibleRect.minY)
+                            visibleHistory += Self.historyPage
+                        }
+                    }
                     dragging = false
                 }
             }
-            .overlay(alignment: .bottom) {
-                if !following && expandedArtifact == nil {
-                    Button {
-                        dragging = false
-                        newReply = nil
-                        replyStart = nil
-                        following = true
-                        withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo(TranscriptAnchor.end, anchor: .bottom) }
-                    } label: {
-                        Image(systemName: "arrow.down").font(.body.bold()).frame(width: 44, height: 44)
-                            .background(.regularMaterial, in: Circle()).shadow(color: .black.opacity(0.12), radius: 5)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(8)
-                    .accessibilityLabel("К последнему сообщению")
-                    .accessibilityIdentifier("scrollToLatest")
+            .overlay(alignment: .bottomTrailing) {
+                if voice.live && !following && expandedArtifact == nil {
+                    latestButton.padding(8)
                 }
             }
         }
+    }
+
+    private var latestButton: some View {
+        Button {
+            dragging = false
+            newReply = nil
+            replyStart = nil
+            following = true
+            pendingPage = nil
+            visibleHistory = Self.historyPage
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+        } label: {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.indigo)
+                .frame(width: 34, height: 34)
+                .background(.regularMaterial, in: Circle())
+                .background(.indigo.opacity(0.13), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("К последнему сообщению")
+        .accessibilityIdentifier("scrollToLatest")
     }
 
     private func toggleArtifact(_ id: UUID) {
@@ -685,7 +775,7 @@ struct ChatView: View {
             else if speak {
                 focused = false
                 voice.start(chat)
-            } else if needsModel { models = true }
+            } else if needsModel { models = ModelsView.startingSection(catalog) }
             else { send(chat.send) }
         } label: {
             ZStack {
@@ -721,6 +811,7 @@ struct ChatView: View {
                 }
                 Divider()
             }
+            ChatFolderBadge(chat: chat, documents: chat.hub.documents, choose: chooseFolder, remote: chat.usesRemote)
             if chat.isCaptioning && chat.attachments.isEmpty && !reading {
                 Text("Прикрепите одно изображение")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7)
@@ -755,9 +846,30 @@ struct ChatView: View {
             HStack(spacing: 5) {
                 options
                 if ready && !chat.hasStarted { thinkingControl }
+                #if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+                LocalSearchButton(hub: chat.hub)
+                #endif
+                Button {
+                    focused = false
+                    showingCards = true
+                } label: {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Карточки")
+                .accessibilityIdentifier("openCards")
+                // Even with the keyboard up on an SE, keep the first lines of a
+                // long reply readable and the stop/send target in the same place.
+                if !chat.items.isEmpty && !following {
+                    latestButton.transition(.scale(scale: 0.86).combined(with: .opacity))
+                }
                 Spacer(minLength: 1)
                 composerButton
-            }.buttonStyle(.plain)
+            }
+            .buttonStyle(.plain)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: following)
         }
         .padding(12)
         .background(panel, in: .rect(cornerRadius: 27))
@@ -766,10 +878,20 @@ struct ChatView: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
+    private func chooseFolder() {
+        focused = false
+        choosingFolder = true
+        importing = true
+    }
+
     private var options: some View {
         Menu {
             Button("Фото", systemImage: "photo") { choosingPhoto = true }.disabled(reading)
-            Button("Файлы", systemImage: "folder") { importing = true }.disabled(reading)
+            Button("Файлы", systemImage: "paperclip") { choosingFolder = false; importing = true }.disabled(reading)
+            if !chat.isCaptioning {
+                ChatFolderMenu(chat: chat, documents: chat.hub.documents, choose: chooseFolder)
+                    .disabled(reading || chat.busy)
+            }
             if chat.canScanQR {
                 Button("QR с фото", systemImage: "qrcode.viewfinder") { choosingQRPhoto = true }.disabled(reading)
             }

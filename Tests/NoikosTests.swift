@@ -6,7 +6,55 @@ import llama
 #endif
 @testable import Noikos
 
+func ggufHeader(architecture: String, template: String? = nil, metadata: [(String, String)] = [],
+                        dimensions: [(String, UInt32)] = [],
+                        tensors: [(String, Int, Int)] = []) -> Data {
+    var header = Data("GGUF".utf8)
+    func number<T: FixedWidthInteger>(_ n: T) {
+        withUnsafeBytes(of: n.littleEndian) { header.append(contentsOf: $0) }
+    }
+    func string(_ s: String) {
+        number(UInt64(s.utf8.count))
+        header.append(contentsOf: s.utf8)
+    }
+    var strings = [("general.architecture", architecture)] + metadata
+    if let template { strings.append(("tokenizer.chat_template", template)) }
+    number(UInt32(3))
+    number(UInt64(tensors.count))
+    number(UInt64(strings.count + dimensions.count))
+    for (key, value) in strings {
+        string(key)
+        number(UInt32(8)) // GGUF string
+        string(value)
+    }
+    for (key, value) in dimensions {
+        string(key)
+        number(UInt32(4)) // GGUF uint32
+        number(value)
+    }
+    var offset: UInt64 = 0
+    for (name, width, rows) in tensors {
+        string(name)
+        number(UInt32(2))
+        number(UInt64(width))
+        number(UInt64(rows))
+        number(UInt32(0)) // F32
+        number(offset)
+        offset += UInt64(width * rows * 4)
+    }
+    while !header.count.isMultiple(of: 32) { header.append(0) }
+    return header
+}
+
 extension NoikosTests {
+    @MainActor func testModelPickerStartsWhereTheUserCanAct() {
+        typealias Source = ModelsView.Source
+        XCTAssertEqual(Source.initial(remote: false, installed: false, transferring: false), .download)
+        XCTAssertEqual(Source.initial(remote: false, installed: false, transferring: true), .local)
+        XCTAssertEqual(Source.initial(remote: false, installed: true, transferring: false), .local)
+        XCTAssertEqual(Source.initial(remote: true, installed: true, transferring: false), .cloud)
+    }
+
     func testNativeToolSchemaOccursOnceRegardlessOfHistoryAndCompaction() throws {
         let marker = "schema_marker_351"
         let tool = ToolSpec(name: "check_fixture", summary: marker, schema: ["type": "object", "properties": [:]])
@@ -497,46 +545,6 @@ final class NoikosTests: XCTestCase {
         try ModelCatalog.verify(url, model: file)
         try Data("GGUFchanged".utf8).write(to: url)
         XCTAssertThrowsError(try ModelCatalog.verify(url, model: file))
-    }
-
-    private func ggufHeader(architecture: String, template: String? = nil, metadata: [(String, String)] = [],
-                            dimensions: [(String, UInt32)] = [],
-                            tensors: [(String, Int, Int)] = []) -> Data {
-        var header = Data("GGUF".utf8)
-        func number<T: FixedWidthInteger>(_ n: T) {
-            withUnsafeBytes(of: n.littleEndian) { header.append(contentsOf: $0) }
-        }
-        func string(_ s: String) {
-            number(UInt64(s.utf8.count))
-            header.append(contentsOf: s.utf8)
-        }
-        var strings = [("general.architecture", architecture)] + metadata
-        if let template { strings.append(("tokenizer.chat_template", template)) }
-        number(UInt32(3))
-        number(UInt64(tensors.count))
-        number(UInt64(strings.count + dimensions.count))
-        for (key, value) in strings {
-            string(key)
-            number(UInt32(8)) // GGUF string
-            string(value)
-        }
-        for (key, value) in dimensions {
-            string(key)
-            number(UInt32(4)) // GGUF uint32
-            number(value)
-        }
-        var offset: UInt64 = 0
-        for (name, width, rows) in tensors {
-            string(name)
-            number(UInt32(2))
-            number(UInt64(width))
-            number(UInt64(rows))
-            number(UInt32(0)) // F32
-            number(offset)
-            offset += UInt64(width * rows * 4)
-        }
-        while !header.count.isMultiple(of: 32) { header.append(0) }
-        return header
     }
 
     #if canImport(llama)
@@ -1394,7 +1402,8 @@ final class NoikosTests: XCTestCase {
         XCTAssertTrue(try Attachment.read(pdf).text.contains("705"))
         let xlsx = try XCTUnwrap(Bundle(for: type(of: self)).url(forResource: "sample", withExtension: "xlsx"))
         let sheet = try Attachment.read(xlsx).text
-        XCTAssertTrue(sheet.contains("Тула\t\t42"), sheet)
+        XCTAssertEqual(sheet, "[Регистрация]\nТула |  | 42\n\n[Транспорт & рейсы]\nПолярники | 74")
+        XCTAssertEqual(try Attachment.libraryText(xlsx, recognizeScannedPDF: false).contents, sheet)
     }
 }
 
@@ -1901,9 +1910,9 @@ final class CloudTransportTests: XCTestCase {
 
     func testBothTransportsDistinguishProviderErrorsWithoutEchoingTheBody() async throws {
         let scenarios = [
-            ("quota", "баланс"), ("rate", "частоту"), ("plain429", "частоту"),
+            ("quota", "баланс"), ("rate", "частоту"), ("plain429", "частоту"), ("busy", "Модель занята"),
             ("unavailable", "Повторите запрос позже"), ("auth", "ключ API"),
-            ("streamRate", "частоту"), ("context", nil)
+            ("streamRate", "частоту"), ("streamBusy", "Модель занята"), ("context", nil)
         ]
         let configuration = fixtureConfiguration()
         for endpoint in endpoints {
@@ -1981,6 +1990,13 @@ private final class CloudTransportProtocol: URLProtocol {
             status = 200
             body = "data: " + (responses ? #"{"type":"error","code":"rate_limit_exceeded"}"#
                                           : #"{"error":{"code":"rate_limit_exceeded"}}"#) + "\n\n"
+        case "streamBusy":
+            status = 200
+            body = "data: " + (responses ? #"{"type":"error","code":"busy","message":"private-fixture-detail"}"#
+                                          : #"{"error":{"code":"busy","message":"private-fixture-detail"}}"#) + "\n\n"
+        case "busy":
+            status = 429
+            body = #"{"error":{"code":"busy","message":"private-fixture-detail"}}"#
         case "quota":
             status = 429
             body = #"{"error":{"type":"insufficient_quota","message":"private-fixture-detail"}}"#
@@ -1989,7 +2005,7 @@ private final class CloudTransportProtocol: URLProtocol {
             body = #"{"error":{"code":"rate_limit_exceeded","message":"private-fixture-detail"}}"#
         case "plain429":
             status = 429
-            body = "<html>private-fixture-detail</html>"
+            body = "<html>private-fixture-detail: The model is busy.</html>"
         case "unavailable":
             status = 503
             body = #"{"error":{"code":"invalid_api_key","message":"private-fixture-detail"}}"#

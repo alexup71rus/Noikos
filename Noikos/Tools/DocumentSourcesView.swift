@@ -26,7 +26,7 @@ struct DocumentSourcesView: View {
                             get: { sources.sources.first(where: { $0.id == source.id })?.enabled ?? false },
                             set: { enabled in perform { try sources.setEnabled(enabled, id: source.id) } }
                         )) {
-                            Label(source.name, systemImage: source.kind == .folder ? "folder" : "doc")
+                            Label(source.displayName, systemImage: source.kind == .folder ? "folder" : "doc")
                         }
                         if source.isLocal {
                             Text("Файлы → На iPhone → Noikos → Library")

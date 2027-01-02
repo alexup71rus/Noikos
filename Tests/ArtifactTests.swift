@@ -3,6 +3,59 @@ import XCTest
 @testable import Noikos
 
 final class ArtifactTests: XCTestCase {
+    @MainActor func testRestoredFieldsRefreshDependentTextWithoutReplayingActions() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        var snapshot: String?
+        let state = ArtifactWebState { snapshot = $0 }
+        state.install(in: config.userContentController)
+        defer { ArtifactWebState.uninstall(from: config.userContentController) }
+
+        func page() async throws -> WKWebView {
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 240), configuration: config)
+            web.loadHTMLString("""
+                <input type="number" id="km" value="8" oninput="refresh()">
+                <select id="speed" onchange="refresh()"><option>4</option><option>2</option></select>
+                <input id="unchanged" oninput="window.actions++">
+                <input type="password" id="secret" oninput="window.actions++">
+                <button onclick="window.actions++">Draw</button><b id="duration"></b>
+                <script>
+                window.actions = 0;
+                function refresh() {
+                    const hours = document.getElementById('km').value / document.getElementById('speed').value;
+                    document.getElementById('duration').textContent = hours + ' ч';
+                    window.updates.push(hours);
+                }
+                window.updates = [];
+                refresh();
+                </script>
+                """, baseURL: nil)
+            try await waitForCard(web, ready: "window.updates?.length === 1")
+            return web
+        }
+
+        let first = try await page()
+        await state.restore(nil, in: first)
+        _ = try await first.evaluateJavaScript("""
+            document.getElementById('km').value = '14';
+            document.getElementById('speed').value = '2';
+            document.getElementById('secret').value = 'unsaved';
+            refresh();
+            """)
+        await ArtifactWebState.capture(in: first)
+        let saved = try XCTUnwrap(snapshot)
+        XCTAssertFalse(saved.contains("unsaved"))
+
+        let second = try await page()
+        await state.restore(saved, in: second)
+        let text = try await second.evaluateJavaScript("document.getElementById('duration').textContent") as? String
+        let updates = try await second.evaluateJavaScript("window.updates") as? [Int]
+        let actions = try await second.evaluateJavaScript("window.actions") as? Int
+        XCTAssertEqual(text, "7 ч")
+        XCTAssertEqual(updates, [2, 7, 7], "Both handlers must see the final pair of restored values.")
+        XCTAssertEqual(actions, 0)
+    }
+
     @MainActor func testArtifactPagesReuseAndRestoreStateWithinLimit() async throws {
         let store = ArtifactPageStore(limit: 2)
         let card = Self.interactiveCard()
@@ -45,9 +98,8 @@ final class ArtifactTests: XCTestCase {
         _ = try await initial.callAsyncJavaScript("""
             const entry = document.getElementById('entry');
             entry.value = text;
-            const actions = window.webkit.messageHandlers.actions;
-            actions.postMessage({type:'input', path:[0], value:entry.value, key:''});
-            actions.postMessage({type:'click', path:[1], value:'', key:''});
+            document.getElementById('roll').click();
+            globalThis.noikosCaptureCardState();
             """, arguments: ["text": text], in: nil, contentWorld: .world(name: "NoikosArtifactState"))
         _ = store.page(for: Self.interactiveCard())
         let restored = store.page(for: card)
@@ -78,12 +130,38 @@ final class ArtifactTests: XCTestCase {
         XCTAssertEqual(reset, ["start", ""])
     }
 
+    @MainActor func testArtifactRestoresFromDiskWithoutRepeatingClick() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let chat = UUID()
+        let card = Self.interactiveCard()
+        let revision = ArtifactStateAdapters.revision(of: card.presentationHTML, in: .chat(chat))
+        let key = ArtifactStateScope.chat(chat).key(for: card.id)
+        let disk = ArtifactStateStore(root: directory)
+        let first = ArtifactPageStore(stateStore: disk)
+        let edited = first.page(for: card, scope: .chat(chat))
+        try await waitForCard(edited)
+        let changed = try await editCard(edited)
+        XCTAssertNotNil(disk.read(key, revision: revision))
+        first.reset()
+
+        let second = ArtifactPageStore(stateStore: ArtifactStateStore(root: directory))
+        let reopened = second.page(for: card, scope: .chat(chat))
+        try await waitForCard(reopened)
+        let state = try await cardState(reopened)
+        let rolls = try await reopened.evaluateJavaScript("window.rollCount") as? Int
+        XCTAssertEqual(state, changed)
+        XCTAssertEqual(rolls, 0)
+    }
+
     private static func interactiveCard() -> Artifact {
         Artifact(title: "Fixture", height: 240, html: """
             <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
             <body><input id="entry" value="start"><button id="roll">Roll</button><output id="result"></output>
             <script>
+            window.rollCount = 0;
             document.getElementById('roll').onclick = () => {
+                window.rollCount++;
                 document.getElementById('result').textContent = String(Math.random());
             };
             </script></body>
@@ -102,15 +180,13 @@ final class ArtifactTests: XCTestCase {
     }
 
     @MainActor private func editCard(_ web: WKWebView) async throws -> [String] {
-        // XCTest scripts cannot produce trusted touch events. Send the same
-        // journal entries from the isolated world after making the edits.
+        // XCTest scripts cannot produce trusted touch events. Capture the
+        // same snapshot from the isolated world after making the edits.
         _ = try await web.callAsyncJavaScript("""
             const entry = document.getElementById('entry');
             entry.value = 'changed';
-            const actions = window.webkit.messageHandlers.actions;
-            actions.postMessage({type:'input', path:[0], value:entry.value, key:''});
             document.getElementById('roll').click();
-            actions.postMessage({type:'click', path:[1], value:'', key:''});
+            globalThis.noikosCaptureCardState();
             """, arguments: [:], in: nil, contentWorld: .world(name: "NoikosArtifactState"))
         let changed = try await cardState(web)
         XCTAssertEqual(changed.first, "changed")

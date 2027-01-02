@@ -62,7 +62,7 @@ struct HistoryReplay {
             // would change the prefix before its additional_tools declaration.
             // Discard both when the renderer expires, keeping actual results.
             let calls = turn.calls.filter {
-                responses[$0.id] != nil && (ids?.contains($0.id) ?? true) &&
+                !ToolSpec.workspaceActions.contains($0.name) && responses[$0.id] != nil && (ids?.contains($0.id) ?? true) &&
                     ChatReplay.retains($0.name, live: $0.id == liveActivation, keepListing: keepListing)
             }
             guard !calls.isEmpty else { continue }

@@ -196,11 +196,16 @@ final class SkillLibrary: ObservableObject {
     nonisolated static let activationName = ToolSpec.activationName
     nonisolated static let listingName = SkillCatalogSpecs.listingName
     private static let hiddenCardsKey = "noikos.cards.hidden"
+    private(set) lazy var savedCards: ChatCreationLibrary = {
+        let inApp = directory.standardizedFileURL == URL.documentsDirectory.appending(path: "Skills", directoryHint: .isDirectory).standardizedFileURL
+        let root = inApp ? URL.applicationSupportDirectory : directory
+        return ChatCreationLibrary(root: root.appending(path: inApp ? "SavedCards" : ".SavedCards", directoryHint: .isDirectory))
+    }()
     private static let disabledKey = "noikos.skills.disabled"
     private static let migratedTogglesKey = "noikos.skills.migratedToolToggles"
     private static let reservedToolNames = Set(
         [activationName, listingName, SkillDraft.creationTool.name, ToolSpec.loaderName] + ToolGroup.allCases.flatMap(\.toolNames)
-    )
+    ).union(ToolSpec.workspaceActions)
     private static let authoredPrefix = "custom_"
     private static let authoredFileLimit = 1024 * 1024
 

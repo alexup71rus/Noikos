@@ -26,11 +26,12 @@ struct ChatToolCatalog {
 
     let specs: [ToolSpec]
 
-    init(specs: [ToolSpec], loaded: [Category] = []) {
+    init(specs: [ToolSpec], loaded: [Category] = [], directDocuments: Bool = false) {
         var grouped: [Category: [ToolSpec]] = [:]
         var direct: [ToolSpec] = []
         for spec in specs {
-            if let category = Category.allCases.first(where: { $0.contains(spec) }) {
+            if let category = Category.allCases.first(where: { $0.contains(spec) }),
+               !directDocuments || category != .documents {
                 grouped[category, default: []].append(spec)
             } else {
                 direct.append(spec)
@@ -95,7 +96,7 @@ enum CoreToolSpecs {
     static let files: [ToolSpec] = [
         .object("library_list", "Список источников или содержимое папки. Используй path из результата.",
                 optional: ["path", "offset"], typed: ["offset": "integer"]),
-        .object("library_read", "Читать документ по path из поиска или списка. Продолжение с next_offset.",
+        .object("library_read", "Файл по path из списка или поиска. Продолжение с next_offset." + ReadOnlyLibrary.photoHint,
                 ["path"], optional: ["offset"], typed: ["offset": "integer"]),
         .object("library_search", "Искать по имени и тексту во всех моих документах или по path. Продолжение с next_cursor.",
                 ["query"], optional: ["path", "cursor"])
@@ -186,6 +187,7 @@ final class ToolHub: ObservableObject {
 
     init(defaults: UserDefaults = .standard, kiwix: KiwixStore? = nil,
          searchDatabase: URL = PublicTools.indexURL,
+         documentDirectory: URL = ReadOnlyLibrary.defaultURL,
          hasSecret: (String) -> Bool = { ToolSecrets.get($0) != nil },
          webSearch: @escaping WebSearch = { query, provider, preferRussianDomains in
              try await PublicTools.search(query, provider: provider, preferRussianDomains: preferRussianDomains)
@@ -201,7 +203,7 @@ final class ToolHub: ObservableObject {
         self.skillMCPCall = skillMCPCall
         self.nativeSkills = nativeSkills ?? NativeSkillTools(defaults: defaults)
         self.defaults = defaults
-        self.documents = DocumentSources(defaults: defaults)
+        self.documents = DocumentSources(defaults: defaults, localURL: documentDirectory)
         self.kiwix = kiwix ?? .shared
         kiwixEnabled = defaults.object(forKey: "tools.kiwix.enabled") as? Bool ?? true
         facts = defaults.data(forKey: "tools.facts")
@@ -290,7 +292,8 @@ final class ToolHub: ObservableObject {
                  contextLimit: Int = 4096, toolResultBytes: Int? = nil, freshReadApproved: Bool = false,
                  search: ChatSearchSettings? = nil, manualServerIDs: Set<UUID>? = nil,
                  kiwixArchiveIDs: Set<UUID>? = nil, documentScope: [String: Data]? = nil,
-                 allowedNames: Set<String>? = nil, mcpEnabled: Bool? = nil) async throws -> String {
+                 allowedNames: Set<String>? = nil, mcpEnabled: Bool? = nil,
+                 onPhoto: ((FileEvidence) -> Void)? = nil) async throws -> String {
         let config = search ?? chatSearchSettings
         let menu = specs(search: config, manualServerIDs: manualServerIDs,
                          kiwixArchiveIDs: kiwixArchiveIDs, documentScope: documentScope,
@@ -372,7 +375,7 @@ final class ToolHub: ObservableObject {
             let result = try await documents.execute(name: call.name, path: args["path"] as? String ?? "",
                                                      query: call.name == "library_search" ? required("query") : question ?? "",
                                                      offset: args["offset"] as? Int ?? 0, cursor: args["cursor"] as? String ?? "",
-                                                     resultBytes: toolResultBytes ?? max(450, contextLimit / 2), scope: documentScope)
+                                                     resultBytes: toolResultBytes ?? max(450, contextLimit / 2), scope: documentScope, onPhoto: onPhoto)
             guard allowedNames?.contains("library_search") ?? libraryEnabled else { throw NoikosError("Поиск по документам выключен.") }
             return result
         case "mcp_list", "mcp_call":

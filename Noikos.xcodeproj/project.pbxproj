@@ -11,6 +11,7 @@
 		069A5FFFB27F69F28273D269 /* KiwixStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45286C183DE602DDAAE88D19 /* KiwixStore.swift */; };
 		1924442506EEE952266D8E8B /* Attachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8906D6567288707A72C1192F /* Attachments.swift */; };
 		1B2FB5CE29DBC158AEC84E1B /* ArtifactView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8879F439A11F4E3DE4797184 /* ArtifactView.swift */; };
+		343B43ACD12A3EBF7D12EB13 /* ArtifactState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F5FEFFCC94A0C8E04711C73 /* ArtifactState.swift */; };
 		BF44947B088EE1C98881D2C5 /* RandomSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CA525B736CD12DE53431465 /* RandomSelection.swift */; };
 		9B8B458CD52C171E7D00B6F1 /* QRCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45A5DFCA174FFA632A0D16E /* QRCard.swift */; };
 		1DD2FC2A59A3B213585950E1 /* PublicTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10704AE7A113CF1681137654 /* PublicTools.swift */; };
@@ -20,13 +21,19 @@
 		20125B8000598BE415877961 /* ModelCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBBB8C667EB189765693DE36 /* ModelCatalog.swift */; };
 		203656D88B013E7508BE3A6A /* LocalPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D802355D6DCB876C28FA9C5 /* LocalPrompt.swift */; };
 		212F9BDFC63EC008CB70607E /* DocumentSources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83BAF21C40A9FE50EC410B18 /* DocumentSources.swift */; };
+		57223F2CB3CD17CE147BB150 /* ChatFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E67BD85B9AFA4CEA7BF4BE /* ChatFolder.swift */; };
+		3D1EE68D9C959670AE5F8FD7 /* ChatOutputs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A600A1482016BC29AD7FA123 /* ChatOutputs.swift */; };
+		DB0806D029A37F490796E344 /* FolderChanges.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE3C69191A226052EF5B725C /* FolderChanges.swift */; };
 		22B673DE5B6AE6CCBE2F7BC3 /* RemoteEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D02882855E7F084F2DA49E2E /* RemoteEngine.swift */; };
 		F7B7CB4FB9679A44285B03EF /* OpenAIResponses.swift in Sources */ = {isa = PBXBuildFile; fileRef = 528960A88866DCAC696854B9 /* OpenAIResponses.swift */; };
 		8A7A451BA25171790752C451 /* CloudDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01550D6E5C92C1BFE7C04A4C /* CloudDiscovery.swift */; };
 		2535FB6B9FBE272D8A2C08BF /* NoikosTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30D1F32679FC4CB8E7EA7140 /* NoikosTests.swift */; };
 		B597BA3293BF43D48954488E /* ChatStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D5153CD38D748EAB202704D /* ChatStoreTests.swift */; };
 		82628DF371F311ADB9C58CE8 /* PhoneChatsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11858E3B409555E7372868E /* PhoneChatsTests.swift */; };
+		5E0FE8504CEA3F652D368800 /* FolderChangesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67396AA98069D834D98C88F9 /* FolderChangesTests.swift */; };
+		50EC2C74C49D5A370EF58ADB /* ChatCreationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B8E1DB3C01F1979B32257BD /* ChatCreationTests.swift */; };
 		292FAE5BEEF1600B27640FD0 /* SkillDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FBBA8DF9194311ED57B75F4 /* SkillDraft.swift */; };
+		31C5FFA35B21F72923F08232 /* ChatCreation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 442D7A32376A1273A17C4378 /* ChatCreation.swift */; };
 		2A26A61FA961A3D8E3C0F18A /* ZIMBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = 299AB2D62063EC7A9370F525 /* ZIMBridge.mm */; };
 		2A5A379A802C26B1ACFB7AC9 /* DocumentLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02EDF902EF20B84461379C2D /* DocumentLibraryTests.swift */; };
 		3103C42C1E047FE069F18EBA /* libxml2.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 46FDA8A9CE48473F221B4924 /* libxml2.tbd */; };
@@ -94,6 +101,12 @@
 		F60D40B3501F0C7F990B7470 /* sample.xlsx in Resources */ = {isa = PBXBuildFile; fileRef = 79EB141E31507B0D5E782E0C /* sample.xlsx */; };
 		FC4F748F6F86DC8C38325848 /* SkillChatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6669D01A2B4042707848D055 /* SkillChatTests.swift */; };
 		FCD1BCAFF700F71A9827AE1A /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29004FF6077CB2BC5601C144 /* ChatView.swift */; };
+		879CB88D5B96193F4DA12412 /* ChatDocuments.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F8EFBCE808F747275B37DF /* ChatDocuments.swift */; };
+		8763E7D721CEF730DF6C5EFC /* CreationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A730FA7F1112CAD81A5ABB3E /* CreationView.swift */; };
+		481DD940E55098E00E6388EA /* FileReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E76EE66C2CAFE386E9023161 /* FileReview.swift */; };
+		C7EA8C27E369FFD5DED40605 /* CardGallery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 394E1C68E356B8685B9F667D /* CardGallery.swift */; };
+		D5CFE1B1FFB8E6CED86C6C3B /* ChatPageLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63A895F31910BEA9404BA2C7 /* ChatPageLink.swift */; };
+		4A719483CD20F68EC86FF27F /* LocalSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6265E98584B72DC8C4EDCF45 /* LocalSearchView.swift */; };
 		F03855E032A610E5CB998B38 /* ChatRoleEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */; };
 		2A710799622FABDCDBBED4BA /* ConversationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D68661087EB73F6D699CE5B /* ConversationsView.swift */; };
 		DF10F0AB1CC31E26D87134C0 /* LiteRTEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF10F0AB1CC31E26D87134C1 /* LiteRTEngine.swift */; };
@@ -165,6 +178,12 @@
 		23D7C953216EA0E826433DC9 /* GenerationSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GenerationSettings.swift; sourceTree = "<group>"; };
 		26D5878FB85BCDD1E3883874 /* CoreKiwix.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; name = CoreKiwix.xcframework; path = Vendor/CoreKiwix.xcframework; sourceTree = SOURCE_ROOT; };
 		29004FF6077CB2BC5601C144 /* ChatView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		F5F8EFBCE808F747275B37DF /* ChatDocuments.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatDocuments.swift; sourceTree = "<group>"; };
+		A730FA7F1112CAD81A5ABB3E /* CreationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CreationView.swift; sourceTree = "<group>"; };
+		E76EE66C2CAFE386E9023161 /* FileReview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FileReview.swift; sourceTree = "<group>"; };
+		394E1C68E356B8685B9F667D /* CardGallery.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CardGallery.swift; sourceTree = "<group>"; };
+		63A895F31910BEA9404BA2C7 /* ChatPageLink.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatPageLink.swift; sourceTree = "<group>"; };
+		6265E98584B72DC8C4EDCF45 /* LocalSearchView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LocalSearchView.swift; sourceTree = "<group>"; };
 		F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatRoleEditor.swift; sourceTree = "<group>"; };
 		6D68661087EB73F6D699CE5B /* ConversationsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ConversationsView.swift; sourceTree = "<group>"; };
 		299AB2D62063EC7A9370F525 /* ZIMBridge.mm */ = {isa = PBXFileReference; includeInIndex = 1; path = ZIMBridge.mm; sourceTree = "<group>"; };
@@ -172,6 +191,8 @@
 		30D1F32679FC4CB8E7EA7140 /* NoikosTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoikosTests.swift; sourceTree = "<group>"; };
 		1D5153CD38D748EAB202704D /* ChatStoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatStoreTests.swift; sourceTree = "<group>"; };
 		A11858E3B409555E7372868E /* PhoneChatsTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PhoneChatsTests.swift; sourceTree = "<group>"; };
+		67396AA98069D834D98C88F9 /* FolderChangesTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FolderChangesTests.swift; sourceTree = "<group>"; };
+		6B8E1DB3C01F1979B32257BD /* ChatCreationTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatCreationTests.swift; sourceTree = "<group>"; };
 		35BD729D8F4EE670A4FE1E75 /* GenerationTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GenerationTests.swift; sourceTree = "<group>"; };
 		EA420D089BEA413B8BCA2EB4 /* IntegrationTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = IntegrationTests.swift; sourceTree = "<group>"; };
 		148007E1C27B4364D5EF58C6 /* ArtifactTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArtifactTests.swift; sourceTree = "<group>"; };
@@ -211,12 +232,17 @@
 		7CBA00462385ACF968148B84 /* ToolRecoveryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ToolRecoveryTests.swift; sourceTree = "<group>"; };
 		FA5E6F866BAC4A44B1156E8E /* ArticleTextTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArticleTextTests.swift; sourceTree = "<group>"; };
 		82FC4E1EB0642B22563D68A1 /* Noikos.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = Noikos.xcconfig; sourceTree = "<group>"; };
+		1873C59D4B38535751FAD091 /* NoikosTests.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = NoikosTests.xcconfig; sourceTree = "<group>"; };
 		82FC4E1EB0642B22563D68A2 /* Signing.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		82FC4E1EB0642B22563D68A3 /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = LICENSE; sourceTree = "<group>"; };
 		83BAF21C40A9FE50EC410B18 /* DocumentSources.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DocumentSources.swift; sourceTree = "<group>"; };
+		A0E67BD85B9AFA4CEA7BF4BE /* ChatFolder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatFolder.swift; sourceTree = "<group>"; };
+		A600A1482016BC29AD7FA123 /* ChatOutputs.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatOutputs.swift; sourceTree = "<group>"; };
+		AE3C69191A226052EF5B725C /* FolderChanges.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FolderChanges.swift; sourceTree = "<group>"; };
 		84F8647F2AA06430DDD6A001 /* ToolsSettingsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ToolsSettingsView.swift; sourceTree = "<group>"; };
 		87AFB611B62548CA72EEC6B9 /* ReadOnlyLibrary.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReadOnlyLibrary.swift; sourceTree = "<group>"; };
 		8879F439A11F4E3DE4797184 /* ArtifactView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArtifactView.swift; sourceTree = "<group>"; };
+		3F5FEFFCC94A0C8E04711C73 /* ArtifactState.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ArtifactState.swift; sourceTree = "<group>"; };
 		8CA525B736CD12DE53431465 /* RandomSelection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RandomSelection.swift; sourceTree = "<group>"; };
 		D45A5DFCA174FFA632A0D16E /* QRCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = QRCard.swift; sourceTree = "<group>"; };
 		8906D6567288707A72C1192F /* Attachments.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Attachments.swift; sourceTree = "<group>"; };
@@ -224,6 +250,7 @@
 		95C80B0E7A58145DC299CC23 /* RichMessage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RichMessage.swift; sourceTree = "<group>"; };
 		96B5B01D76DEE867EBAA5244 /* KiwixView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = KiwixView.swift; sourceTree = "<group>"; };
 		9FBBA8DF9194311ED57B75F4 /* SkillDraft.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillDraft.swift; sourceTree = "<group>"; };
+		442D7A32376A1273A17C4378 /* ChatCreation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatCreation.swift; sourceTree = "<group>"; };
 		A5221B76C2656E2C583236C6 /* SkillSchema.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SkillSchema.swift; sourceTree = "<group>"; };
 		A60C6BD999BB86270284DEBE /* NoikosApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NoikosApp.swift; sourceTree = "<group>"; };
 		AB34D46E8D619D5DA72F8019 /* DocumentSourcesView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DocumentSourcesView.swift; sourceTree = "<group>"; };
@@ -349,6 +376,8 @@
 				30D1F32679FC4CB8E7EA7140 /* NoikosTests.swift */,
 				1D5153CD38D748EAB202704D /* ChatStoreTests.swift */,
 				A11858E3B409555E7372868E /* PhoneChatsTests.swift */,
+				67396AA98069D834D98C88F9 /* FolderChangesTests.swift */,
+				6B8E1DB3C01F1979B32257BD /* ChatCreationTests.swift */,
 				79EB141E31507B0D5E782E0C /* sample.xlsx */,
 				35BD729D8F4EE670A4FE1E75 /* GenerationTests.swift */,
 				EA420D089BEA413B8BCA2EB4 /* IntegrationTests.swift */,
@@ -383,6 +412,9 @@
 				DE1BD771E8F2BB1D2CD0B1F5 /* ToolHub.swift */,
 				84F8647F2AA06430DDD6A001 /* ToolsSettingsView.swift */,
 				83BAF21C40A9FE50EC410B18 /* DocumentSources.swift */,
+				A0E67BD85B9AFA4CEA7BF4BE /* ChatFolder.swift */,
+				A600A1482016BC29AD7FA123 /* ChatOutputs.swift */,
+				AE3C69191A226052EF5B725C /* FolderChanges.swift */,
 				AB34D46E8D619D5DA72F8019 /* DocumentSourcesView.swift */,
 			);
 			name = Tools;
@@ -396,6 +428,7 @@
 				185CBD1343CEAFDC9EC70227 /* Frameworks */,
 				1D660D8C5BE32933115C4D7F /* Noikos */,
 				82FC4E1EB0642B22563D68A1 /* Noikos.xcconfig */,
+				1873C59D4B38535751FAD091 /* NoikosTests.xcconfig */,
 				82FC4E1EB0642B22563D68A2 /* Signing.xcconfig */,
 				82FC4E1EB0642B22563D68A3 /* LICENSE */,
 				2D2BF1942FA3CA5946CA4EA2 /* Tests */,
@@ -439,6 +472,12 @@
 			isa = PBXGroup;
 			children = (
 				29004FF6077CB2BC5601C144 /* ChatView.swift */,
+				F5F8EFBCE808F747275B37DF /* ChatDocuments.swift */,
+				A730FA7F1112CAD81A5ABB3E /* CreationView.swift */,
+				E76EE66C2CAFE386E9023161 /* FileReview.swift */,
+				394E1C68E356B8685B9F667D /* CardGallery.swift */,
+				63A895F31910BEA9404BA2C7 /* ChatPageLink.swift */,
+				6265E98584B72DC8C4EDCF45 /* LocalSearchView.swift */,
 				F03855E032A610E5CB998B39 /* ChatRoleEditor.swift */,
 				6D68661087EB73F6D699CE5B /* ConversationsView.swift */,
 				68EA9AA19AE9B402EA4B83F3 /* MessageView.swift */,
@@ -457,6 +496,7 @@
 			isa = PBXGroup;
 			children = (
 				8879F439A11F4E3DE4797184 /* ArtifactView.swift */,
+				3F5FEFFCC94A0C8E04711C73 /* ArtifactState.swift */,
 				8CA525B736CD12DE53431465 /* RandomSelection.swift */,
 				D45A5DFCA174FFA632A0D16E /* QRCard.swift */,
 				60CD6195B834DD88B2E3417D /* SkillLibrary.swift */,
@@ -470,6 +510,7 @@
 				11D126D3CEB200AB115731AE /* SkillsSettingsView.swift */,
 				495D343B37EF2DA5CA0FBB4C /* Bundled */,
 				9FBBA8DF9194311ED57B75F4 /* SkillDraft.swift */,
+				442D7A32376A1273A17C4378 /* ChatCreation.swift */,
 				C02790942E539D00ED6EDB42 /* SkillEditorView.swift */,
 			);
 			name = Skills;
@@ -686,6 +727,12 @@
 				F7B7CB4FB9679A44285B03EF /* OpenAIResponses.swift in Sources */,
 				8A7A451BA25171790752C451 /* CloudDiscovery.swift in Sources */,
 				FCD1BCAFF700F71A9827AE1A /* ChatView.swift in Sources */,
+				879CB88D5B96193F4DA12412 /* ChatDocuments.swift in Sources */,
+				8763E7D721CEF730DF6C5EFC /* CreationView.swift in Sources */,
+				481DD940E55098E00E6388EA /* FileReview.swift in Sources */,
+				C7EA8C27E369FFD5DED40605 /* CardGallery.swift in Sources */,
+				D5CFE1B1FFB8E6CED86C6C3B /* ChatPageLink.swift in Sources */,
+				4A719483CD20F68EC86FF27F /* LocalSearchView.swift in Sources */,
 				F03855E032A610E5CB998B38 /* ChatRoleEditor.swift in Sources */,
 				2A710799622FABDCDBBED4BA /* ConversationsView.swift in Sources */,
 				0E40E68B2E174A20B1DF28B1 /* PhoneVoice.swift in Sources */,
@@ -714,6 +761,7 @@
 				4437721247938A5FCDEDFB5C /* ToolHub.swift in Sources */,
 				B985D46A1A47770D68196826 /* ToolsSettingsView.swift in Sources */,
 				1B2FB5CE29DBC158AEC84E1B /* ArtifactView.swift in Sources */,
+				343B43ACD12A3EBF7D12EB13 /* ArtifactState.swift in Sources */,
 				BF44947B088EE1C98881D2C5 /* RandomSelection.swift in Sources */,
 				9B8B458CD52C171E7D00B6F1 /* QRCard.swift in Sources */,
 				7BA184E2124E5E0FF585BAFD /* SkillLibrary.swift in Sources */,
@@ -738,7 +786,11 @@
 				2A26A61FA961A3D8E3C0F18A /* ZIMBridge.mm in Sources */,
 				4B3C7F3F29CBFE9CBC15FEB2 /* ZIMReader.swift in Sources */,
 				292FAE5BEEF1600B27640FD0 /* SkillDraft.swift in Sources */,
+				31C5FFA35B21F72923F08232 /* ChatCreation.swift in Sources */,
 				212F9BDFC63EC008CB70607E /* DocumentSources.swift in Sources */,
+				57223F2CB3CD17CE147BB150 /* ChatFolder.swift in Sources */,
+				3D1EE68D9C959670AE5F8FD7 /* ChatOutputs.swift in Sources */,
+				DB0806D029A37F490796E344 /* FolderChanges.swift in Sources */,
 				D39B83A249A4B595047633C7 /* DocumentSourcesView.swift in Sources */,
 				D1F261C06CF28112ECB617BA /* KiwixView.swift in Sources */,
 				DD97F77BA146701766695DCC /* SkillEditorView.swift in Sources */,
@@ -754,6 +806,8 @@
 				2535FB6B9FBE272D8A2C08BF /* NoikosTests.swift in Sources */,
 				B597BA3293BF43D48954488E /* ChatStoreTests.swift in Sources */,
 				82628DF371F311ADB9C58CE8 /* PhoneChatsTests.swift in Sources */,
+				5E0FE8504CEA3F652D368800 /* FolderChangesTests.swift in Sources */,
+				50EC2C74C49D5A370EF58ADB /* ChatCreationTests.swift in Sources */,
 				65EB7742966E618F82699A0D /* GenerationTests.swift in Sources */,
 				067A05CE84C642986EDF1093 /* IntegrationTests.swift in Sources */,
 				08CD5754B13BFE44B0FE73C8 /* ArtifactTests.swift in Sources */,
@@ -796,7 +850,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = Noikos/Noikos.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 76;
+				CURRENT_PROJECT_VERSION = 79;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -828,12 +882,12 @@
 		};
 		55B994BCF4A0C1616B11525B /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1873C59D4B38535751FAD091 /* NoikosTests.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				SWIFT_INCLUDE_PATHS = "$(inherited) $(SRCROOT)/Vendor/NoikosSearch/$(PLATFORM_NAME)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 76;
+				CURRENT_PROJECT_VERSION = 79;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",
@@ -865,7 +919,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = Noikos/Noikos.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 76;
+				CURRENT_PROJECT_VERSION = 79;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
@@ -897,12 +951,12 @@
 		};
 		A3E0AEDFD8BDEE2C41ADB9CC /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1873C59D4B38535751FAD091 /* NoikosTests.xcconfig */;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				SWIFT_INCLUDE_PATHS = "$(inherited) $(SRCROOT)/Vendor/NoikosSearch/$(PLATFORM_NAME)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 76;
+				CURRENT_PROJECT_VERSION = 79;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"\"$(SRCROOT)/Vendor/llama.xcframework/ios-arm64\"",

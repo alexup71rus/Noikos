@@ -4,6 +4,7 @@ extension ChatRole {
     var title: String {
         switch self {
         case .assistant: "Помощник"
+        case .femaleAssistant: "Помощница"
         case .translator: "Переводчик"
         case .analyst: "Аналитик"
         case .companion: "Собеседник"
@@ -13,6 +14,7 @@ extension ChatRole {
     var symbol: String {
         switch self {
         case .assistant: "sparkles"
+        case .femaleAssistant: "sparkles.square.filled.on.square"
         case .translator: "translate"
         case .analyst: "chart.bar.xaxis"
         case .companion: "bubble.left.and.bubble.right.fill"
@@ -22,6 +24,7 @@ extension ChatRole {
     fileprivate var tint: Color {
         switch self {
         case .assistant: .indigo
+        case .femaleAssistant: .purple
         case .translator: .teal
         case .analyst: .orange
         case .companion: .pink
@@ -54,11 +57,14 @@ struct ChatRoleEditor: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10),
-                                         count: typeSize > .xLarge ? 1 : 2), spacing: 10) {
-                    ForEach(ChatRole.allCases, id: \.self) { preset in
-                        presetButton(preset)
+                VStack(spacing: 10) {
+                    let presets = ChatRole.allCases
+                    let columns = typeSize > .xLarge ? 1 : 2
+                    let paired = presets.count - presets.count % columns
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columns), spacing: 10) {
+                        ForEach(presets.prefix(paired), id: \.self) { presetButton($0) }
                     }
+                    ForEach(presets.dropFirst(paired), id: \.self) { presetButton($0) }
                 }
                 .sensoryFeedback(.selection, trigger: role)
                 promptEditor(for: role)
@@ -103,7 +109,7 @@ struct ChatRoleEditor: View {
             else { draft.selected = preset }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: preset.symbol)
+                Image(systemName: active ? "checkmark" : preset.symbol)
                     .font(.body.weight(.medium))
                     .foregroundStyle(active ? Color.white : preset.tint)
                     .frame(width: 31, height: 31)
@@ -111,15 +117,9 @@ struct ChatRoleEditor: View {
                 Text(preset.title).font(.subheadline.weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                if active {
-                    Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(preset.tint)
-                }
             }
             .padding(.horizontal, 10).frame(minHeight: 58)
-            .background(panel, in: .rect(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18).strokeBorder(preset.tint.opacity(active ? 0.85 : 0), lineWidth: 1.5)
-            }
+            .background(active ? preset.tint.opacity(0.13) : panel, in: .rect(cornerRadius: 18))
             .contentShape(.rect(cornerRadius: 18))
         }
         .buttonStyle(.plain)

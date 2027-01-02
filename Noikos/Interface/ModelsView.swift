@@ -1,10 +1,17 @@
 import SwiftUI
 
 struct ModelsView: View {
-    private enum Source: String, CaseIterable {
+    enum Source: String, CaseIterable, Identifiable {
         case local = "На iPhone"
         case cloud = "Облако"
         case download = "Загрузка"
+
+        var id: Self { self }
+
+        static func initial(remote: Bool, installed: Bool, transferring: Bool) -> Self {
+            if remote { return .cloud }
+            return installed || transferring ? .local : .download
+        }
     }
 
     private struct SearchRequest: Equatable {
@@ -35,9 +42,14 @@ struct ModelsView: View {
     @State private var searchError: String?
     @FocusState private var searching: Bool
 
-    init(catalog: ModelCatalog) {
+    init(catalog: ModelCatalog, source: Source? = nil) {
         self.catalog = catalog
-        _section = State(initialValue: catalog.isRemote ? .cloud : .local)
+        _section = State(initialValue: source ?? Self.startingSection(catalog))
+    }
+
+    static func startingSection(_ catalog: ModelCatalog) -> Source {
+        .initial(remote: catalog.isRemote, installed: !catalog.installed.isEmpty,
+                 transferring: catalog.downloading != nil || !catalog.paused.isEmpty)
     }
 
     var body: some View {
@@ -93,20 +105,23 @@ struct ModelsView: View {
                 }
             } else if catalog.downloading == nil && catalog.paused.isEmpty {
                 Section {
-                    ContentUnavailableView(
-                        "Моделей на iPhone пока нет",
-                        systemImage: "iphone",
-                        description: Text("Загрузите модель, чтобы общаться без интернета.")
-                    )
+                    ContentUnavailableView {
+                        Label("На iPhone пока нет моделей", systemImage: "iphone")
+                    } actions: {
+                        Button("Скачать модель") { section = .download }
+                            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                    }
                     .listRowBackground(Color.clear)
                 }
             }
             ModelTransfers(catalog: catalog)
-            Section {
-                ClearLibraryButton(title: "Удалить все модели", available: catalog.hasModelDownloads && catalog.downloading == nil) {
-                    removing = .all
+            if catalog.hasModelDownloads {
+                Section {
+                    ClearLibraryButton(title: "Удалить все модели", available: catalog.downloading == nil) {
+                        removing = .all
+                    }
+                    .accessibilityIdentifier("removeAllModels")
                 }
-                .accessibilityIdentifier("removeAllModels")
             }
         }
         .listStyle(.insetGrouped)

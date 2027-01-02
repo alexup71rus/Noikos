@@ -1,0 +1,2 @@
+// Use the same search module and feature flags as the host application.
+#include? "Vendor/NoikosSearch/Link.xcconfig"

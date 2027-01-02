@@ -30,6 +30,7 @@ struct LibrarySettings: View {
     @ObservedObject var catalog: ModelCatalog
     @ObservedObject var hub: ToolHub
     @ObservedObject var documents: DocumentSources
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ObservedObject var kiwix: KiwixStore
     @Environment(\.dismiss) private var dismiss
     var showModel: () -> Void
@@ -70,6 +71,10 @@ struct LibrarySettings: View {
                         Button(action: tune) { Label("Параметры модели", systemImage: "slider.horizontal.3") }
                     }
                     Toggle("Инструменты", isOn: $chat.toolsEnabled)
+                    if chat.toolsEnabled && catalog.isRemote && !catalog.remoteProfile.tools {
+                        Label("В этой модели вызовы инструментов выключены.", systemImage: "exclamationmark.triangle")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     NavigationLink { VoiceSettings() } label: {
@@ -96,13 +101,19 @@ struct LibrarySettings: View {
                 Section {
                     NavigationLink {
                         SkillsSettingsView(chat: chat, library: chat.skills, improve: chat.skillImprover, remote: catalog.isRemote)
-                    } label: { Label("Навыки и карточки", systemImage: "square.stack.3d.up") }
+                    } label: { Label("Навыки чата", systemImage: "square.stack.3d.up") }
                     .accessibilityIdentifier("skillsAndCards")
                     NavigationLink { ToolsSettingsView(hub: hub).onAppear { chat.refreshServers() } } label: {
-                        Label("Инструменты и MCP", systemImage: "wrench.and.screwdriver")
+                        Label("Серверы MCP", systemImage: "server.rack")
                     }
                 }
-                Section { DesktopDownloadLink() }
+                Section {
+                    NavigationLink { AboutNoikos() } label: {
+                        Label("О приложении", systemImage: "info.circle")
+                    }
+                    .accessibilityIdentifier("aboutNoikos")
+                    DesktopDownloadLink()
+                }
             }
             .navigationTitle("Настройки")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
@@ -115,9 +126,9 @@ struct LibrarySettings: View {
         return "Архивы · \(kiwix.enabledCount) из \(kiwix.archives.count)"
     }
 
-    private func source<Destination: View>(_ title: String, _ symbol: String, _ color: Color, detail: String,
+    @ViewBuilder private func source<Destination: View>(_ title: String, _ symbol: String, _ color: Color, detail: String,
                                            enabled: Binding<Bool>, @ViewBuilder destination: () -> Destination) -> some View {
-        HStack(spacing: 10) {
+        let link = Group {
             NavigationLink(destination: destination()) {
                 HStack(spacing: 11) {
                     Image(systemName: symbol).font(.system(size: 17, weight: .medium))
@@ -126,11 +137,119 @@ struct LibrarySettings: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title)
                         Text(detail).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }
-            Toggle(title, isOn: enabled).labelsHidden().fixedSize().accessibilityLabel("Разрешить источник " + title)
-        }.padding(.vertical, 3)
+        }
+        if typeSize >= .xxLarge {
+            VStack(alignment: .leading, spacing: 12) {
+                link
+                Toggle("Использовать в чате", isOn: enabled)
+                    .font(.subheadline)
+                    .accessibilityLabel("Разрешить источник " + title)
+            }.padding(.vertical, 4)
+        } else {
+            HStack(spacing: 10) {
+                link
+                Toggle(title, isOn: enabled).labelsHidden().fixedSize().accessibilityLabel("Разрешить источник " + title)
+            }.padding(.vertical, 3)
+        }
     }
+}
+
+private struct AboutNoikos: View {
+    private let repository = URL(string: "https://github.com/alexup71rus/Noikos")!
+    private var version: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        return version + " (" + build + ")"
+    }
+
+    @State private var copied = false
+
+    var body: some View {
+        List {
+            Section {
+                VStack(spacing: 8) {
+                    Image("NoikosMark").resizable().scaledToFit().frame(width: 84, height: 84)
+                        .accessibilityHidden(true)
+                    Text("Noikos").font(.title.bold())
+                    Button {
+                        UIPasteboard.general.string = "Noikos " + version
+                        copied = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(version).monospacedDigit()
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption)
+                        }
+                        .font(.subheadline)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Версия " + version)
+                    .accessibilityValue(copied ? "Скопировано" : "")
+                    .accessibilityHint("Скопировать версию и номер сборки")
+                    .task(id: copied) {
+                        guard copied else { return }
+                        try? await Task.sleep(for: .seconds(2))
+                        if !Task.isCancelled { copied = false }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }.listRowBackground(Color.clear)
+            Section {
+                Link(destination: repository.appending(path: "blob/main/docs/README.md")) {
+                    Label("Руководство", systemImage: "book")
+                }
+                Link(destination: repository) {
+                    Label("Noikos на GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                Link(destination: repository.appending(path: "issues")) {
+                    Label("Сообщить о проблеме", systemImage: "exclamationmark.bubble")
+                }
+                NavigationLink { LicenseList() } label: {
+                    Label("Лицензии", systemImage: "doc.plaintext")
+                }
+            }
+        }
+        .navigationTitle("О приложении")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LicenseList: View {
+    private let licenses: [URL] = {
+        var items = (Bundle.main.urls(forResourcesWithExtension: "txt", subdirectory: "Licenses") ?? [])
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        if let app = Bundle.main.url(forResource: "LICENSE", withExtension: nil) { items.insert(app, at: 0) }
+        return items
+    }()
+
+    var body: some View {
+        List(licenses, id: \.self) { url in
+            let name = url.lastPathComponent == "LICENSE" ? "Noikos" : url.deletingPathExtension().lastPathComponent
+            NavigationLink(name) {
+                LicenseText(url: url).navigationTitle(name).navigationBarTitleDisplayMode(.inline)
+            }
+        }.navigationTitle("Лицензии")
+    }
+}
+
+private struct LicenseText: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.adjustsFontForContentSizeCategory = true
+        view.font = .preferredFont(forTextStyle: .callout)
+        view.textContainerInset = .init(top: 12, left: 14, bottom: 20, right: 14)
+        view.text = (try? String(contentsOf: url, encoding: .utf8)) ?? "Не удалось открыть текст лицензии."
+        return view
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {}
 }

@@ -244,7 +244,13 @@ struct KiwixView: View {
                     .disabled(store.usbSyncing)
                 }
             } header: { Text("Для поиска · \(store.enabledCount)") }
-            footer: { Text("Выберите Kiwix в меню «Навыки» для поиска по архивам. Смахните строку влево, чтобы удалить копию.") }
+            footer: {
+#if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+                Text("Включённые архивы доступны в «Поиске» чата.")
+#else
+                Text("Включённые архивы доступны инструменту Kiwix в чате.")
+#endif
+            }
         }
     }
 

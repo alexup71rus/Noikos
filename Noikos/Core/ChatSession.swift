@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+import NoikosSearchKit
+#endif
 import Combine
 
 private struct ToolApprovalDenied: LocalizedError {
@@ -43,14 +46,15 @@ struct ToolActivity: Identifiable, Codable {
         case .declined: return "Отменено"
         case .unknown: return "Результат неизвестен"
         case .executing: return "Выполняется"
-        case .completed: return "Готово"
+        case .completed: return failed ? "Частично" : "Готово"
         case .failed: return "Ошибка"
         case nil: return failed ? "Ошибка" : result.isEmpty ? "Выполняется" : "Готово"
         }
     }
 
     static func label(_ name: String) -> String {
-        switch name {
+        if let title = ToolSpec.workspaceTitle(name) { return title }
+        return switch name {
         case "create_skill": "Черновик навыка"
         case "activate_skill": "Подключить навык"
         case "list_skills": "Каталог навыков"
@@ -83,6 +87,8 @@ struct SearchPage: Codable, Identifiable {
     var startOffset: Int?
     var revision: String?
     var match: String?
+    // For the interface only. SearchExcerpt builds the model's much smaller payload.
+    var images: [String]?
     var matchLabel: String {
         switch match {
         case "title": " · заголовок"
@@ -118,6 +124,27 @@ struct SearchEvidence: Codable {
     var pages: [SearchPage] = []
     var articles: [KiwixResult] = []
     var unavailable: [String] = []
+    var articlesFirst: Bool?
+
+    var isLocalSearch: Bool {
+        provider == SearchProvider.noikos.rawValue || provider == SearchProvider.noikos.rawValue + " + Kiwix"
+    }
+
+    /// Finalize the order before assigning source numbers in the tool result.
+    /// The transcript can then restore it without persisting an extra query.
+    mutating func rankLocalResults(query: String) {
+#if canImport(NoikosSearchKit) && NOIKOS_DOCUMENT_INDEX
+        guard isLocalSearch, !query.isEmpty else { return }
+        let ranking = NoikosSearchRanking(query: query)
+        let web = pages.map { ($0, ranking.priority(title: $0.title, excerpt: $0.snippet ?? "", match: $0.match)) }
+            .sorted { $0.1 > $1.1 }
+        let books = articles.map { ($0, ranking.priority(title: $0.title, excerpt: $0.text)) }
+            .sorted { $0.1 > $1.1 }
+        pages = web.map { $0.0 }
+        articles = books.map { $0.0 }
+        articlesFirst = books.first.map { $0.1 > (web.first?.1 ?? -1) }
+#endif
+    }
 
     static func web(_ response: String) throws -> Self {
         struct Payload: Decodable {
@@ -144,6 +171,10 @@ struct ChatItem: Identifiable, Codable {
     var attachments: [Attachment] = []
     var activities: [ToolActivity] = []
     var artifacts: [Artifact] = []
+    var creations: [ChatCreation]?
+    var fileReceipts: [String]?
+    var fileEvidence: [FileEvidence]?
+    var fileSearchNote: String?
     var sources: [SearchPage] = []
     var references: [KiwixResult] = []
     var problem: String?
@@ -188,9 +219,14 @@ struct ChatItem: Identifiable, Codable {
     // Keep only the excerpts used in the final prompt. The saved batch contains
     // executed calls, unlike an in-flight prompt which can also contain a rejected proposal.
     mutating func recordToolResults(from prompt: [Turn]) {
-        for (index, turn) in zip(toolTurns.indices, prompt.dropFirst()) where turn.role == "tool" {
-            guard toolTurns[index].role == "tool", toolTurns[index].callID == turn.callID else { continue }
-            toolTurns[index].text = turn.text
+        guard !toolTurns.isEmpty else { return }
+        // The automatic folder lookup precedes model calls and is transient.
+        var results = [String: String]()
+        for turn in prompt where turn.role == "tool" {
+            if let id = turn.callID { results[id] = turn.text }
+        }
+        for index in toolTurns.indices where toolTurns[index].role == "tool" {
+            if let id = toolTurns[index].callID, let text = results[id] { toolTurns[index].text = text }
         }
     }
 
@@ -210,6 +246,16 @@ struct ChatItem: Identifiable, Codable {
             if let payload = try? JSONSerialization.jsonObject(with: Data(turn.text.utf8)) as? [String: Any],
                payload["error"] != nil || payload["isError"] as? Bool == true { return nil }
             return id
+        })
+    }
+
+    /// Only a subsequent successful tool result can supersede a validation error.
+    /// Preserve the original events for inspection and replay.
+    func correctedChecks(before end: Int) -> Set<UUID> {
+        let visible = activities.prefix(end)
+        guard let lastSuccess = visible.lastIndex(where: { !$0.failed && !$0.result.isEmpty }) else { return [] }
+        return Set(visible.prefix(upTo: lastSuccess).compactMap {
+            $0.failed && $0.name == "Проверка вызова" && $0.writeState == nil ? $0.id : nil
         })
     }
 
@@ -249,6 +295,12 @@ struct ToolApproval: Identifiable {
     let id = UUID()
     let title: String
     let detail: String
+    var files: [FolderChanges.File] = []
+    var continuesSearch = false
+    var actionTitle: String {
+        if !files.isEmpty { return files[0].before == nil ? "Создать" : "Изменить" }
+        return continuesSearch ? "Продолжить" : "Разрешить один раз"
+    }
 }
 
 @MainActor
@@ -266,6 +318,8 @@ final class ChatSession: ObservableObject {
     @Published var approval: ToolApproval?
     @Published var skillDraft: SkillDraft?
     @Published var draft = ""
+    @Published var chatFolder: ChatFolder?
+    var folderSessionID: UUID?
     @Published var attachments: [Attachment] = []
     @Published var selectedSkill: String?
     @Published var selectedGroup: ToolGroup?
@@ -364,10 +418,11 @@ final class ChatSession: ObservableObject {
         return key == modelKey ? settings : .load(key, remote: remote, defaults: defaults)
     }
 
-    var contextLimit: Int {
-        let options = configuration?.settings ?? draftGenerationSettings(for: conversationModel, remote: selectedRemote)
-        return options.effectiveLimit(capabilities)
+    var conversationSettings: GenerationSettings {
+        configuration?.settings ?? draftGenerationSettings(for: conversationModel, remote: selectedRemote)
     }
+
+    var contextLimit: Int { conversationSettings.effectiveLimit(capabilities) }
     var contextUsage: ContextUsage? {
         guard usage > 0, !items.isEmpty, modelReady else { return nil }
         return ContextUsage(tokens: usage, limit: contextLimit)
@@ -385,7 +440,14 @@ final class ChatSession: ObservableObject {
         profile.reasoning = settings.effort
         return profile.supportsTemperature
     }
-    private var allowsTools: Bool { configuration?.toolsEnabled ?? toolsEnabled }
+    var chatToolStatus: String {
+        if !allowsTools { return "Выключены для чата" }
+        if usesRemote && selectedRemote == nil { return "Нет подключения" }
+        if isCaptioning { return "Недоступны для модели" }
+        if selectedRemote?.tools == false { return "Выключены у модели" }
+        return "Включены"
+    }
+    var allowsTools: Bool { configuration?.toolsEnabled ?? toolsEnabled }
     private var allowsMCP: Bool { hub.mcpEnabled && configuration?.mcpEnabled != false }
     private var permitsKiwix: Bool { configuration?.toolNames.contains("kiwix_search") ?? hub.kiwixEnabled }
     private var searchSettings: ChatSearchSettings { configuration?.search ?? hub.chatSearchSettings }
@@ -405,7 +467,7 @@ final class ChatSession: ObservableObject {
         let core = hub.specs(search: searchSettings, manualServerIDs: configuration?.manualServerIDs,
                              kiwixArchiveIDs: configuration?.kiwixArchiveIDs, documentScope: configuration?.documentScope,
                              allowedNames: configuration?.toolNames, mcpEnabled: allowsMCP)
-        return core + runtime.bindings.map(\.spec)
+        return folderTools(core) + runtime.bindings.map(\.spec)
     }
 
     var availableSkills: [SkillInfo] {
@@ -433,12 +495,15 @@ final class ChatSession: ObservableObject {
     let skills: SkillLibrary
     let hub: ToolHub
     let engine: any ChatInference
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     private let store: ChatStore?
     private let studioAdapterLibrary: ChatStudioAdapters
     private var checkpoint: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
     private var historyPaused = false
+    var historyAvailable: Bool {
+        !historyPaused && !loadingHistory && !hasUnavailableHistory && resetTask == nil
+    }
 
     private var pendingSkillDraft: SkillDraft?
     private var work: Task<Void, Never>?
@@ -446,7 +511,7 @@ final class ChatSession: ObservableObject {
     private var decision: CheckedContinuation<Bool, Never>?
     private var active: [String: ActiveSkill] = [:]
     private var currentScope = ""
-    private var contextStart = 0
+    private(set) var contextStart = 0
 
     init(catalog: ModelCatalog, skills: SkillLibrary, hub: ToolHub,
          engine: any ChatInference = OnDeviceEngine(), defaults: UserDefaults = .standard, store: ChatStore? = nil,
@@ -872,15 +937,35 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    var canRetryWithoutThinking: Bool {
+        guard !busy, !loadingHistory, !historyPaused, !hasUnavailableHistory, resetTask == nil,
+              draft.isEmpty, attachments.isEmpty, selectedSkill == nil, selectedGroup == nil,
+              currentScope == "local", items.count - contextStart >= 2,
+              let reply = items.last, reply.ranOutWhileThinking,
+              let model = conversationModel, model.sha256 == reply.modelSHA256 else { return false }
+        let question = items[items.count - 2]
+        guard question.user, question.unavailable != true, !question.context.isEmpty,
+              question.attachments.isEmpty else { return false }
+        return !usesRemote && !checkingConversationModel && !studioAdapterControlsDisabled &&
+            capabilities.thinking == .toggle && configuration?.settings.thinking == true &&
+            question.continuesPrevious != true && voicePreview == nil
+    }
+
+    func retryWithoutThinking() {
+        guard canRetryWithoutThinking else { return }
+        send(continuing: false, retry: true)
+    }
+
     func send() { send(continuing: false) }
 
-    private func send(continuing: Bool) {
+    private func send(continuing: Bool, retry: Bool = false) {
         guard !loadingHistory, !historyPaused, !studioAdapterControlsDisabled, resetTask == nil else { return }
         guard !hasUnavailableHistory else {
             error = "История не открылась. В списке чатов можно начать новую переписку."
             return
         }
-        let text = continuing ? "Продолжи ответ с места остановки без повторов." :
+        let text = retry ? items[items.count - 2].context :
+            continuing ? "Продолжи ответ с места остановки без повторов." :
             draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         syncModel()
@@ -965,7 +1050,9 @@ final class ChatSession: ObservableObject {
         }
         var requestRoles = roles
         requestRoles[roles.selected] = rolePrompt
-        let request = GenerationRequest(model: model, remote: profile, settings: options, capabilities: features,
+        var tuning = options
+        if retry { tuning.thinking = false }
+        let request = GenerationRequest(model: model, remote: profile, settings: tuning, capabilities: features,
                                         weight: model.map(catalog.installedWeightURL),
                                         projector: features.vision ? projector : nil, adapter: adapter, roles: requestRoles,
                                         chatBoundRemote: profile != nil,
@@ -995,7 +1082,12 @@ final class ChatSession: ObservableObject {
         prepareContext(for: profile)
         var answer = ChatItem(user: false)
         if profile == nil { answer.modelSHA256 = model?.sha256 }
-        items += [item, answer]
+        if retry {
+            // Keep the original question, timestamp and conversation settings.
+            items[items.count - 1] = answer
+        } else {
+            items += [item, answer]
+        }
         draft = ""
         attachments = []
         selectedSkill = nil
@@ -1210,7 +1302,18 @@ final class ChatSession: ObservableObject {
         }
         let deferTools = request.remote.map(OpenAIResponses.supportsAdditionalTools) ?? (request.model?.family == .lfm3)
         let role = request.roles.selected
+        var folderLookup: FolderLookup?
         var messages = [items[index - 1].turn(vision: request.capabilities.vision, photos: .required)]
+        if chatFolder != nil, pinnedSkill == nil,
+           pinnedGroup == nil || pinnedGroup == .files {
+            items[index].status = "Ищу в папке…"
+            let evidence = try await lookupFolder(question: items[index - 1].text, limit: request.limit,
+                                                    historyStart: max(contextStart, memory.start))
+            items[index].status = nil
+            items[index].fileEvidence = evidence.files
+            items[index].fileSearchNote = evidence.note
+            folderLookup = evidence
+        }
         var previousCalls = Set<String>()
         var toolBudget = ToolCallBudget()
         var loadedCategories: [ChatToolCatalog.Category] = []
@@ -1248,6 +1351,7 @@ final class ChatSession: ObservableObject {
                 tools.removeAll { $0.name == "web_read" }
             }
             if didReadPage { tools.removeAll { $0.name != "web_read" } }
+            request.prepareCreationTools(&tools, current: messages)
             if searchProvider == .noikos, let readerIndex = tools.firstIndex(where: { $0.name == "web_read" }) {
                 let allowFresh = (search.allowsFreshRead && hub.noikosAllowsFreshRead) && !internetRestricted
                 tools[readerIndex] = CoreToolSpecs.savedWebRead(allowFresh: allowFresh)
@@ -1270,8 +1374,11 @@ final class ChatSession: ObservableObject {
             }
             let guidance = ChatGuidance(group: pinnedGroup ?? active.values.first(where: \.isAuthored)?.source,
                                         automaticSearch: pinnedSkill == nil, hasSkill: !active.isEmpty,
-                                        roleID: role.rawValue, rolePromptVersion: 3, reader: reader,
+                                        roleID: role.rawValue, rolePromptVersion: 4, reader: reader,
                                         savedSearchReadAttempted: searchProvider == .noikos && !savedReadURLs.isEmpty ? didReadPage : nil)
+            if firstRound, let folderLookup {
+                messages = folderLookup.turns(for: messages[0], request: request, tools: tools)
+            }
             let usedIDs = Set(messages.compactMap(\.callID))
             let answer: Reply
             let generatedWith: [String]?
@@ -1287,7 +1394,7 @@ final class ChatSession: ObservableObject {
                 (answer, generatedWith) = try await nextReply(
                     request, system: guidance.instruction(tools: tools, prefix: instructions, rolePrompt: request.roles[role]),
                     messages: &messages, tools: tools,
-                    allowEmpty: !items[index].artifacts.isEmpty, completed: previousCalls,
+                    allowEmpty: items[index].hasOutput, completed: previousCalls,
                     usedIDs: usedIDs, repairs: &repairs, pendingMemory: &pendingMemory, generation: &generation
                 )
             }
@@ -1351,8 +1458,8 @@ final class ChatSession: ObservableObject {
                         try SkillSchema.validate(call.arguments, against: loader.schema, path: call.name)
                         if let continuationNotice {
                             try await requestToolApproval(row: index, title: ToolActivity.label(call.name),
-                                                              detail: continuationNotice + "\n\n" + Self.json(call.arguments))
-                            toolBudget.recordApproval()
+                                                              detail: continuationNotice + "\n\n" + name)
+                            toolBudget.recordApproval(for: call.name)
                             guard allowsTools else { throw NoikosError("Инструменты выключены.") }
                         }
                         if !loadedCategories.contains(category) { loadedCategories.append(category) }
@@ -1458,7 +1565,7 @@ final class ChatSession: ObservableObject {
             }
             return []
         }
-        let exposed = availableTools
+        let exposed = voicePreview == nil ? availableTools : availableTools.filter { !FolderChanges.handles($0.name) }
         var tools = exposed
         if webUnavailable && authored == nil { tools.removeAll(where: ToolGroup.web.includes) }
         if let pinnedGroup {
@@ -1474,9 +1581,10 @@ final class ChatSession: ObservableObject {
             throw NoikosError("Выбранный навык больше недоступен.")
         } else {
             tools += skills.specs(excluding: runtime.directIDs, permitted: permittedSkills)
+            if voicePreview == nil { tools += creationTools }
             tools.append(SkillDraft.creationTool)
             let required = Set(active.values.flatMap(\.requestedTools))
-            let grouped = ChatToolCatalog(specs: tools, loaded: loaded).specs
+            let grouped = ChatToolCatalog(specs: tools, loaded: loaded, directDocuments: true).specs
             let visible = Set(grouped.map(\.name))
             tools = grouped + tools.filter { required.contains($0.name) && !visible.contains($0.name) }
             if pendingSkillDraft != nil { tools.removeAll { $0.name == SkillDraft.creationTool.name } }
@@ -1627,7 +1735,8 @@ final class ChatSession: ObservableObject {
             autoCompact: autoCompact, window: request.limit)
         while true {
             try Task.checkCancellation()
-            let previous = context.history(items, for: candidate)
+            let previous = withCreationReceipt(context.history(items, for: candidate),
+                                               request: request, tools: tools, end: currentRow)
             let exchanges = previous.count(where: { $0.1.role == "user" })
             let prompt = context.prompt(system: system, history: previous, current: current, tools: tools, memory: candidate)
             let earlyLimit = autoCompact && context.allowSoftLimit &&
@@ -1741,12 +1850,13 @@ final class ChatSession: ObservableObject {
         return reply
     }
 
-    private func requestToolApproval(row: Int, title: String, detail: String, freshURL: URL? = nil) async throws {
+    private func requestToolApproval(row: Int, title: String, detail: String, freshURL: URL? = nil,
+                                     files: [FolderChanges.File] = [], continuesSearch: Bool = false) async throws {
         items[row].interruption = .approvalNotGranted
         saveChat(changedFrom: row)
         let approved = await withCheckedContinuation { pending in
             decision = pending
-            approval = .init(title: title, detail: detail)
+            approval = .init(title: title, detail: detail, files: files, continuesSearch: continuesSearch)
         }
         try Task.checkCancellation()
         // Preserve completed lookups if the next action is declined.
@@ -1766,21 +1876,24 @@ final class ChatSession: ObservableObject {
         let continuationNotice = budget.record(call.name)
         let row = items.count - 1
         let idx = items[row].activities.count
-        let detail = Self.json(call.arguments)
+        let writesFolder = FolderChanges.handles(call.name)
+        let makesCreation = ChatCreation.handles(call.name)
+        let detail = writesFolder || makesCreation ? "" : Self.json(call.arguments)
         let binding = runtime.binding(call.name)
         let localSearch = search.provider == .noikos && ToolGroup.web.toolNames.contains(call.name)
         let searchTitle = includeKiwix ? "Noikos Search + Kiwix" : "Noikos Search"
         let title = localSearch ? searchTitle : binding?.title ?? availableSkills.first { $0.artifactTool == call.name }?.title ?? ToolActivity.label(call.name)
         items[row].status = nil
-        let readsPersonalData = localSearch || (binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name)))
-        let hasPrivateContext = !items[row - 1].attachments.isEmpty ||
+        let readsPersonalData = localSearch || call.name == "read_chat_creation" || (binding?.privateRead ?? (call.name.hasPrefix("library_") || ["fact_search", "kiwix_search"].contains(call.name)))
+        let hasPrivateContext = !items[row - 1].attachments.isEmpty || items[row].fileEvidence?.isEmpty == false ||
             items[row].activities.contains { $0.privateRead && !$0.failed }
-        let mutates = binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name)
+        let mutates = writesFolder || (binding?.mutates ?? ["fact_add", "fact_delete", "fact_update", "mcp_call"].contains(call.name))
         items[row].activities.append(.init(name: title, detail: detail, privateRead: readsPersonalData,
                                            writeState: mutates ? .awaitingApproval : nil, callID: call.id))
         do {
             let freshURL = try hub.freshWebReadURL(call, question: items[row - 1].text, allowedURLs: savedReadURLs, search: search,
                                                    webAllowed: configuration?.toolNames.contains("web_read"))
+            let preview = writesFolder ? try await previewChanges(call) : nil
             let privateRead = remote && readsPersonalData
             let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name))
             if mutates || freshURL != nil || (outbound && hasPrivateContext) || continuationNotice != nil {
@@ -1796,17 +1909,30 @@ final class ChatSession: ObservableObject {
                 if call.name == "fact_add", hub.facts.count == ToolHub.factLimit, let oldest = hub.facts.last {
                     explanation += "Память заполнена. Новый факт заменит «\(oldest.text)».\n\n"
                 }
-                try await requestToolApproval(row: row, title: title, detail: explanation + detail, freshURL: freshURL)
-                budget.recordApproval()
+                let info = preview == nil ? call.approvalDetail(fallback: detail) : (chatFolder?.name ?? "")
+                try await requestToolApproval(row: row, title: title, detail: explanation + info, freshURL: freshURL,
+                                              files: preview?.files ?? [],
+                                              continuesSearch: continuationNotice != nil && !mutates && freshURL == nil && !outbound)
+                budget.recordApproval(for: call.name)
             }
             if mutates {
                 items[row].activities[idx].writeState = .executing
                 try await checkpointWrite(row: row, completed: false)
             }
             try Task.checkCancellation()
+            var photo: FileEvidence?
             let result: String
             guard allowsTools else { throw NoikosError("Инструменты выключены.") }
-            if let binding {
+            if let preview {
+                result = try await applyChanges(preview)
+                items[row].recordFileResult(result, at: idx)
+                return result
+            } else if makesCreation {
+                let output = try ChatCreation.perform(call, previous: latestCreation)
+                if let value = output.creation { items[row].recordCreation(value) }
+                items[row].activities[idx].result = call.name == "read_chat_creation" ? "Исходник прочитан." : output.result
+                return output.result
+            } else if let binding {
                 guard runtime.isCurrent(binding) else { throw NoikosError("Инструмент навыка отключён.") }
                 let output = try await binding.invoke(call, hub: hub, mcpEnabled: allowsMCP)
                 // A cancellation after a successful write must not erase the receipt.
@@ -1859,6 +1985,10 @@ final class ChatSession: ObservableObject {
                 let shown = "Карточка «" + artifact.title + "» показана в чате."
                 result = shown + " " + (artifact.initialResult ?? "Дальнейшие действия в ней видит только пользователь.")
                 items[row].recordCard(skill.instant ? "Открыта карточка «" + title + "»." : detail)
+            } else if chatFolder != nil, ToolGroup.files.toolNames.contains(call.name) {
+                let occupied = max(usage, ContextMemory.estimatedTokens(preceding))
+                let free = ContextUsage(tokens: occupied, limit: limit).hardInputLimit - occupied
+                result = try await readFromFolder(call, resultBytes: min(limit, max(225, free - 128)) * 2) { photo = $0 }
             } else {
                 guard availableTools.contains(where: { $0.name == call.name }) else {
                     throw NoikosError("Инструмент больше недоступен.")
@@ -1872,7 +2002,8 @@ final class ChatSession: ObservableObject {
                                                      contextLimit: limit, toolResultBytes: documentBudget, freshReadApproved: freshURL != nil,
                                                      search: search, manualServerIDs: configuration?.manualServerIDs,
                                                      kiwixArchiveIDs: configuration?.kiwixArchiveIDs, documentScope: configuration?.documentScope,
-                                                     allowedNames: configuration?.toolNames, mcpEnabled: allowsMCP)
+                                                     allowedNames: configuration?.toolNames, mcpEnabled: allowsMCP,
+                                                     onPhoto: { photo = $0 })
                 if !mutates { try Task.checkCancellation() }
                 if call.name == "kiwix_search" {
                     let match = try JSONDecoder().decode(KiwixResults.self, from: Data(response.utf8))
@@ -1897,9 +2028,14 @@ final class ChatSession: ObservableObject {
                         if permitsKiwix, hub.kiwix.hasEnabledArchives(in: configuration?.kiwixArchiveIDs) {
                             evidence = SearchEvidence(provider: evidence.provider + " + Kiwix", pages: evidence.pages,
                                                       articles: match?.results ?? [], unavailable: match?.unavailable ?? ["Kiwix"])
-                            let seen = Set(items[row].references.map(\.id))
-                            items[row].references += evidence.articles.filter { !seen.contains($0.id) }
                         }
+                    }
+                    if call.name == "web_search", let query = call.arguments["query"] as? String {
+                        evidence.rankLocalResults(query: query)
+                    }
+                    if !evidence.articles.isEmpty {
+                        let seen = Set(items[row].references.map(\.id))
+                        items[row].references += evidence.articles.filter { !seen.contains($0.id) }
                     }
                     items[row].activities[idx].search = evidence
                     result = ContextMemory.searchResult(evidence, limit: limit, preceding: preceding,
@@ -1911,6 +2047,9 @@ final class ChatSession: ObservableObject {
                     result = response
                 }
             }
+            if ToolGroup.files.toolNames.contains(call.name) {
+                items[row].recordFiles(photo.map { [$0] } ?? FileEvidence.fromResult(result, tool: call.name))
+            }
             items[row].activities[idx].result = result
             if mutates { items[row].activities[idx].writeState = .completed }
             return result
@@ -1921,6 +2060,8 @@ final class ChatSession: ObservableObject {
                     throw error
                 }
                 items[row].activities[idx].writeState = error is ToolApprovalDenied || error is CancellationError ? .declined : .failed
+            } else if error is ToolApprovalDenied || error is CancellationError {
+                items[row].activities[idx].writeState = .declined
             }
             items[row].activities[idx].failed = true
             items[row].activities[idx].result = error.localizedDescription

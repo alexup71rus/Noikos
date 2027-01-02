@@ -53,8 +53,10 @@ private struct ChatWindow: View {
                         .transition(.identity)
                 }
                 ChatView(chat: chats.chat, catalog: chats.chat.catalog,
-                         showingChats: Binding(get: { showingChats }, set: settle), reading: $reading)
+                         showingChats: Binding(get: { showingChats }, set: settle), reading: $reading, chats: chats)
                     .id(ObjectIdentifier(chats.chat))
+                    .environment(\.artifactStateScope, .chat(chats.activeID))
+                    .environment(\.artifactStateStore, chats.artifactStateStore)
                     .disabled(chats.changing)
                     .allowsHitTesting(!showingChats)
                     .accessibilityHidden(showingChats)

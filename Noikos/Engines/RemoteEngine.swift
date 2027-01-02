@@ -310,6 +310,9 @@ enum RemoteFailure {
             ["exceeded your current quota", "insufficient quota", "billing hard limit", "insufficient balance"].contains(where: detail.contains)) {
             return NoikosError("Квота API исчерпана или требуется оплата. Проверьте баланс и лимиты в кабинете провайдера.")
         }
+        if (status == 429 || status == nil), codes.contains("busy") {
+            return NoikosError("Модель занята. Повторите запрос после завершения текущего ответа.")
+        }
         if status == 429 || rateLimited {
             return NoikosError("Сервер ограничил частоту запросов. Подождите и повторите запрос.")
         }
