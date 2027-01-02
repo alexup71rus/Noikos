@@ -14,6 +14,22 @@ final class VoiceCaptureTests: XCTestCase {
         XCTAssertFalse(activity.hasSpeech)
     }
 
+    func testAnnouncementCanUseSilenceButCannotShortenASpokenTurn() {
+        var activity = VoiceCapture.VoiceActivity()
+        _ = activity.append(rms: 0.002, duration: 0.45)
+        XCTAssertFalse(activity.canPauseForAnnouncement)
+        _ = activity.append(rms: 0.002, duration: 0.1)
+        XCTAssertTrue(activity.canPauseForAnnouncement)
+
+        _ = activity.append(rms: 0.03, duration: 0.1)
+        XCTAssertFalse(activity.hasSpeech)
+        XCTAssertFalse(activity.canPauseForAnnouncement)
+        _ = activity.append(rms: 0.03, duration: 0.1)
+        XCTAssertTrue(activity.hasSpeech)
+        XCTAssertFalse(activity.append(rms: 0.002, duration: 0.6))
+        XCTAssertFalse(activity.canPauseForAnnouncement)
+    }
+
     func testShortPauseKeepsTurnOpenAndSpeechRestartsPauseTimer() {
         var activity = VoiceCapture.VoiceActivity()
         XCTAssertFalse(activity.append(rms: 0.02, duration: 0.1))

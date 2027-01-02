@@ -99,8 +99,7 @@ struct ChatView: View {
         }
         .onAppear {
             chats?.reminderConversation.speak = { [weak voice = self.voice] text in
-                guard let voice, !voice.live, voice.phase == .idle else { return }
-                voice.read(text)
+                voice?.announceReminder(text)
             }
         }
         .onDisappear { voice.stop() }

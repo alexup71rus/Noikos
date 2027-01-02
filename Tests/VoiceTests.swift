@@ -12,7 +12,11 @@ private final class SimulatedAudio: VoiceIO {
     var playbackLanguages = [String]()
     var failTiny = false
     var blocked = false
+    var playbackFails = false
+    var manuallyFinishCapture = false
+    var silencePauseRequests = 0
     var stopped = 0
+    private var capture: CheckedContinuation<String, Error>?
 
     func prepare() async throws { prepared += 1 }
     func listen(_ options: VoiceOptions, directory: URL?, meter: VoiceMeter,
@@ -22,18 +26,37 @@ private final class SimulatedAudio: VoiceIO {
         if failTiny && directory != nil { throw VoiceCapture.TinyFailure(underlying: NoikosError("Unavailable")) }
         listening()
         recordings += 1
-        if transcripts.isEmpty { try await Task.sleep(for: .seconds(60)) }
+        let text: String
+        if manuallyFinishCapture {
+            text = try await withCheckedThrowingContinuation { capture = $0 }
+        } else {
+            if transcripts.isEmpty { try await Task.sleep(for: .seconds(60)) }
+            try Task.checkCancellation()
+            text = transcripts.removeFirst()
+        }
         try Task.checkCancellation()
         processing()
-        return transcripts.removeFirst()
+        return text
     }
-    func finishListening() {}
+    func finishListening() {
+        guard let capture else { return }
+        self.capture = nil
+        capture.resume(returning: transcripts.isEmpty ? "" : transcripts.removeFirst())
+    }
+    func pauseListeningOnSilence() { silencePauseRequests += 1 }
     func play(_ phrases: [String], options: VoiceOptions, live: Bool) async throws {
+        XCTAssertNil(capture, "Playback cannot start while capture is active")
         playbackLanguages.append(options.language)
         self.phrases += phrases
+        if playbackFails { throw NoikosError("Playback unavailable") }
         if blocked { try await Task.sleep(for: .seconds(60)) }
     }
-    func stop() { stopped += 1 }
+    func stop() {
+        let activeCapture = capture
+        capture = nil
+        activeCapture?.resume(throwing: CancellationError())
+        stopped += 1
+    }
 }
 
 @MainActor
@@ -242,6 +265,68 @@ final class VoiceTests: XCTestCase {
         voice.stop()
         XCTAssertFalse(voice.live)
         XCTAssertTrue(chat.interrupts.isEmpty)
+    }
+
+    @MainActor func testReminderWaitsForVoiceTurnThenPlaysOnceBeforeListeningAgain() async throws {
+        let audio = SimulatedAudio()
+        audio.manuallyFinishCapture = true
+        audio.transcripts = ["Моя фраза."]
+        let chat = SimulatedConversation()
+        chat.preview = "Слушаю. Прод"
+        let voice = PhoneVoice(audio: audio, defaults: try store())
+        defer { voice.stop() }
+        voice.start(chat)
+        try await wait { audio.recordings == 1 }
+        voice.announceReminder("Устаревшая реплика.")
+        voice.announceReminder("Свежее напоминание.")
+        XCTAssertEqual(audio.silencePauseRequests, 2)
+        XCTAssertEqual(voice.phase, .listening)
+        XCTAssertTrue(audio.phrases.isEmpty)
+        audio.finishListening()
+
+        try await wait { audio.recordings == 2 }
+        XCTAssertEqual(audio.phrases, ["Слушаю.", "Продолжай.", "Свежее напоминание."])
+        XCTAssertEqual(chat.turns, ["Моя фраза."])
+        XCTAssertEqual(audio.prepared, 1)
+        XCTAssertEqual(voice.phase, .listening)
+    }
+
+    @MainActor func testReminderInSilenceDoesNotSubmitATurnAndResumesEvenIfPlaybackFails() async throws {
+        let audio = SimulatedAudio()
+        audio.manuallyFinishCapture = true
+        audio.playbackFails = true
+        let chat = SimulatedConversation()
+        let voice = PhoneVoice(audio: audio, defaults: try store())
+        defer { voice.stop() }
+        voice.start(chat)
+        try await wait { audio.recordings == 1 }
+        voice.announceReminder("Сработало напоминание.")
+        XCTAssertEqual(audio.silencePauseRequests, 1)
+        audio.finishListening()
+
+        try await wait { audio.recordings == 2 }
+        XCTAssertEqual(audio.phrases, ["Сработало напоминание."])
+        XCTAssertEqual(voice.error, "Playback unavailable")
+        XCTAssertTrue(chat.turns.isEmpty)
+        XCTAssertTrue(voice.live)
+        XCTAssertEqual(voice.phase, .listening)
+    }
+
+    @MainActor func testHangingUpClearsReminderPendingDuringCapture() async throws {
+        let audio = SimulatedAudio()
+        audio.manuallyFinishCapture = true
+        let chat = SimulatedConversation()
+        let voice = PhoneVoice(audio: audio, defaults: try store())
+        defer { voice.stop() }
+        voice.start(chat)
+        try await wait { audio.recordings == 1 }
+        voice.announceReminder("Реплика предыдущего разговора.")
+        voice.stop()
+        voice.start(chat)
+
+        try await wait { audio.recordings == 2 }
+        XCTAssertTrue(audio.phrases.isEmpty)
+        XCTAssertEqual(audio.silencePauseRequests, 1)
     }
 
     @MainActor func testHangingUpDuringGenerationCancelsOnlyTheOwnedTurn() async throws {

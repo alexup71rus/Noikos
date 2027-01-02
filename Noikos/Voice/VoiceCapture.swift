@@ -49,6 +49,10 @@ final class VoiceCapture {
         complete(turn, with: .failure(CancellationError()))
     }
 
+    func pauseOnSilence() {
+        turn?.pauseOnSilence = true
+    }
+
     func finish() {
         guard let turn, turn.recording else { return }
         guard turn.activity.hasSpeech else {
@@ -183,7 +187,8 @@ final class VoiceCapture {
             updateLevel(for: turn, rms: chunk.rms, duration: chunk.duration)
             guard self.turn === turn, turn.recording else { return }
             reportPartial(for: turn)
-            if self.turn === turn, paused || (!turn.latestText.isEmpty && turn.activity.backgroundPaused) {
+            let canYield = turn.pauseOnSilence && turn.activity.canPauseForAnnouncement
+            if self.turn === turn, canYield || paused || (!turn.latestText.isEmpty && turn.activity.backgroundPaused) {
                 finish()
             }
         case .transcription(let text, let final, let error):
@@ -319,6 +324,7 @@ final class VoiceCapture {
         var tinyWorker: Task<Void, Never>?
         var deadline: Task<Void, Never>?
         var recording = true
+        var pauseOnSilence = false
         var activity = VoiceActivity()
         var latestText = ""
         var reportedText = ""
@@ -472,6 +478,8 @@ final class VoiceCapture {
         private var speechDuration = 0.0
         private var quietDuration = 0.0
         private var lowLevelRun: (rms: Float, duration: Double)?
+
+        var canPauseForAnnouncement: Bool { !hasSpeech && quietDuration >= 0.5 }
 
         var backgroundPaused: Bool { hasSpeech && (lowLevelRun?.duration ?? 0) >= 1.55 }
 

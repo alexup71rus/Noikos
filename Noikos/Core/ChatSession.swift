@@ -597,6 +597,11 @@ final class ChatSession: ObservableObject {
         case .success(let restored?):
             items = restored.items
             configuration = restored.configuration
+            if configuration?.toolsEnabled == true,
+               let revision = skills.upgradedReminderRevision(configuration?.skillRevisions["reminders"]) {
+                configuration?.skillRevisions["reminders"] = revision
+                migrated = true
+            }
             if hasStarted {
                 roles.selected = (configuration?.roleID ?? restored.roleID).flatMap(ChatRole.init(rawValue:)) ?? .assistant
                 restoredRole = configuration == nil ? roles.entry(for: roles.selected) : nil
@@ -1906,6 +1911,18 @@ final class ChatSession: ObservableObject {
         }
     }
 
+    // Opening the bundled skill is part of the spoken request. Never treat a
+    // completed write or a lookup from another source as navigation.
+    private func onlyReminderSetup(beforeCurrentCallIn reply: ChatItem) -> Bool {
+        let remindersOnly = active.count == 1 && active["reminders"] != nil
+        let setupIDs = Set(reply.toolTurns.flatMap(\.calls).filter {
+            $0.name == SkillLibrary.listingName || ($0.name == SkillLibrary.activationName && remindersOnly)
+        }.map(\.id))
+        return reply.activities.dropLast().allSatisfy {
+            $0.failed || ($0.writeState == nil && $0.callID.map(setupIDs.contains) == true)
+        }
+    }
+
     private func execute(_ call: ToolCall, remote: Bool, limit: Int, preceding: [Turn],
                          savedReadURLs: Set<URL>, includeKiwix: Bool, search: ChatSearchSettings,
                          budget: inout ToolCallBudget) async throws -> String {
@@ -1933,7 +1950,12 @@ final class ChatSession: ObservableObject {
             let preview = writesFolder ? try await previewChanges(call) : nil
             let privateRead = remote && readsPersonalData
             let outbound = !localSearch && (binding?.network ?? ToolGroup.web.toolNames.contains(call.name))
-            if mutates || freshURL != nil || (outbound && hasPrivateContext) || continuationNotice != nil {
+            // Only a spoken request to the bundled add tool can write hands-free.
+            // Keep the normal preview for edits, other writes and mixed-source turns.
+            let handsFree = voicePreview != nil && call.name == "reminder_add" && reminder != nil
+                && skills.hasBundledReminders && binding?.declaration.native == true && !hasPrivateContext
+                && onlyReminderSetup(beforeCurrentCallIn: items[row])
+            if (mutates && !handsFree) || freshURL != nil || (outbound && hasPrivateContext) || continuationNotice != nil {
                 let searchProvider = search.provider
                 var explanation = continuationNotice.map { $0 + "\n\n" } ?? ""
                 if privateRead { explanation += "Результат получит внешний сервер модели.\n\n" }
@@ -2133,10 +2155,12 @@ extension ChatSession: VoiceChat {
     }
 
     func waitForReply(_ id: UUID) async -> ChatItem? {
-        guard items.last?.id == id else { return nil }
+        guard let index = items.indices.last, items[index].id == id else { return nil }
         await work?.value
-        guard !Task.isCancelled, !busy, items.last?.id == id, skillDraft == nil else { return nil }
-        return items.last
+        // A reminder may already have appended its own pair after our reply.
+        guard !Task.isCancelled, !busy, items.indices.contains(index), items[index].id == id,
+              skillDraft == nil else { return nil }
+        return items[index]
     }
 
     func interruptVoice(_ id: UUID) {

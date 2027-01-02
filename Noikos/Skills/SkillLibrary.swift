@@ -219,6 +219,7 @@ final class SkillLibrary: ObservableObject {
     private let defaults: UserDefaults
     private var entries: [String: Entry] = [:]
     private var nativeOwners: [String: Set<String>] = [:]
+    private(set) var hasBundledReminders = false
     private var titleIDs: [String: String] = [:]
     private let files = FileManager.default
 
@@ -385,6 +386,7 @@ final class SkillLibrary: ObservableObject {
             problems.append(error.localizedDescription)
         }
         entries = next
+        hasBundledReminders = matchesBundledReminders()
         nativeOwners = [:]
         for info in next.values.map(\.info) {
             for tool in info.tools where tool.native {
@@ -411,6 +413,28 @@ final class SkillLibrary: ObservableObject {
         // A renderer can still be awaiting data after the session removes this skill.
         skill.activation.valid = unchanged
         return unchanged
+    }
+
+    // The files in Documents/Skills are editable. A folder with the same
+    // name must not gain the built-in voice or migration privileges.
+    private func matchesBundledReminders() -> Bool {
+        guard let folder = bundledDirectory?.appending(path: "reminders"),
+              let entry = entries["reminders"],
+              let data = try? Data(contentsOf: folder.appending(path: "manifest.json")),
+              let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let settings = try? Self.manifestDigest(manifest),
+              let instructions = try? Data(contentsOf: folder.appending(path: "skill.md")) else { return false }
+        return entry.revision == SkillRevision(settings: settings, instructions: SHA256.hash(data: instructions))
+            && entry.info.tools.contains { $0.native && $0.direct && $0.name == "reminder_add" }
+    }
+
+    // Migrate only the two shipped Apple-only versions. Missing entries
+    // represent a disabled skill, and unrelated chat revisions stay frozen.
+    func upgradedReminderRevision(_ saved: String?) -> String? {
+        guard hasBundledReminders, let saved,
+              saved == "F63W5ystFF5oC2eQy4//TisoYxz3FeBXvrAIDGrMD4E=" ||
+              saved == "uTRIxF+WioAlRmz3Q26kT1pt6ZlW5OnGnI7pMX6T/v8=" else { return nil }
+        return chatRevisions(in: ["reminders"])["reminders"]
     }
 
     // A chat can resume an unchanged skill without storing its instructions,

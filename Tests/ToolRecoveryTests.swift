@@ -2129,6 +2129,82 @@ final class ToolRecoveryTests: XCTestCase {
         XCTAssertEqual(chat.items.last?.artifacts.first?.title, "Расходы")
     }
 
+    @MainActor func testOldChatRestoresBundledReminderAndCreatesByVoiceWithoutChangingOtherSkills() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ChatStore(directory: root)
+        let engine = ToolRecoveryFixture([
+            .text("Старый ответ."),
+            .call("reminder_add", ["title": "Размяться", "after_minutes": 5, "comment": "Пора пройтись."]),
+            .text("В Noikos, через пять минут.")
+        ])
+        _ = try await submit("Старый вопрос", history: store, verify: { first in
+            await first.saveForBackground()
+            var history = try XCTUnwrap(store.load())
+            let initial = try XCTUnwrap(history.configuration)
+            let current = try XCTUnwrap(initial.skillRevisions["reminders"])
+            XCTAssertTrue(first.skills.hasBundledReminders)
+            XCTAssertNil(first.skills.upgradedReminderRevision(nil))
+            XCTAssertNil(first.skills.upgradedReminderRevision("custom"))
+            XCTAssertNil(first.skills.upgradedReminderRevision(current))
+            history.configuration?.skillRevisions["reminders"] = "F63W5ystFF5oC2eQy4//TisoYxz3FeBXvrAIDGrMD4E="
+            history.configuration?.skillRevisions["weather"] = nil
+            let saved = history
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                store.save(saved, changedFrom: saved.items.count) { continuation.resume(with: $0) }
+            }
+            let chat = ChatSession(catalog: first.catalog, skills: first.skills, hub: first.hub, engine: engine,
+                                   defaults: first.defaults, store: ChatStore(directory: root))
+            let id = UUID()
+            chat.bindFolder(to: id, defaults: first.defaults)
+            defer { chat.stop() }
+            var expected = initial
+            expected.skillRevisions["weather"] = nil
+            XCTAssertEqual(chat.configuration, expected)
+            XCTAssertEqual(chat.availableTools.filter { $0.name.hasPrefix("reminder_") }.map(\.name), ["reminder_add"])
+            let replyID = try XCTUnwrap(chat.submitVoice("Напомни размяться через пять минут") { _ in })
+            let until = ContinuousClock.now.advanced(by: .seconds(4))
+            while chat.busy && chat.approval == nil && .now < until {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard !chat.busy, chat.approval == nil else { return XCTFail("Voice reminder stalled for confirmation") }
+            let answer = await chat.waitForReply(replyID)
+            XCTAssertEqual(answer?.text, "В Noikos, через пять минут.")
+            let record = try XCTUnwrap(chat.hub.reminders.items.first)
+            XCTAssertEqual(answer?.reminderReceipts?.first?.id, record.id.uuidString)
+            XCTAssertEqual(answer?.reminderReceipts?.first?.target, .noikos)
+            await chat.saveForBackground()
+            let reopened = try XCTUnwrap(ChatStore(directory: root).load())
+            XCTAssertEqual(reopened.configuration, expected)
+            XCTAssertEqual(reopened.items.count, 4)
+            XCTAssertEqual(reopened.items.first?.text, "Старый вопрос")
+            chat.hub.reminders.collectDue(at: try XCTUnwrap(record.due))
+            XCTAssertEqual(chat.hub.reminders.pending(in: id)?.record.id, record.id)
+        }, engine: engine)
+    }
+
+    @MainActor func testSpokenReminderAfterOpeningTheSkillDoesNotNeedATap() async throws {
+        let engine = ToolRecoveryFixture([
+            .text("Привет."),
+            .call("activate_skill", ["name": "Напоминания"]),
+            .call("reminder_add", ["title": "Сделать чай", "after_minutes": 5]),
+            .text("Записано.")
+        ])
+        _ = try await submit("Привет", verify: { chat in
+            _ = try XCTUnwrap(chat.submitVoice("Напомни сделать чай через пять минут") { _ in })
+            let until = ContinuousClock.now.advanced(by: .seconds(4))
+            while chat.busy && chat.approval == nil && .now < until {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard !chat.busy, chat.approval == nil else {
+                chat.stop()
+                return XCTFail("Opening the reminder skill caused voice to wait for approval")
+            }
+            XCTAssertEqual(chat.items.last?.activities.map(\.failed), [false, false])
+            XCTAssertEqual(chat.hub.reminders.items.map(\.title), ["Сделать чай"])
+        }, engine: engine)
+    }
+
     @MainActor func testReminderFailureAndSuccessfulRepairHaveDistinctRecords() async throws {
         let missingTime = ToolRecoveryFixture.Step.call("reminder_add", ["title": "Размяться", "repeat": "weekdays"])
         let failure = ToolRecoveryFixture([missingTime, .text("Готово.")])

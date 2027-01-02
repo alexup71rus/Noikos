@@ -16,6 +16,7 @@ protocol VoiceIO: AnyObject {
     func listen(_ options: VoiceOptions, directory: URL?, meter: VoiceMeter,
                 listening: @escaping () -> Void, processing: @escaping () -> Void) async throws -> String
     func finishListening()
+    func pauseListeningOnSilence()
     func play(_ phrases: [String], options: VoiceOptions, live: Bool) async throws
     func stop()
 }
@@ -73,6 +74,7 @@ final class PhoneAudio: VoiceIO {
     }
 
     func finishListening() { capture.finish() }
+    func pauseListeningOnSilence() { capture.pauseOnSilence() }
 
     func play(_ phrases: [String], options: VoiceOptions, live: Bool) async throws {
         if !live {
@@ -123,6 +125,7 @@ final class PhoneVoice: ObservableObject {
     private var prefix = ""
     private weak var conversation: VoiceChat?
     private var liveReply: UUID?
+    private var pendingReminder: (phrases: [String], expires: ContinuousClock.Instant)?
     private var notifications = Set<AnyCancellable>()
 
     nonisolated static var bundledRecognizer: URL? {
@@ -161,6 +164,7 @@ final class PhoneVoice: ObservableObject {
         leading?.cancel()
         leading = nil
         prefix = ""
+        pendingReminder = nil
         if let liveReply { conversation?.interruptVoice(liveReply) }
         liveReply = nil
         conversation = nil
@@ -209,6 +213,33 @@ final class PhoneVoice: ObservableObject {
         phase = .speaking
     }
 
+    func announceReminder(_ text: String) {
+        guard live else {
+            if phase == .idle { read(text) }
+            return
+        }
+        let phrases = SpeechText.phrases(text)
+        guard !phrases.isEmpty else { return }
+        // Keep only the latest announcement if the conversation takes a while to yield.
+        pendingReminder = (phrases, ContinuousClock.now.advanced(by: .seconds(90)))
+        if phase == .listening { audio.pauseListeningOnSilence() }
+    }
+
+    private func playReminderIfPending() async throws -> Bool {
+        guard let reminder = pendingReminder else { return false }
+        pendingReminder = nil
+        guard reminder.expires > ContinuousClock.now else { return false }
+        phase = .speaking
+        let playback = VoiceOptions(defaults, text: reminder.phrases.prefix(5).joined(separator: " "))
+        do { try await audio.play(reminder.phrases, options: playback, live: true) }
+        catch {
+            try Task.checkCancellation()
+            self.error = error.localizedDescription
+        }
+        try await Task.sleep(for: .milliseconds(260))
+        return true
+    }
+
     // Only track a newly submitted turn. Loading history or changing chats must stay silent.
     func sent(_ id: UUID, in chat: VoiceChat) {
         stop()
@@ -239,7 +270,10 @@ final class PhoneVoice: ObservableObject {
         guard live, let chat = conversation else { return }
         switch phase {
         case .listening: audio.finishListening()
-        case .waiting, .speaking, .recognizing: begin(chat, after: liveReply)
+        case .waiting, .speaking, .recognizing:
+            let reminder = pendingReminder
+            begin(chat, after: liveReply)
+            pendingReminder = reminder
         case .idle, .connecting: break
         }
     }
@@ -252,6 +286,9 @@ final class PhoneVoice: ObservableObject {
             try await audio.prepare()
             var silentTurns = 0
             while !Task.isCancelled {
+                // Both capture and the preceding reply have finished at this point.
+                if try await playReminderIfPending() { silentTurns = 0 }
+                guard silentTurns < 4 else { return }
                 meter.reset()
                 let directory = !fallback && options.recognitionLanguage != "en-US" ? tinyDirectory : nil
                 phase = .connecting
@@ -260,6 +297,7 @@ final class PhoneVoice: ObservableObject {
                     text = try await audio.listen(options, directory: directory, meter: meter, listening: { [weak self] in
                         guard let self, generation == token else { return }
                         phase = .listening
+                        if pendingReminder != nil { audio.pauseListeningOnSilence() }
                     }, processing: { [weak self] in
                         guard let self, generation == token else { return }
                         phase = .recognizing
@@ -273,7 +311,6 @@ final class PhoneVoice: ObservableObject {
                 try Task.checkCancellation()
                 if text.isEmpty {
                     silentTurns += 1
-                    if silentTurns >= 4 { return }
                     continue
                 }
                 silentTurns = 0
